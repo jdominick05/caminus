@@ -20,10 +20,11 @@ import torch
 
 from .. import ggufio
 from ..device import capacity, hip
-from . import k3
+from . import k3, upload
 from .k3 import GRID_WGS, card_per_wgp   # (the per-card grid lives with the module loader: it picks the object for it)
 from .own_layout import q6k_planes, iq_records, IQ_REC, rs_planes, RS_CONT
 
+SCALES = '#scales'   # a row-scale matrix's row scales: uploaded (and fingerprinted) as its tensor name + this
 MODULE = 'dec_q3m_gg'         # every tape form (the unfused ones, the five-segment attention: tests and A/Bs)
 MODULE_LEAN = 'dec_q3m'   # the default tape's ops only: the module the engine decodes with (k3.Q3M_LEAN_OPS)
 MODULE_IQ = 'dec_q3m_iq'       # ... plus the codebook formats' tiles: a file with IQ tensors (docs/dev/iq-quant-study.md)
@@ -138,7 +139,17 @@ class Q3MoEOne:
         self.gdn_keys = self.moe_blocks = 0; self.vocab_share = 1.0
         self._during = None
         self.model_tag = 'qwen3moe'
-        with torch.cuda.device(self.dev): self._load(); self._build_tape()
+        # the weights reach the card through the uploader (engine/upload.py: pinned staging by default, every copy checked
+        # against its source; CAMINUS_H2D / CAMINUS_UPLOAD_CHECK / CAMINUS_UPLOAD_LOG), from ordinary memory (pread), never
+        # the file's mapping
+        self.h2d = upload.Uploader([self.dev], upload.mode_of(), upload.UploadLog.from_env(), what=f'Q3MoEOne {os.path.basename(path)}')
+        with torch.cuda.device(self.dev):
+            self.h2d.begin('Q3MoEOne', self.path)
+            try: self._load()
+            except BaseException as e:
+                self.h2d.failed(e); raise
+            self.h2d.finish()
+            self._build_tape()
 
     @staticmethod
     def projection_mib(path, max_ctx, splits=ATS_SPLITS, q8=False):
@@ -203,21 +214,23 @@ class Q3MoEOne:
 
     def _w(self, name):
         """(format, rows per matrix, K, device bytes in our layout) of a matrix (experts: the whole tensor): Q4_K and
-        IQ4_XS as the GGUF blocks, Q6_K as planes, IQ3_XXS / IQ3_S / IQ2_XXS as records (engine.own_layout)"""
+        IQ4_XS as the GGUF blocks, Q6_K as planes, IQ3_XXS / IQ3_S / IQ2_XXS as records (engine.own_layout); a row-scale
+        format adds a fifth entry, its row scales (uploaded as NAME + SCALES)"""
         t = self.F.T[name]; K = int(t.shape[0]); R, _ = t.rows()
-        b = np.asarray(t.data())
+        b = t.pread(0, t.n_bytes)
         if t.type == 'Q6_K': b = q6k_planes(b, R, K)
         elif t.type in IQ_REC: b = iq_records(b, R, K, t.type)
         elif t.type in RS_CONT:   # (-> the codes and, a fifth entry, the row scales; a row with two scales is refused there)
             b, sc = rs_planes(b, R, K, t.type)
-            return (MODULE_RS[t.type][1], int(t.shape[1]), K, torch.from_numpy(np.ascontiguousarray(b)).to('cuda'), torch.from_numpy(sc).to('cuda'))
+            return (MODULE_RS[t.type][1], int(t.shape[1]), K, self.h2d.up(np.ascontiguousarray(b), name, 0, 'mat'),
+                    self.h2d.up(np.ascontiguousarray(sc), name + SCALES, 0, 'vec'))
         elif t.type not in ('Q4_K', 'IQ4_XS'): raise ValueError(f'Q3MoEOne: {name} is {t.type} ({sorted((set(k3.OWN_BLOCK) - set(k3.OWN_RS_FMT)) | set(RS_CONT))} only)')
-        return t.type, int(t.shape[1]), K, torch.from_numpy(np.ascontiguousarray(b)).to('cuda')
+        return t.type, int(t.shape[1]), K, self.h2d.up(np.ascontiguousarray(b), name, 0, 'mat')
 
     def _f32(self, name, shape=None):
         t = self.F.T[name]; assert t.type == 'F32', (name, t.type)
-        a = np.asarray(t.data()).view(np.float32).copy()
-        return torch.from_numpy(a.reshape(shape) if shape else a).to('cuda')
+        a = t.pread(0, t.n_bytes).view(np.float32)
+        return self.h2d.up(np.ascontiguousarray(a.reshape(shape) if shape else a), name, 0, 'mat' if shape else 'vec')
 
     def _load(self):
         self.L = []
@@ -236,10 +249,38 @@ class Q3MoEOne:
                 d['gu_rs'] = torch.cat([d['ffn_gate_exps'][4], d['ffn_up_exps'][4]]).contiguous()
             d['qk_par'] = torch.cat([d['q_norm'], d['k_norm'], torch.tensor([self.theta_scale, self.eps], dtype=torch.float32,
                                                                               device='cuda')]
-                                    + ([torch.from_numpy(self.rope_table).to('cuda')] if self.rope is not None else [])).contiguous()
+                                    + ([self.h2d.up(np.ascontiguousarray(self.rope_table), 'rope_table', 0, 'vec')] if self.rope is not None else [])).contiguous()
         self.out_norm = self._f32('output_norm.weight')
         self.head = self._w('output.weight')
-        self.emb_dev = torch.from_numpy(np.ascontiguousarray(np.asarray(self.emb.data()))).to('cuda')
+        self.emb_dev = self.h2d.up(self.emb.pread(0, self.emb.n_bytes), 'token_embd.weight', 0, 'emb')
+        self.wsum0 = self.weight_sums()   # (the weights as uploaded)
+        self.h2d.check_sums(self.wsum0)   # (and each equals its checked copy: no weight changed after its upload)
+
+    # the bare tensors of a block that are weights: the block key -> the file tensor's name after 'blk.N.'; the matrices
+    # are (format, rows, K, w[, row scales]) tuples named blk.N.<key>.weight; qk_par / gu_rs are built on the card from
+    # uploaded tensors (DERIVED); the cache is state
+    BARE = dict(attn_norm='attn_norm.weight', ffn_norm='ffn_norm.weight', q_norm='attn_q_norm.weight',
+                k_norm='attn_k_norm.weight', router='ffn_gate_inp.weight')
+    STATE, DERIVED = ('cache',), ('qk_par', 'gu_rs')
+
+    def weight_sums(self):
+        """{uploaded name: upload.word_sum of its device bytes}: every weight on the card (the matrices and their row
+        scales, the norms, the router, the output norm, head and embedding), one host wait per tensor; taken at load and
+        compared with the uploader's checked sums. A bare block tensor neither in BARE, STATE nor DERIVED is refused (a
+        weight the fingerprint would miss)"""
+        out = {}
+        mat = lambda nm, v: out.update({nm: upload.word_sum(v[3]), **({nm + SCALES: upload.word_sum(v[4])} if len(v) > 4 else {})})
+        with torch.cuda.device(self.dev):
+            for il, d in enumerate(self.L):
+                for k, v in d.items():
+                    if isinstance(v, tuple): mat(f'blk.{il}.{k}.weight', v)
+                    elif isinstance(v, torch.Tensor):
+                        if k in self.BARE: out[f'blk.{il}.{self.BARE[k]}'] = upload.word_sum(v)
+                        elif k not in self.STATE + self.DERIVED:
+                            raise ValueError(f'Q3MoEOne.weight_sums: block {il} {k!r} is neither a weight (BARE) nor state / derived')
+            out['output_norm.weight'] = upload.word_sum(self.out_norm)
+            mat('output.weight', self.head); out['token_embd.weight'] = upload.word_sum(self.emb_dev)
+        return out
 
     # -- the tape ----------------------------------------------------------------------------------------------------------
     TAPE_MIB = 4   # an upper bound of one tape's buffers (S and the stage; held below): what each further tape a caller
