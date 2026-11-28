@@ -372,7 +372,7 @@ class DFlashK3:
     # -- weights -----------------------------------------------------------------------------------------------------
     def _raw(self, name, dev=None):
         t = self.WT[name]
-        return self.dr.read(int(t.data_offset), int(t.n_bytes), device=f'cuda:{self.dx if dev is None else dev}')
+        return self.dr.read(int(t.data_offset), int(t.n_bytes), device=f'cuda:{self.dx if dev is None else dev}', name=name)
 
     def _mat(self, name):
         t = self.WT[name]; assert t.tensor_type.name == 'Q8_0', (name, t.tensor_type.name)
@@ -423,11 +423,11 @@ class DFlashK3:
         te = TT['token_embd.weight']; assert te.tensor_type.name == 'IQ4_XS' and int(te.shape[0]) == D, te.tensor_type.name
         self.emb_vocab = int(te.shape[1]); self.emb_rb = int(te.n_bytes) // self.emb_vocab
         assert self.emb_vocab == self.vocab
-        self.tok_embd = tdr.read(int(te.data_offset), int(te.n_bytes), device=f'cuda:{self.dx}')
+        self.tok_embd = tdr.read(int(te.data_offset), int(te.n_bytes), device=f'cuda:{self.dx}', name='token_embd.weight')
         self._te = te
         if self.solo:   # the target's two row shards (vocab share 0.5, as FlashNextTP's Coder head), both on the XT
             ot = TT['output.weight']; rows = int(ot.shape[1]); rb = int(ot.n_bytes) // rows; vh = int(round(rows * 0.5))
-            w = tdr.read(int(ot.data_offset), int(ot.n_bytes), device=f'cuda:{self.dx}').view(rows, rb)
+            w = tdr.read(int(ot.data_offset), int(ot.n_bytes), device=f'cuda:{self.dx}', name='output.weight').view(rows, rb)
             self.head = [dict(w=w[:vh].reshape(-1), fmt=ot.tensor_type.name, rows=vh, cols=int(ot.shape[0]), rb=rb),
                          dict(w=w[vh:].reshape(-1), fmt=ot.tensor_type.name, rows=rows - vh, cols=int(ot.shape[0]), rb=rb)]
             self.head_off = [0, vh]

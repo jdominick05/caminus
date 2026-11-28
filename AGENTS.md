@@ -230,8 +230,9 @@ CLAUDE.md imports this file.
   no pageable copy). Every copy is checked (`CAMINUS_UPLOAD_CHECK=off` skips it): the card copy's word sum must equal the
   source's, else it is uploaded again (up to 2 times, reported on stderr) and then refused (`errors.UploadMismatch`:
   serve exits 75); the one-card engines also compare their load-end `weight_sums` (`upload.block_sums`; bare norms, router, GDN vectors, qk_par
-  included) with the checked sums. The DirectReader engines (the Coder and the paused GGUF engines) and the torch drafters
-  in `decode/` do not use it.
+  included) with the checked sums. `engine/flashnext.py`'s DirectReader (the Coder, its DFlash drafter and prefill feed,
+  the paused GGUF engines) follows the same switches: O_DIRECT reads into 8 pinned buffers of 8 MiB, one pool per process (pageable: the old
+  8 x 64 MiB anonymous ones), every tensor checked through `Uploader.checked`. The torch drafters in `decode/` do not.
   `CAMINUS_UPLOAD_LOG=PATH` (off by default) logs every copy (tensor, card, the card that reads host memory, host address,
   bytes, start / done / dropped / check), the environment and /proc/self/maps; `tools/gates/sdma_classify.py` reads it to place a
   fault address in a live, freed or both (ambiguous) source. `tests/engine/test_q35_upload_cpu.py` is its CPU test.

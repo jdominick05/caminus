@@ -1,6 +1,8 @@
 """Host-to-card weight uploads of the own-code engines (engine/q35_dense.py, engine/q35_moe.py and engine/q3moe_one.py
 one card, engine/q35_dense_tp.py and engine/q3moe_tp.py two cards, the drafters through their trunk's uploader), behind
-one switch, with a check of every copy and an optional upload log.
+one switch, with a check of every copy and an optional upload log. engine/flashnext.py's DirectReader (the Coder, its
+DFlash drafter and feed, the paused GGUF engines) reads through the same switches into its own pinned buffers and checks
+each tensor with Uploader.checked.
 
 CAMINUS_H2D picks how a host array reaches a card (default pinned, one card and two):
   pinned    one persistent pinned staging buffer per card, CHUNK bytes: numpy copies a chunk of the source into it, copy_
@@ -285,8 +287,14 @@ class Uploader:
         self.n_up += 1; self.n_bytes += a.nbytes
         if not self.check: return self._copy(a, name, card, role)
         want = host_word_sum(a)
+        return self.checked(lambda: (self._copy(a, name, card, role), want), name, card, a.nbytes, f'card {self.devs[card]}')
+
+    def checked(self, copy, name, card, nbytes, where):
+        """the copy check's loop (the class docstring) around copy() -> (the card tensor, its host source's word sum): the
+        card tensor once its sum matches, else the copy dropped and repeated up to RETRIES times, then UploadMismatch. card
+        goes into bad, where into the messages. Uploads that are not up()'s (engine.flashnext.DirectReader's) use it too"""
         for attempt in range(RETRIES + 1):
-            w = self._copy(a, name, card, role)
+            w, want = copy()
             got = word_sum(w)
             if self.log.on: self.log.line('check', id=UploadLog._ids, tensor=name, attempt=attempt, ok=int(got == want))
             if got == want:
@@ -295,8 +303,8 @@ class Uploader:
             self.bad.append((name, card, attempt, got - want))
             del w                                                        # (never two card copies of one tensor)
             last = attempt == RETRIES
-            print(f'{self.what}: the copy of {name} ({a.nbytes} bytes, card {self.devs[card]}, {self.mode}) differs from its '
-                  f'host source (word sum off by {got - want}); ' + ('giving up' if last else f'uploading it again ({attempt + 1} of {RETRIES})'),
+            print(f'{self.what}: the copy of {name} ({nbytes} bytes, {where}, {self.mode}) differs from its host source '
+                  f'(word sum off by {got - want}); ' + ('giving up' if last else f'uploading it again ({attempt + 1} of {RETRIES})'),
                   file=sys.stderr, flush=True)
             if not last: self.retries += 1
         from ..errors import UploadMismatch
