@@ -77,12 +77,12 @@ def run(seconds=180.0, budget_mib=1024, seed=1, mode=None, log=None, max_uploads
             if r is not None: bad.append((j, f'first differing byte {r[0]} of {r[1]}'))
         rounds += 1
         print(f'round {rounds}: {len(held)} uploads, {used / 2 ** 30:.2f} GiB; {len(bad)} mismatched so far', flush=True)
-        del held, w
+        held = []; w = None
         torch.cuda.empty_cache()                     # (the cached blocks of this round's varied sizes: never past the budget)
         if bad: break
     up.finish()
     # copies the uploader's check caught and re-sent never reach the read-back, so they count here (else a caught
-    # corruption would print PASS); CAMINUS_UPLOAD_CHECK=off tests the raw path (the check's sync can hide a race)
+    # corruption would print PASS). main() runs the raw path (check off) unless CAMINUS_UPLOAD_CHECK is set: the check's sync can hide a race
     bad += [(n, f'copy check caught a bad copy (card {c}, attempt {a}, sum off by {d})') for n, c, a, d in up.bad]
     return dict(rounds=rounds, uploads=up.n_up, bytes=up.n_bytes, bad=bad, mode=up.mode)
 
@@ -95,6 +95,7 @@ def result_line(r):
 
 def main(argv):
     a = list(argv)
+    os.environ.setdefault('CAMINUS_UPLOAD_CHECK', 'off')   # the raw upload path: the check's per-copy sync would change it
 
     def opt(name, f, d):
         if name in a:

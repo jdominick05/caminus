@@ -2,7 +2,8 @@
 every card tensor the engine keeps read back ONCE after the whole load, into pinned host memory, and compared bit for bit
 with the same bytes rebuilt from the file (the engine's host_bytes). The engine follows the file's architecture: qwen35
 (the dense line) -> Dense35TP, qwen3moe (Qwen3-30B-A3B) -> Q3MoETP (engine/q3moe_tp.py). The read-back never runs between uploads: a sync per upload would change
-the timing of the path under test.
+the timing of the path under test, so the gate turns the uploader's copy check off unless CAMINUS_UPLOAD_CHECK is set
+(CAMINUS_UPLOAD_CHECK=on runs the shipped default; copies it catches count as mismatches).
   CAMINUS_UPLOAD_LOG=ULOG [CAMINUS_H2D=pageable|pinned|peer] \\
       tools/guard.sh LOG 900 python -I tools/gates/tp_load_only.py GGUF [--repeat K] [--settle S] [--max-ctx N] [--ffn-share F]
 GGUF: a dense qwen35 file (Swift 1.5, ThinkingCap) or a qwen3moe file. Both cards visible; card 0 is torch device 0.
@@ -107,6 +108,7 @@ def result_line(loads, uploads, bad, mode):
 
 def main(argv):
     a = list(argv)
+    os.environ.setdefault('CAMINUS_UPLOAD_CHECK', 'off')   # the raw upload path (see the docstring)
 
     def opt(name, f, d):
         if name in a:
