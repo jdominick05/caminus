@@ -258,15 +258,9 @@ class Q35Host:
         read rate, one host wait per tensor), taken at load and again when the engine breaks, so a change says the
         weights were corrupted after the upload. A bare block tensor neither in BARE nor STATE is refused (a weight the
         fingerprint would miss)"""
-        out = {}
         with torch.cuda.device(self.dev):
-            for il, d in enumerate(self.L):
-                for k, v in d.items():
-                    if isinstance(v, dict) and 'w' in v: out[v['name']] = upload.word_sum(v['w'])
-                    elif isinstance(v, torch.Tensor):
-                        if k in self.BARE: out[f'blk.{il}.{self.BARE[k]}'] = upload.word_sum(v)
-                        elif k not in self.STATE:
-                            raise ValueError(f'{type(self).__name__}.weight_sums: block {il} {k!r} is neither a weight (BARE) nor state (STATE)')
+            out = upload.block_sums(self.L, self.BARE, self.STATE, type(self).__name__,
+                                    lambda il, k, v: {v['name']: v['w']} if isinstance(v, dict) and 'w' in v else None)
             out['output_norm.weight'] = upload.word_sum(self.out_norm)
             out['output.weight'] = upload.word_sum(self.head['w']); out['token_embd.weight'] = upload.word_sum(self.emb_dev)
         return out

@@ -115,6 +115,23 @@ def word_sum(t):
     return tot
 
 
+def block_sums(blocks, bare, state, what, mats):
+    """an engine's weight fingerprint over its blocks (a list of dicts, one per layer): {name: word_sum} of every matrix
+    (mats(il, key, value) -> {name: card tensor}, None when the value is not one) and every bare tensor named in bare
+    (key -> its name after 'blk.N.'); a bare tensor in neither bare nor state is refused (a weight the fingerprint
+    would miss). The engines add their tensors outside the blocks"""
+    out = {}
+    for il, d in enumerate(blocks):
+        for k, v in d.items():
+            m = mats(il, k, v)
+            if m: out.update({n: word_sum(t) for n, t in m.items()})
+            elif isinstance(v, torch.Tensor):
+                if k in bare: out[f'blk.{il}.{bare[k]}'] = word_sum(v)
+                elif k not in state:
+                    raise ValueError(f'{what}.weight_sums: block {il} {k!r} is neither a weight (BARE) nor state (STATE)')
+    return out
+
+
 def host_word_sum(a):
     """word_sum of a host array's bytes (np.add.reduce on the int32 view: ~10 GB/s on one core, no int64 copy)"""
     b = np.ascontiguousarray(a).reshape(-1).view(np.uint8)

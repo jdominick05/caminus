@@ -24,8 +24,8 @@ torch.cuda calls (every tensor in host memory; the stand-in copy to a card makes
     CAMINUS_UPLOAD_CHECK's values; weight_sums covers every uploaded weight (bare norms and GDN vectors included) and
     check_sums refuses a weight changed after its checked upload
   - Q3MoEOne (the one-card qwen3moe engine) on its tiny model: every file tensor through the uploader in each arm (the
-    default pinned), weight_sums covering them all and equal to the checked sums, a stray bare tensor and a changed
-    router refused
+    default pinned), each layer's qk_par uploaded from the host with the bytes the card-side cat made, weight_sums
+    covering them all and equal to the checked sums, a stray bare tensor refused, a router changed on the card refused
 Prints PASS / FAIL lines and RESULT PASS | FAIL.
   python -I tests/engine/test_q35_upload_cpu.py --scratch DIR"""
 import argparse, contextlib, os, sys, types
@@ -588,8 +588,6 @@ def tensors_q3m(m):
 
 
 got3, modes3 = {}, {}
-_tensor = torch.tensor
-torch.tensor = lambda *a, **k: _tensor(*a, **{x: v for x, v in k.items() if x != 'device'})   # (its qk_par block's scalars)
 _is_cuda = torch.Tensor.is_cuda
 torch.Tensor.is_cuda = property(lambda self: True)                                             # (its tape's checks)
 for arm in ('pageable', 'pinned', None):
@@ -600,23 +598,28 @@ for arm in ('pageable', 'pinned', None):
     if arm is None:
         ws3 = got3[arm][0]; F3 = m3.F
         names = {t.name for t in F3.tensors}
-        cover3 = (set(m3.h2d.sums) - {'rope_table'} == set(ws3) and all(m3.h2d.sums[n] == ws3[n] for n in ws3)
-                  and {n.split(SCALES)[0] for n in ws3} == names)
+        own3 = {f'blk.{i}.qk_par' for i in range(m3.nl)}                         # (uploaded under its own name)
+        cover3 = (set(m3.h2d.sums) == set(ws3) and all(m3.h2d.sums[n] == ws3[n] for n in ws3)
+                  and {n.split(SCALES)[0] for n in ws3} == names | own3)
+        qn = lambda n: F3.T[n].pread(0, F3.T[n].n_bytes).view(np.float32)      # (qk_par: the bytes the card-side cat made)
+        qk3 = all(bytes(m3.L[i]['qk_par'].numpy()) == np.concatenate([qn(f'blk.{i}.attn_q_norm.weight'), qn(f'blk.{i}.attn_k_norm.weight'),
+                  np.array([m3.theta_scale, m3.eps], np.float32)]).tobytes() for i in range(m3.nl))
         m3.L[0]['stray'] = torch.zeros(4)
         try: m3.weight_sums(); stray3 = False
         except ValueError as e: stray3 = 'stray' in str(e)
         del m3.L[0]['stray']
-        try:
-            m3.h2d.check_sums(dict(ws3, **{'blk.0.ffn_gate_inp.weight': ws3['blk.0.ffn_gate_inp.weight'] + 1})); chg3 = False
-        except UploadMismatch: chg3 = True
+        r0 = m3.L[0]['router'].view(-1); keep = float(r0[0]); r0[0] = keep + 1.0   # (the router changed on the card)
+        try: m3.h2d.check_sums(m3.weight_sums()); chg3 = False
+        except UploadMismatch as e: chg3 = 'blk.0.ffn_gate_inp.weight' in str(e)
+        r0[0] = keep
     del m3
-upload.TRACE = None; torch.tensor = _tensor; torch.Tensor.is_cuda = _is_cuda
+upload.TRACE = None; torch.Tensor.is_cuda = _is_cuda
 check(got3['pageable'] == got3['pinned'] == got3[None] and modes3[None][0] == 'pinned' and ord3 and modes3['pageable'][3] == modes3['pageable'][1]
-      and cover3 and stray3 and chg3,
+      and cover3 and qk3 and stray3 and chg3,
       f'Q3MoEOne: every tensor of the file reaches the card through the uploader (pageable, pinned and the default, pinned: '
       f'the same sums; pinned stages every byte and syncs before each refill: {modes3}); weight_sums covers every file '
-      f'tensor (norms, router, head, embedding) and equals the checked sums; a stray bare tensor is refused; check_sums '
-      f'refuses a changed router')
+      f'tensor (norms, router, head, embedding) and each qk_par, uploaded from the host with the same bytes as before, and '
+      f'equals the checked sums; a stray bare tensor is refused; a router changed on the card is refused by name')
 
 print('RESULT', 'PASS' if ok else 'FAIL')
 sys.exit(0 if ok else 1)

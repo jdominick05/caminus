@@ -240,46 +240,49 @@ class Q3MoEOne:
                                                                       'ffn_gate_exps', 'ffn_up_exps', 'ffn_down_exps')},
                                attn_norm=self._f32(p + 'attn_norm.weight'), ffn_norm=self._f32(p + 'ffn_norm.weight'),
                                q_norm=self._f32(p + 'attn_q_norm.weight'), k_norm=self._f32(p + 'attn_k_norm.weight'),
-                               qk_par=None,   # (OP_OWN_ATTN's block: q_norm | k_norm | theta_scale, eps; built below)
+                               qk_par=self._qk_par(il),
                                router=self._f32(p + 'ffn_gate_inp.weight', (self.n_exp, self.D)),
                                cache=(torch.zeros(self.cache_rows * k3.kv_pos_bytes(self.nkv * self.hd, True), dtype=torch.uint8, device='cuda')
                                       if self.q8 else torch.zeros(self.cache_rows * 2 * self.nkv * self.hd, dtype=torch.float16, device='cuda'))))
-        for d in self.L:
+        for il, d in enumerate(self.L):
             if len(d['ffn_gate_exps']) > 4:   # (the row-scale tile's fused gate | up: the gate's scales, then the up's)
                 d['gu_rs'] = torch.cat([d['ffn_gate_exps'][4], d['ffn_up_exps'][4]]).contiguous()
-            d['qk_par'] = torch.cat([d['q_norm'], d['k_norm'], torch.tensor([self.theta_scale, self.eps], dtype=torch.float32,
-                                                                              device='cuda')]
-                                    + ([self.h2d.up(np.ascontiguousarray(self.rope_table), 'rope_table', 0, 'vec')] if self.rope is not None else [])).contiguous()
+                g, u = (f'blk.{il}.{r}.weight{SCALES}' for r in ('ffn_gate_exps', 'ffn_up_exps'))
+                if g in self.h2d.sums and u in self.h2d.sums:   # (a word sum adds over a concatenation of whole words)
+                    self.h2d.sums[f'blk.{il}.gu_rs'] = self.h2d.sums[g] + self.h2d.sums[u]
         self.out_norm = self._f32('output_norm.weight')
         self.head = self._w('output.weight')
         self.emb_dev = self.h2d.up(self.emb.pread(0, self.emb.n_bytes), 'token_embd.weight', 0, 'emb')
-        self.wsum0 = self.weight_sums()   # (the weights as uploaded)
-        self.h2d.check_sums(self.wsum0)   # (and each equals its checked copy: no weight changed after its upload)
+        self.h2d.check_sums(self.weight_sums())   # (each weight equals its checked copy: none changed after its upload)
 
-    # the bare tensors of a block that are weights: the block key -> the file tensor's name after 'blk.N.'; the matrices
-    # are (format, rows, K, w[, row scales]) tuples named blk.N.<key>.weight; qk_par / gu_rs are built on the card from
-    # uploaded tensors (DERIVED); the cache is state
+    def _qk_par(self, il):
+        """OP_OWN_ATTN's per-layer block, q_norm | k_norm | theta_scale, eps (| the YaRN table: freqs, mscale), built on
+        the host from the file and uploaded once as blk.N.qk_par (checked and fingerprinted like the weights)"""
+        p = f'blk.{il}.'
+        nv = lambda n: self.F.T[p + n].pread(0, self.F.T[p + n].n_bytes).view(np.float32)
+        parts = [nv('attn_q_norm.weight'), nv('attn_k_norm.weight'), np.array([self.theta_scale, self.eps], np.float32)]
+        if self.rope is not None: parts.append(np.asarray(self.rope_table, np.float32))
+        return self.h2d.up(np.ascontiguousarray(np.concatenate(parts)), p + 'qk_par', 0, 'vec')
+
+    # the bare tensors of a block that are weights: the block key -> its name after 'blk.N.' (the file tensor's; qk_par:
+    # uploaded under its own name by _qk_par; gu_rs: the row-scale tile's gate | up scales, concatenated on the card, its
+    # expected sum the two checked parts'); the matrices are (format, rows, K, w[, row scales]) tuples named
+    # blk.N.<key>.weight; the cache is state
     BARE = dict(attn_norm='attn_norm.weight', ffn_norm='ffn_norm.weight', q_norm='attn_q_norm.weight',
-                k_norm='attn_k_norm.weight', router='ffn_gate_inp.weight')
-    STATE, DERIVED = ('cache',), ('qk_par', 'gu_rs')
+                k_norm='attn_k_norm.weight', router='ffn_gate_inp.weight', qk_par='qk_par', gu_rs='gu_rs')
+    STATE = ('cache',)
 
     def weight_sums(self):
         """{uploaded name: upload.word_sum of its device bytes}: every weight on the card (the matrices and their row
-        scales, the norms, the router, the output norm, head and embedding), one host wait per tensor; taken at load and
-        compared with the uploader's checked sums. A bare block tensor neither in BARE, STATE nor DERIVED is refused (a
-        weight the fingerprint would miss)"""
-        out = {}
-        mat = lambda nm, v: out.update({nm: upload.word_sum(v[3]), **({nm + SCALES: upload.word_sum(v[4])} if len(v) > 4 else {})})
+        scales, the norms, the router, qk_par, gu_rs, the output norm, head and embedding: upload.block_sums), one host
+        wait per tensor; taken at load and compared with the uploader's checked sums. A bare block tensor neither in BARE
+        nor STATE is refused (a weight the fingerprint would miss)"""
+        mat = lambda nm, v: {nm: v[3], **({nm + SCALES: v[4]} if len(v) > 4 else {})}
         with torch.cuda.device(self.dev):
-            for il, d in enumerate(self.L):
-                for k, v in d.items():
-                    if isinstance(v, tuple): mat(f'blk.{il}.{k}.weight', v)
-                    elif isinstance(v, torch.Tensor):
-                        if k in self.BARE: out[f'blk.{il}.{self.BARE[k]}'] = upload.word_sum(v)
-                        elif k not in self.STATE + self.DERIVED:
-                            raise ValueError(f'Q3MoEOne.weight_sums: block {il} {k!r} is neither a weight (BARE) nor state / derived')
-            out['output_norm.weight'] = upload.word_sum(self.out_norm)
-            mat('output.weight', self.head); out['token_embd.weight'] = upload.word_sum(self.emb_dev)
+            out = upload.block_sums(self.L, self.BARE, self.STATE, 'Q3MoEOne',
+                                    lambda il, k, v: mat(f'blk.{il}.{k}.weight', v) if isinstance(v, tuple) else None)
+            out.update({n: upload.word_sum(t) for n, t in dict(mat('output.weight', self.head), **{
+                'output_norm.weight': self.out_norm, 'token_embd.weight': self.emb_dev}).items()})
         return out
 
     # -- the tape ----------------------------------------------------------------------------------------------------------
