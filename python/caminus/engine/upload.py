@@ -1,6 +1,6 @@
-"""Host-to-card weight uploads of the qwen35 engines (engine/q35_dense.py and engine/q35_moe.py one card,
-engine/q35_dense_tp.py and engine/q3moe_tp.py two cards, the drafters through their trunk's uploader), behind one switch,
-with a check of every copy and an optional upload log.
+"""Host-to-card weight uploads of the own-code engines (engine/q35_dense.py, engine/q35_moe.py and engine/q3moe_one.py
+one card, engine/q35_dense_tp.py and engine/q3moe_tp.py two cards, the drafters through their trunk's uploader), behind
+one switch, with a check of every copy and an optional upload log.
 
 CAMINUS_H2D picks how a host array reaches a card (default pinned, one card and two):
   pinned    one persistent pinned staging buffer per card, CHUNK bytes: numpy copies a chunk of the source into it, copy_
