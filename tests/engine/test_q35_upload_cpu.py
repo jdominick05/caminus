@@ -7,7 +7,7 @@ torch.cuda calls (every tensor in host memory; the stand-in copy to a card makes
     address taken by a live upload in flight); a buffer's first partial page; uploads after the fault's time ignored; the
     process picked by pid; the reader; the maps region before the time and from the first dump after it; a first-load
     source classified inside a second load in the same process
-  - CAMINUS_H2D: pageable (the default), pinned and peer give the same card tensors (bytes, dtype, shape) on both tiny models,
+  - CAMINUS_H2D: pinned (the default, one card and two), pageable and peer give the same card tensors (bytes, dtype, shape) on both tiny models,
     two cards and one; pageable makes no sync and no staging copy with the log off and on; pinned and peer make no pageable
     copy; peer logs reader=0 and stages through card 0 only; peer is refused on one card, an unknown arm everywhere;
     projection_mib counts peer's transit buffer as __init__ does
@@ -19,6 +19,10 @@ torch.cuda calls (every tensor in host memory; the stand-in copy to a card makes
     pair, and a pair it cannot name is refused
   - tools/gates/h2d_pattern.py: the upload sizes (1-2 MiB and 2-40 MiB, sources twice that), the stand-in run passes and
     counts its uploads (pageable, pinned), and a planted one-byte flip fails its read-back
+  - the copy check: word_sum / host_word_sum equal the old fingerprint; a planted corrupted copy is uploaded again
+    (stderr line, retries / bad counters), RETRIES + 1 bad copies refuse with UploadMismatch, the check off passes it;
+    CAMINUS_UPLOAD_CHECK's values; weight_sums covers every uploaded weight (bare norms and GDN vectors included) and
+    check_sums refuses a weight changed after its checked upload
 Prints PASS / FAIL lines and RESULT PASS | FAIL.
   python -I tests/engine/test_q35_upload_cpu.py --scratch DIR"""
 import argparse, contextlib, os, sys, types
@@ -374,10 +378,11 @@ except ValueError:
 with env(CAMINUS_H2D=None):
     dflt = upload.mode_of()
     tp_dflt = Dense35TP(P_S, devices=(0, 1), max_ctx=64, vram_check=False).h2d.mode
+    one_dflt = Dense35Own(P_1, max_ctx=64, vram_check=False).h2d.mode
 check(tp_dflt == 'pinned', f'two cards: with CAMINUS_H2D unset the Dense35TP load stages through pinned memory ({tp_dflt})')
-check(got['pageable'] == got['pinned'] and len(got['pageable']) > 0 and ord1 and all(refused) and dflt == 'pageable',
+check(got['pageable'] == got['pinned'] and len(got['pageable']) > 0 and ord1 and all(refused) and dflt == one_dflt == 'pinned',
       f'one card: pageable and pinned give the same card tensors ({len(got["pageable"])}), pinned syncs before each refill; '
-      f'peer refused on one card, an unknown arm refused on both engines; the default is pageable')
+      f'peer refused on one card, an unknown arm refused on both engines; the default is pinned ({one_dflt})')
 
 # ---- tools/gates/tp_load_only.py ---------------------------------------------------------------------------------------------
 good, note = True, []
@@ -481,6 +486,93 @@ except capacity.CapacityError:
 capacity.host_kv_room = _room
 check(refused and fits and peer_fits, 'pinned: the staging buffers are checked against MemAvailable and its margin first (2 x 64 MiB '
       'refused, 2 x 16 MiB taken); peer checks its one buffer (1 x 64 MiB taken)')
+
+# ---- the copy check (CAMINUS_UPLOAD_CHECK) and the fingerprint ------------------------------------------------------------
+def _old_wsum_np(b):   # (the fingerprint as it was defined before word_sum: zero-pad to whole words, an int64 copy, sum)
+    pad = (-b.size) % 4
+    if pad: b = np.concatenate([b, np.zeros(pad, np.uint8)])
+    return int(b.view(np.int32).astype(np.int64).sum())
+
+
+rng = np.random.default_rng(5)
+same = True
+for n in (0, 1, 3, 4, 7, 4096, 4099, (3 << 20) + 5):
+    b = rng.integers(0, 256, n, dtype=np.uint8)
+    same &= upload.host_word_sum(b) == _old_wsum_np(b) == upload.word_sum(torch.from_numpy(b.copy()))
+f = rng.standard_normal(1000).astype(np.float32)
+same &= upload.host_word_sum(f) == _old_wsum_np(f.view(np.uint8)) == upload.word_sum(torch.from_numpy(f))
+wsw = upload.WSUM_WORDS; upload.WSUM_WORDS = 1000          # (several chunks on the device side)
+b = rng.integers(0, 256, 1 << 16, dtype=np.uint8); same &= upload.word_sum(torch.from_numpy(b)) == _old_wsum_np(b)
+upload.WSUM_WORDS = wsw
+check(same, 'word_sum (device) and host_word_sum (host) equal the old fingerprint on every length (tail bytes, empty, '
+      'several chunks) and on float32 data')
+
+
+def _flaky(u, bad_copies):
+    """u's copies, the first bad_copies of them with one byte flipped (a corrupted upload)"""
+    orig, n = u._copy, [0]
+
+    def cp(a, name, card, role):
+        w = orig(a, name, card, role); n[0] += 1
+        if n[0] <= bad_copies: w.view(-1).view(torch.uint8)[a.nbytes // 2] ^= 0x40
+        return w
+    u._copy = cp
+    return n
+
+
+import io
+a = rng.integers(0, 256, 1 << 14, dtype=np.uint8)
+res = {}
+for arm in ('pageable', 'pinned'):
+    for bad_copies in (0, 1, upload.RETRIES, upload.RETRIES + 1):
+        u = upload.Uploader([0], arm, what='t', check=True); n = _flaky(u, bad_copies)
+        err, se = None, sys.stderr; sys.stderr = io.StringIO()
+        try: w = u.up(a, 'blk.0.x.weight', 0, 'mat')
+        except Exception as e: err = e; w = None
+        msgs = sys.stderr.getvalue(); sys.stderr = se
+        res[(arm, bad_copies)] = (w is not None and bytes(w.numpy()) == a.tobytes(), n[0], u.retries, len(u.bad),
+                                  type(err).__name__ if err else None, msgs.count('differs from its host source'), 'blk.0.x.weight' in u.sums)
+good = all(res[(arm, 0)] == (True, 1, 0, 0, None, 0, True) and res[(arm, 1)] == (True, 2, 1, 1, None, 1, True)
+           and res[(arm, upload.RETRIES)] == (True, upload.RETRIES + 1, upload.RETRIES, upload.RETRIES, None, upload.RETRIES, True)
+           and res[(arm, upload.RETRIES + 1)] == (False, upload.RETRIES + 1, upload.RETRIES, upload.RETRIES + 1, 'UploadMismatch',
+                                                  upload.RETRIES + 1, False) for arm in ('pageable', 'pinned'))
+from caminus.errors import NumericalFailure, UploadMismatch
+u = upload.Uploader([0], 'pageable', what='t', check=False); _flaky(u, 1)
+w = u.up(a, 'blk.0.x.weight', 0, 'mat'); off_ok = bytes(w.numpy()) != a.tobytes() and not u.sums and not u.bad
+check(good and off_ok and issubclass(UploadMismatch, NumericalFailure),
+      f'the copy check: a corrupted copy is reported on stderr and uploaded again, the good copy returned and its sum kept; '
+      f'{upload.RETRIES + 1} bad copies refuse with UploadMismatch (a NumericalFailure: serve exits 75), both arms; '
+      f'off (check=False) passes the bad copy through unchecked')
+
+refused_env = []
+for v in ('maybe', '0'):
+    try: upload.check_of({'CAMINUS_UPLOAD_CHECK': v}); refused_env.append(False)
+    except ValueError: refused_env.append(True)
+with env(CAMINUS_UPLOAD_CHECK=None): on_dflt = upload.Uploader([0], 'pageable', what='t').check
+with env(CAMINUS_UPLOAD_CHECK='off'): off_env = upload.Uploader([0], 'pageable', what='t').check
+check(all(refused_env) and on_dflt and not off_env and upload.check_of({'CAMINUS_UPLOAD_CHECK': ''}),
+      'CAMINUS_UPLOAD_CHECK: on when unset or empty, off with off, anything else refused')
+
+with env(CAMINUS_H2D=None, CAMINUS_UPLOAD_CHECK=None): m = Dense35Own(P_1, max_ctx=64, vram_check=False)
+ws = m.weight_sums(); hs = m.host_sums(list(ws))
+bare = {n for n in ws if n.endswith(('attn_norm.weight', 'post_attention_norm.weight', 'ssm_conv1d.weight', 'ssm_dt.bias',
+                                     'ssm_a', 'ssm_norm.weight', 'attn_q_norm.weight', 'attn_k_norm.weight', 'output_norm.weight'))}
+uploaded = set(m.h2d.sums)
+cover = uploaded == set(ws) and all(m.h2d.sums[n] == ws[n] == hs[n] for n in ws) and len(bare) > 0
+cover &= all(t.name in ws for t in m.F.tensors if t.name.startswith(('blk.0.', 'blk.1.', 'blk.2.', 'blk.3.')))
+m.h2d.check_sums(ws)
+try:
+    m.h2d.check_sums(dict(ws, **{'blk.0.attn_norm.weight': ws['blk.0.attn_norm.weight'] + 1})); changed = False
+except UploadMismatch as e: changed = 'blk.0.attn_norm.weight' in str(e)
+m.L[0]['stray'] = torch.zeros(4)
+try: m.weight_sums(); stray = False
+except ValueError as e: stray = 'stray' in str(e)
+del m.L[0]['stray']
+check(cover and changed and stray,
+      f'weight_sums covers every uploaded weight, the bare norms and GDN vectors included ({len(bare)} bare of {len(ws)}), '
+      f'equal to the copy check\'s sums and to host_sums; check_sums refuses a weight changed after its checked upload; a '
+      f'bare block tensor neither weight nor state is refused')
+del m
 
 print('RESULT', 'PASS' if ok else 'FAIL')
 sys.exit(0 if ok else 1)

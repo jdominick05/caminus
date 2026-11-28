@@ -221,13 +221,18 @@ CLAUDE.md imports this file.
   (`contract_problems(sess)`); `k3_session.py` wires it to the engine through the cache.
   Response guards follow the parser's `think_open` policy: an optional opening tag cannot hide an untagged answer.
   Content classification keeps bounded marker prefixes across chunks; rejected JSON calls cannot alter earlier calls.
-- `engine/upload.py`: how the dense qwen35 engines (Dense35Own, Dense35TP) copy weights to the cards. `CAMINUS_H2D=pageable`
-  (Dense35Own's default: the old blocking copy from ordinary memory, no added sync), `pinned` (Dense35TP's default: one
-  64 MiB pinned staging buffer per card, synced before each refill; a pageable two-card load once faulted on the second
-  card's SDMA engine, cause unknown) or `peer` (two cards: only card 0 reads host memory, through its pinned staging buffer;
-  the second card's weights go on through a 64 MiB transit buffer on card 0, added to card 0's projection; no pageable copy).
+- `engine/upload.py`: how the qwen35 engines (Dense35Own, Moe35Own, Dense35TP, Q3MoETP and the drafters on them) copy
+  weights to the cards. `CAMINUS_H2D=pinned` (the default, one card and two: one 64 MiB pinned staging buffer per card,
+  synced before each refill), `pageable` (the old blocking copy from ordinary memory, for A/B runs: it left whole host
+  pages of wrong bytes in a routed-expert tensor on the card in 3 of 30 loads, and a pageable two-card load once faulted
+  on the second card's SDMA engine) or `peer` (two cards: only card 0 reads host memory, through its pinned
+  staging buffer; the second card's weights go on through a 64 MiB transit buffer on card 0, added to card 0's projection;
+  no pageable copy). Every copy is checked (`CAMINUS_UPLOAD_CHECK=off` skips it): the card copy's word sum must equal the
+  source's, else it is uploaded again (up to 2 times, reported on stderr) and then refused (`errors.UploadMismatch`:
+  serve exits 75); the one-card engines also compare their load-end `weight_sums` (bare norms and GDN vectors included)
+  with the checked sums. The one-card 30B (`engine/q3moe_one.py`) and the DirectReader engines do not use it.
   `CAMINUS_UPLOAD_LOG=PATH` (off by default) logs every copy (tensor, card, the card that reads host memory, host address,
-  bytes, start / done / dropped), the environment and /proc/self/maps; `tools/gates/sdma_classify.py` reads it to place a
+  bytes, start / done / dropped / check), the environment and /proc/self/maps; `tools/gates/sdma_classify.py` reads it to place a
   fault address in a live, freed or both (ambiguous) source. `tests/engine/test_q35_upload_cpu.py` is its CPU test.
 - `device/host.py`: the host's cards from sysfs + KFD topology, never torch; `caminus serve` places itself and sets
   `HIP_VISIBLE_DEVICES` before HIP starts. `device/capacity.py`: every VRAM projection and check.

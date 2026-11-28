@@ -218,7 +218,7 @@ class Q3MoETP:
         self.tp_key = dict(exp_rows=self.exp_rows0, kv_heads=self.kv0, vocab_rows=self.vh)
         # VRAM, every term before the first allocation (the uploader's pinned staging is host memory, checked by it)
         terms = projection_terms(F, self.max_ctx, self.exp_rows0, self.kv0, self.vocab_share, self.splits_cap, q8=q8, yarn=self.rope is not None)
-        h2d = upload.mode_of(default=upload.TWO_CARD_DEFAULT)                     # (CAMINUS_H2D: how the weights reach the cards; engine/upload.py)
+        h2d = upload.mode_of()   # (CAMINUS_H2D: how the weights reach the cards; engine/upload.py)
         self.vram_mib = [sum(t.values()) / 2 ** 20 + 256 + e for t, e in zip(terms, upload.extra_mib(h2d, 2))]
         ex = [float(v) for v in vram_extra_mib]
         if vram_check:
@@ -259,7 +259,7 @@ class Q3MoETP:
         F = ggufio.GGUFFile(path)
         try:
             return [sum(t.values()) / 2 ** 20 + 256 + e for t, e in zip(projection_terms(F, max_ctx, exp_rows, kv_heads, vocab_share, splits_cap, q8, yarn),
-                                                                       upload.extra_mib(upload.mode_of(default=upload.TWO_CARD_DEFAULT), 2))]
+                                                                       upload.extra_mib(upload.mode_of(), 2))]
         finally: F.close()
 
     @staticmethod

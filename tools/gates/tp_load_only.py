@@ -117,7 +117,7 @@ def main(argv):
     exp_rows = opt('--exp-rows', int, None)
     if len(a) != 1: print(__doc__); return 2
     if not os.environ.get('CAMINUS_GUARD'): print('tp_load_only: run it under tools/guard.sh'); return 2
-    path = a[0]; mode = upload.mode_of(default=upload.TWO_CARD_DEFAULT)
+    path = a[0]; mode = upload.mode_of()
     try: arch = arch_of(path)
     except ValueError as e: print(e); return 2
     if arch == 'qwen3moe':
