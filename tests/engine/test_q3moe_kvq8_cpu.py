@@ -41,7 +41,7 @@ in host memory; nothing is launched), with the tiny synthetic file (tests/engine
 Prints PASS / FAIL lines and RESULT PASS | FAIL.
   python -I tests/engine/test_q3moe_kvq8_cpu.py --scratch DIR"""
 import argparse, contextlib, os, sys, types
-os.environ.setdefault('CAMINUS_H2D', 'pageable')   # (CPU stand-ins: the uploads are tests/engine/test_q35_upload_cpu.py's; the pinned default needs a GPU)
+os.environ['CAMINUS_H2D'] = 'pageable'   # (CPU stand-ins: the uploads are tests/engine/test_q35_upload_cpu.py's; the pinned default needs a GPU)
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, '..', '..', 'python')); sys.path.insert(0, HERE)
 import numpy as np

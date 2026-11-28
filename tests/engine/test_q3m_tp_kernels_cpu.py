@@ -17,7 +17,7 @@
 Prints PASS / FAIL lines and RESULT PASS | FAIL.
   python -I tests/engine/test_q3m_tp_kernels_cpu.py --scratch DIR"""
 import argparse, contextlib, os, re, sys, types
-os.environ.setdefault('CAMINUS_H2D', 'pageable')   # (CPU stand-ins: the uploads are tests/engine/test_q35_upload_cpu.py's; the pinned default needs a GPU)
+os.environ['CAMINUS_H2D'] = 'pageable'   # (CPU stand-ins: the uploads are tests/engine/test_q35_upload_cpu.py's; the pinned default needs a GPU)
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.join(HERE, '..', '..')
 sys.path.insert(0, os.path.join(ROOT, 'python')); sys.path.insert(0, HERE)
