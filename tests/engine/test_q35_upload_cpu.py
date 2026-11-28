@@ -463,7 +463,7 @@ except ValueError:
 check(good and refused, 'h2d_pattern: the stand-in run passes and counts its uploads (' + '; '.join(note) + '); peer refused on one card')
 
 # ---- the pinned arm's host check ---------------------------------------------------------------------------------------------
-capacity.host_kv_room = lambda: (4096.0 + 100.0, 65536.0)          # (MemAvailable: the margin plus 100 MiB)
+capacity.host_kv_room = lambda: (capacity.STAGING_MARGIN_MIB + 100.0, 65536.0)   # (MemAvailable: the staging margin plus 100 MiB)
 try:
     upload.Uploader([0, 1], 'pinned', what='t'); refused = False
 except capacity.CapacityError as e:

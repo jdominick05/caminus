@@ -259,7 +259,8 @@ class Uploader:
         self.stage = [None] * len(self.devs); self.transit = None
         if self.mode in ('pinned', 'peer'):
             from ..device import capacity       # (peer stages through the first card's buffer only)
-            capacity.check_host_pinned(CHUNK * (len(self.devs) if self.mode == 'pinned' else 1), f'{what}: pinned upload staging')
+            capacity.check_host_pinned(CHUNK * (len(self.devs) if self.mode == 'pinned' else 1), f'{what}: pinned upload staging',
+                                       capacity.STAGING_MARGIN_MIB)
 
     # -- the arms --------------------------------------------------------------------------------------------------------
     def up(self, a, name, card, role):

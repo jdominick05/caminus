@@ -94,6 +94,7 @@ def tp_ctx_bytes(g, max_ctx, idx=True, q8=True):
 
 
 HOST_KV_MARGIN_MIB = 4096   # host RAM left for everything else while the KV cache is pinned (kv_host)
+STAGING_MARGIN_MIB = 512   # check_host_pinned margin for the weight uploads' small pinned staging buffers
 
 
 def host_kv_room():
@@ -112,12 +113,15 @@ def check_host_kv(nbytes):
     return check_host_pinned(nbytes, 'host KV cache')
 
 
-def check_host_pinned(nbytes, what):
-    """refuse (CapacityError) nbytes of pinned host memory that would leave less than HOST_KV_MARGIN_MIB of MemAvailable or
-    pass the GTT page limit, before anything is allocated (the host KV cache, the weight uploads' pinned staging)"""
+def check_host_pinned(nbytes, what, margin_mib=None):
+    """refuse (CapacityError) nbytes of pinned host memory that would leave less than margin_mib (default
+    HOST_KV_MARGIN_MIB) of MemAvailable or pass the GTT page limit, before anything is allocated (the host KV cache, the
+    weight uploads' pinned staging, which passes the smaller STAGING_MARGIN_MIB: 64 MiB per card must not refuse a load
+    on a busy host that the old pageable path would have loaded)"""
+    margin = HOST_KV_MARGIN_MIB if margin_mib is None else margin_mib
     need = nbytes / MIB; ma, lim = host_kv_room()
-    if ma is not None and need + HOST_KV_MARGIN_MIB > ma:
-        raise CapacityError(f'{what} {need:.0f} MiB + {HOST_KV_MARGIN_MIB} MiB margin > MemAvailable {ma:.0f} MiB')
+    if ma is not None and need + margin > ma:
+        raise CapacityError(f'{what} {need:.0f} MiB + {margin} MiB margin > MemAvailable {ma:.0f} MiB')
     if lim is not None and need > 0.95 * lim:
         raise CapacityError(f'{what} {need:.0f} MiB > 95 % of the GTT page limit {lim:.0f} MiB (ttm pages_limit)')
     return need
