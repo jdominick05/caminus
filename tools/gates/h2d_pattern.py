@@ -56,7 +56,7 @@ def run(seconds=180.0, budget_mib=1024, seed=1, mode=None, log=None, max_uploads
     rng = np.random.default_rng(seed)
     up.begin('h2d_pattern', f'seed{seed}')
     t_end = time.monotonic() + seconds
-    rounds = i = 0; bad = []; buf = None
+    rounds = i = 0; bad = []; buf = None; w = None   # (w unbound if a round's first upload is refused)
     while time.monotonic() < t_end and (max_uploads is None or i < max_uploads):
         held, used = [], 0
         while used < budget_mib * MIB and (max_uploads is None or i < max_uploads):
