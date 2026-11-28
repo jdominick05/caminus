@@ -28,7 +28,7 @@ sys.path.insert(0, os.path.join(REPO, 'python'))
 import numpy as np
 import torch
 
-from caminus import ggufio
+from caminus import errors, ggufio
 from caminus.device import capacity
 from caminus.engine import upload
 from caminus.engine.q35_dense_tp import Dense35TP
@@ -137,8 +137,13 @@ def main(argv):
           f'log {"on" if os.environ.get("CAMINUS_UPLOAD_LOG") else "off"}', flush=True)
     loads = uploads = 0; bad = []
     for k in range(K):
-        t0 = time.perf_counter(); m = load_only(path, max_ctx=max_ctx, **kw); t1 = time.perf_counter()
+        t0 = time.perf_counter()
+        try: m = load_only(path, max_ctx=max_ctx, **kw)
+        except errors.UploadMismatch as e:   # the copy check refused the load: a mismatch, not a crash
+            loads += 1; bad.append(('load', k + 1, 'copy-check', f'refused: {e}')); print('MISMATCH load refused:', e, flush=True); break
+        t1 = time.perf_counter()
         n, nb, b = readback(m); t2 = time.perf_counter()
+        b += [(n, c, 'copy-check', f'caught a bad copy (attempt {a}, sum off by {d})') for n, c, a, d in m.h2d.bad]  # re-sent copies never reach the read-back
         loads += 1; uploads += m.h2d.n_up; bad += b
         print(f'load {k + 1}/{K}: {m.h2d.n_up} uploads, {m.h2d.n_bytes / 2 ** 30:.2f} GiB in {t1 - t0:.1f} s; read back {n} tensors, '
               f'{nb / 2 ** 30:.2f} GiB in {t2 - t1:.1f} s: {len(b)} mismatched', flush=True)

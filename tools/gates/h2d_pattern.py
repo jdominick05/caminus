@@ -20,6 +20,7 @@ sys.path.insert(0, os.path.join(REPO, 'python'))
 import numpy as np
 import torch
 
+from caminus import errors
 from caminus.device import capacity
 from caminus.engine import upload
 
@@ -61,7 +62,10 @@ def run(seconds=180.0, budget_mib=1024, seed=1, mode=None, log=None, max_uploads
         while used < budget_mib * MIB and (max_uploads is None or i < max_uploads):
             R, rb = shape_of(rng); cols = bool(i % 2)
             b = gen(i, R * rb); x = cut_of(b, R, rb, cols)
-            with torch.cuda.device(0): w = up.up(x, f'bench.{i}', 0, 'bench')
+            try:
+                with torch.cuda.device(0): w = up.up(x, f'bench.{i}', 0, 'bench')
+            except errors.UploadMismatch as e:   # the copy check refused this upload: a mismatch, not a crash
+                bad.append((i, f'copy check refused: {e}')); break
             held.append((i, R, rb, cols, w)); used += x.nbytes; del x, b; i += 1
         if buf is None:
             capacity.check_host_pinned(chunk or upload.CHUNK, 'h2d_pattern read-back buffer')
@@ -77,6 +81,9 @@ def run(seconds=180.0, budget_mib=1024, seed=1, mode=None, log=None, max_uploads
         torch.cuda.empty_cache()                     # (the cached blocks of this round's varied sizes: never past the budget)
         if bad: break
     up.finish()
+    # copies the uploader's check caught and re-sent never reach the read-back, so they count here (else a caught
+    # corruption would print PASS); CAMINUS_UPLOAD_CHECK=off tests the raw path (the check's sync can hide a race)
+    bad += [(n, f'copy check caught a bad copy (card {c}, attempt {a}, sum off by {d})') for n, c, a, d in up.bad]
     return dict(rounds=rounds, uploads=up.n_up, bytes=up.n_bytes, bad=bad, mode=up.mode)
 
 
