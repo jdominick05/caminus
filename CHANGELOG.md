@@ -4,6 +4,34 @@ Every release of Caminus, newest first. Speeds are measured on an RX 7900 XTX (t
 otherwise; where each number comes from is in [docs/dev/benchmarks.md](docs/dev/benchmarks.md). Patch releases (0.x.y)
 do not rerun the benchmarks; a number in a patch release's entry cites the pull request that measured it.
 
+## 0.4.1 (2026-11-28)
+
+A bug-fix release: on one card, a model's weights could occasionally load with a few pages of wrong bytes on the card,
+silently. Every model now loads through pinned host memory with a check on every copy. Nothing to do after upgrading.
+As a patch release it reruns no benchmarks; the numbers below cite the pull requests that measured them.
+
+### Fixed
+
+- **Weights could load wrong on one card, with no error.** A pageable host-to-card copy of a large tensor sometimes put
+  whole 4 KiB pages of stale data on the card (Qwen3.6-35B-A3B: 3 of 30 test loads under memory pressure; the host
+  bytes were right). Depending on where the pages landed, the model then served wrong or non-finite output. One-card
+  loads now stage through a 64 MiB pinned buffer per card, and every copy's word sum is checked against the host's: a
+  mismatch is copied again, and after two retries the load is refused (`UploadMismatch`, exit 75) instead of serving.
+  After the fix, 0 of 36 test loads were wrong. `CAMINUS_H2D=pageable` restores the old copy path,
+  `CAMINUS_UPLOAD_CHECK=off` turns the check off (#458).
+- **The one-card Qwen3-30B-A3B engine** copied straight from the file mapping and is now on the same checked path. The
+  old path also stalled under host memory pressure: 5 of 6 such test loads hung past two minutes; none do now. A quiet
+  load takes about 31-34 s on an RX 7900 XT (16-33 s before), from the extra host read (#460).
+- **The Coder's reader** (`qwen3-coder-next`, paused in the catalog) and its DFlash drafter read through the shared
+  pinned pool with the same check; load time is unchanged (72-78 s on two cards). Copies from card 0 to card 1 are not
+  checked yet (#461; open gaps in #462).
+
+### Faster
+
+- **Dense 27B decode at depth** (`swift-1.5`, `thinkingcap`): the split attention loads V values ahead and keeps its
+  query heads in LDS (#450), and its merge computes each split's factors once (#454). ThinkingCap on an RX 7900 XT, engine
+  level, at 32,768 tokens: 30.7 -> 28.2 ms per decode step; unchanged at short context. Output is bitwise identical.
+
 ## 0.4.0 (2026-11-25)
 
 Two MoE models on one gfx1100 card, writing and reading prompts on Caminus's own kernels: Qwen3-30B-A3B, and
