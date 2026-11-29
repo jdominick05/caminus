@@ -22,8 +22,8 @@ As a patch release it reruns no benchmarks; the numbers below cite the pull requ
 - **The one-card Qwen3-30B-A3B engine** copied straight from the file mapping and is now on the same checked path. The
   old path also stalled under host memory pressure: 5 of 6 such test loads hung past two minutes; none do now. A quiet
   load takes about 31-34 s on an RX 7900 XT (16-33 s before), from the extra host read (#460).
-- **The Coder's reader** (`qwen3-coder-next`, paused in the catalog) and its DFlash drafter read through the shared
-  pinned pool with the same check; load time is unchanged (72-78 s on two cards). Copies from card 0 to card 1 are not
+- **The Coder** (`coder`, Qwen3.8-Flash-Next on two cards) and its DFlash drafter now read through a shared pinned pool
+  with the same check; load time is unchanged (72-78 s). Copies from card 0 to card 1 are not
   checked yet (#461; open gaps in #462).
 
 ### Faster
