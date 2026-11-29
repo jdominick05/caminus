@@ -57,6 +57,20 @@ def _rope_mode(rope, who):
     return rope
 
 
+
+def qk_par_host(F, il, hd, theta_scale, eps, rope_table, what):
+    """the attention ops' per-layer block of layer il (OP_OWN_ATTN / OP_OWN_ATTS, Q3MoEOne and Q3MoETP) built on the host
+    from GGUF file F: q_norm | k_norm | theta_scale, eps (fp32), then rope_table (YaRN: freqs | mscale; None: none). A
+    norm that is not F32 [hd] is refused (a wrong length would shift the scalars and the table inside the block)"""
+    p, parts = f'blk.{il}.', []
+    for n in (p + 'attn_q_norm.weight', p + 'attn_k_norm.weight'):
+        t = F.T[n]
+        if t.type != 'F32' or t.n_values != hd: raise ValueError(f'{what}: {n} is {t.type} {list(t.shape)}, the tape needs F32 [{hd}]')
+        parts.append(t.pread(0, t.n_bytes).view(np.float32))
+    parts.append(np.array([theta_scale, eps], dtype=np.float32))
+    if rope_table is not None: parts.append(np.asarray(rope_table, np.float32))
+    return np.ascontiguousarray(np.concatenate(parts))
+
 class Q3MoEOne:
     def __init__(self, path, device=0, max_ctx=4096, limit_us=200_000, module=None, fused=True, rpt=16, per_wgp='card', gu=True, attn_batched=True, attn_one=True,
                  attn_split=True, splits=None, lmin=ATS_LMIN, vram_check=True, vram_extra_mib=0.0, max_retries=8,
@@ -245,31 +259,29 @@ class Q3MoEOne:
                                cache=(torch.zeros(self.cache_rows * k3.kv_pos_bytes(self.nkv * self.hd, True), dtype=torch.uint8, device='cuda')
                                       if self.q8 else torch.zeros(self.cache_rows * 2 * self.nkv * self.hd, dtype=torch.float16, device='cuda'))))
         for il, d in enumerate(self.L):
-            if len(d['ffn_gate_exps']) > 4:   # (the row-scale tile's fused gate | up: the gate's scales, then the up's)
-                d['gu_rs'] = torch.cat([d['ffn_gate_exps'][4], d['ffn_up_exps'][4]]).contiguous()
-                g, u = (f'blk.{il}.{r}.weight{SCALES}' for r in ('ffn_gate_exps', 'ffn_up_exps'))
-                if g in self.h2d.sums and u in self.h2d.sums:   # (a word sum adds over a concatenation of whole words)
-                    self.h2d.sums[f'blk.{il}.gu_rs'] = self.h2d.sums[g] + self.h2d.sums[u]
+            if len(d['ffn_gate_exps']) > 4: self._gu_rs(il, d)   # (the row-scale tile: the gate's scales, then the up's)
         self.out_norm = self._f32('output_norm.weight')
         self.head = self._w('output.weight')
         self.emb_dev = self.h2d.up(self.emb.pread(0, self.emb.n_bytes), 'token_embd.weight', 0, 'emb')
         self.h2d.check_sums(self.weight_sums())   # (each weight equals its checked copy: none changed after its upload)
 
     def _qk_par(self, il):
-        """OP_OWN_ATTN's per-layer block, q_norm | k_norm | theta_scale, eps (| the YaRN table: freqs, mscale), built on
-        the host from the file and uploaded once as blk.N.qk_par (checked and fingerprinted like the weights)"""
-        p = f'blk.{il}.'
-        nv = lambda n: self.F.T[p + n].pread(0, self.F.T[p + n].n_bytes).view(np.float32)
-        parts = [nv('attn_q_norm.weight'), nv('attn_k_norm.weight'), np.array([self.theta_scale, self.eps], np.float32)]
-        if self.rope is not None: parts.append(np.asarray(self.rope_table, np.float32))
-        return self.h2d.up(np.ascontiguousarray(np.concatenate(parts)), p + 'qk_par', 0, 'vec')
+        """layer il's qk_par (qk_par_host), uploaded once as blk.N.attn_qk_par (checked and fingerprinted like the weights)"""
+        b = qk_par_host(self.F, il, self.hd, self.theta_scale, self.eps, self.rope_table if self.rope is not None else None, 'Q3MoEOne')
+        return self.h2d.up(b, f'blk.{il}.attn_qk_par', 0, 'vec')
+
+    def _gu_rs(self, il, d):
+        """the row-scale tile's fused gate | up scales of layer il (block d), concatenated on the card from the two checked
+        uploads; its expected sum is theirs (a word sum adds over a concatenation of whole words), so check_sums covers it"""
+        d['gu_rs'] = torch.cat([d['ffn_gate_exps'][4], d['ffn_up_exps'][4]]).contiguous()
+        g, u = (f'blk.{il}.{r}.weight{SCALES}' for r in ('ffn_gate_exps', 'ffn_up_exps'))
+        if g in self.h2d.sums and u in self.h2d.sums: self.h2d.sums[f'blk.{il}.gu_rs'] = self.h2d.sums[g] + self.h2d.sums[u]
 
     # the bare tensors of a block that are weights: the block key -> its name after 'blk.N.' (the file tensor's; qk_par:
-    # uploaded under its own name by _qk_par; gu_rs: the row-scale tile's gate | up scales, concatenated on the card, its
-    # expected sum the two checked parts'); the matrices are (format, rows, K, w[, row scales]) tuples named
+    # uploaded under its own name by _qk_par; gu_rs: _gu_rs); the matrices are (format, rows, K, w[, row scales]) tuples named
     # blk.N.<key>.weight; the cache is state
     BARE = dict(attn_norm='attn_norm.weight', ffn_norm='ffn_norm.weight', q_norm='attn_q_norm.weight',
-                k_norm='attn_k_norm.weight', router='ffn_gate_inp.weight', qk_par='qk_par', gu_rs='gu_rs')
+                k_norm='attn_k_norm.weight', router='ffn_gate_inp.weight', qk_par='attn_qk_par', gu_rs='gu_rs')
     STATE = ('cache',)
 
     def weight_sums(self):
