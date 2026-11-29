@@ -326,7 +326,7 @@ class PrefillFeed:
         self.dev = torch.device(device)
         with torch.cuda.device(self.dev):
             self.mod = Module('pf_feed')
-            self.table = flashnext.DirectReader(self.path).read(self.te_offset, self.te_bytes, device=self.dev)   # raw IQ4_XS
+            self.table = flashnext.DirectReader(self.path).read(self.te_offset, self.te_bytes, device=self.dev, name='token_embd.weight')   # raw IQ4_XS
             self.err = torch.zeros(1, dtype=torch.int32, device=self.dev)
 
     def _devices(self, devices, n):
@@ -358,7 +358,7 @@ class PrefillFeed:
                 B['iota'][:n] = torch.arange(n, dtype=torch.int32, device=d); B['err'].zero_(); B['block'] = blk
                 self.buf2.append(B)
         with torch.cuda.device(self.devs2[0]):
-            flashnext.DirectReader(self.path).read(self.te_offset, self.te_bytes, out=self.buf2[0]['table'][:self.te_bytes])   # in place
+            flashnext.DirectReader(self.path).read(self.te_offset, self.te_bytes, out=self.buf2[0]['table'][:self.te_bytes], name='token_embd.weight')   # in place
         self.table2 = self.buf2[0]['table'][:self.te_bytes].view(self.n_vocab, self.te_rb)
 
     def device_chunks(self, hc):

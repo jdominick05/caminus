@@ -315,37 +315,96 @@ from . import k3
 
 
 class DirectReader:
-    """GGUF tensor bytes straight to the GPU with O_DIRECT reads, `threads` chunks in flight (each thread has its own
-    page-aligned staging buffer; preadv releases the GIL). Memory-mapping a 65 GB file on this 29 GB machine thrashes
-    the page cache (llama.cpp needs -lm dio for the same reason)."""
+    """GGUF tensor bytes straight to the GPU with O_DIRECT reads, `threads` chunks in flight (each piece reads into its own
+    page-aligned staging buffer, taken from a pool; preadv releases the GIL). Memory-mapping a 65 GB file on this 29 GB
+    machine thrashes the page cache (llama.cpp needs -lm dio for the same reason).
+    The buffers follow CAMINUS_H2D (engine/upload.py): pinned (the default) reads into pinned host buffers, so the card's
+    copy never reads pageable memory; each buffer is the largest power of two <= upload.CHUNK / threads (8 x 8 MiB by
+    default: a power of two, so the pinned allocator does not round it up), the pieces 12 KiB less. pageable keeps
+    anonymous buffers of `chunk` (64 MiB) each. A piece is a whole number of pages and at least MIN_CHUNK bytes (a
+    smaller chunk is refused). The buffers are one pool per process (_POOLS: every reader of a load shares them, so the
+    Coder, its drafter and the feed hold 64 MiB of pinned memory together, not each). peer (the qwen35 two-card arm,
+    which no DirectReader engine runs) reads as pinned.
+    Every host-to-card read is checked like Uploader.up's copies (CAMINUS_UPLOAD_CHECK): each piece's share of the
+    tensor's word sum is taken on the host from the buffer it is copied from (upload.host_word_sum with its offset: a
+    piece may start inside a word), and the tensor's sum on the card must equal their total, else the tensor is read
+    again (Uploader.checked: RETRIES, then UploadMismatch). With CAMINUS_UPLOAD_LOG each buffer writes a stage line and
+    each piece start / done lines (its host address and bytes), each read its own id for its check lines; the engines
+    frame their loads with self.h2d.loading. Copies a card makes from another card are not this reader's"""
+    _POOLS = {}            # (pinned, chunk) -> queue.SimpleQueue of _buf()'s buffers, shared by every reader in the process
+    MIN_CHUNK = 1 << 20    # bytes: the smallest piece (a smaller one would leave nothing to read past the 8 KiB overlap)
+
     def __init__(self, path, chunk=64 << 20, threads=8):
-        import threading
+        import queue
         from concurrent.futures import ThreadPoolExecutor
+        from . import upload
+        self.upload = upload
+        mode = upload.mode_of()
+        mode = 'pinned' if mode == 'peer' else mode      # (only the host-to-card source matters here)
+        self.h2d = upload.Uploader([0], mode, upload.UploadLog.from_env(), what=f'DirectReader {os.path.basename(path)}')
+        self.pinned = mode == 'pinned'
+        if self.pinned:
+            per = 1 << ((upload.CHUNK // max(1, int(threads))).bit_length() - 1)   # (a power of two <= CHUNK / threads)
+            chunk = min(chunk, per - 12288)                                       # (+ 8 KiB tail + 4 KiB alignment)
+        self.chunk = int(chunk) & ~4095
+        if self.chunk < self.MIN_CHUNK:
+            raise ValueError(f'DirectReader: pieces of {self.chunk} bytes ({threads} threads, chunk {chunk}): at least {self.MIN_CHUNK}')
         self.fd = os.open(path, os.O_RDONLY | os.O_DIRECT)
-        self.chunk, self.tls = chunk, threading.local()
+        self.bufs = DirectReader._POOLS.setdefault((self.pinned, self.chunk), queue.SimpleQueue()); self._empty = queue.Empty
         self.pool = ThreadPoolExecutor(threads)
 
-    def _piece(self, out, offset, lo, hi):
-        if not hasattr(self.tls, 'buf'): self.tls.buf = mmap.mmap(-1, self.chunk + 8192)
-        buf = self.tls.buf; done = lo
-        while done < hi:
-            pos = offset + done; base = pos & ~4095; skip = pos - base
-            want = (min(self.chunk, hi - done + skip) + 4095) & ~4095
-            n = os.preadv(self.fd, [memoryview(buf)[:want]], base)
-            take = min(n - skip, hi - done)
-            if take <= 0: raise IOError(f'short read at {pos}')
-            out[done:done + take].copy_(torch.frombuffer(buf, dtype=torch.uint8, count=take, offset=skip))
-            done += take
+    def _buf(self):
+        """a staging buffer from the pool (a new one when every buffer is in use: at most `threads` while one reader
+        reads at a time, as a load does): (pinned tensor or None, its writable numpy / mmap view, the view's offset in
+        the tensor, the view's host address)"""
+        try: return self.bufs.get_nowait()
+        except self._empty: pass
+        n = self.chunk + 8192
+        if not self.pinned:
+            import ctypes
+            m = mmap.mmap(-1, n); b = (None, m, 0, ctypes.addressof(ctypes.c_char.from_buffer(m)))
+        else:
+            t = torch.empty(n + 4096, dtype=torch.uint8, pin_memory=True); off = (-t.data_ptr()) % 4096   # (O_DIRECT: page-aligned)
+            b = (t, t.numpy()[off:off + n], off, t.data_ptr() + off)
+        if self.h2d.log.on: self.h2d.log.line('stage', card='direct', host=hex(b[3]), bytes=n, mode=self.h2d.mode)
+        return b
 
-    def read(self, offset, nbytes, device='cuda', out=None):
-        """nbytes at offset into a new uint8 tensor on device, or into out (a preallocated uint8 tensor of nbytes)"""
+    def _piece(self, out, offset, lo, hi, check, name):
+        """bytes lo .. hi of the tensor at offset into out; the host share of the tensor's word sum it copied (0 unchecked)"""
+        b = self._buf(); t, buf, boff, addr = b; done, s = lo, 0; log = self.h2d.log
+        try:
+            while done < hi:
+                pos = offset + done; base = pos & ~4095; skip = pos - base
+                want = (min(self.chunk, hi - done + skip) + 4095) & ~4095
+                n = os.preadv(self.fd, [memoryview(buf)[:want]], base)
+                take = min(n - skip, hi - done)
+                if take <= 0: raise IOError(f'short read at {pos}')
+                if check: s += self.upload.host_word_sum(np.frombuffer(buf, dtype=np.uint8, count=take, offset=skip), done)
+                src = torch.frombuffer(buf, dtype=torch.uint8, count=take, offset=skip) if t is None else t[boff + skip:boff + skip + take]
+                if log.on:
+                    uid = log.next_id(); c = out.device.index
+                    log.line('start', id=uid, tensor=name, card=c, reader=c, host=hex(addr + skip), bytes=take, role='direct', mode=self.h2d.mode)
+                out[done:done + take].copy_(src)   # (blocking: the buffer is rewritten only after the copy)
+                if log.on: log.line('done', id=uid)
+                done += take
+        finally: self.bufs.put(b)
+        return s
+
+    def read(self, offset, nbytes, device='cuda', out=None, name=None):
+        """nbytes at offset into a new uint8 tensor on device, or into out (a preallocated uint8 tensor of nbytes); name:
+        the tensor's, for the copy check's record, the log and the messages"""
         if out is None: out = torch.empty(nbytes, dtype=torch.uint8, device=device)
         assert out.dtype == torch.uint8 and out.is_contiguous() and out.numel() == nbytes, (out.dtype, out.numel(), nbytes)
         step = self.chunk - 8192
-        futs = [self.pool.submit(self._piece, out, offset, lo, min(nbytes, lo + step)) for lo in range(0, nbytes, step)]
-        for f in futs: f.result()
-        return out
+        chk = self.h2d.check; name = name or f'bytes {offset} +{nbytes}'
+        self.h2d.n_up += 1; self.h2d.n_bytes += nbytes
+        rid = self.h2d.log.next_id() if self.h2d.log.on else None
 
+        def once():
+            futs = [self.pool.submit(self._piece, out, offset, lo, min(nbytes, lo + step), chk, name) for lo in range(0, nbytes, step)]
+            return out, sum(f.result() for f in futs)
+        if not chk: return once()[0]
+        return self.h2d.checked(once, name, out.device.index, nbytes, str(out.device), uid=rid)
 
 EPS = 9.999999974752427e-07
 
@@ -455,13 +514,13 @@ class FlashNextK3:
     # -- weights ------------------------------------------------------------------------------------------------------
     def _raw(self, name):
         t = self.T[name]; a = t.data                   # memory-mapped view: only its shape is used, the bytes come via O_DIRECT
-        return dict(name=name, w=self.dr.read(int(t.data_offset), int(t.n_bytes)), fmt=t.tensor_type.name,
+        return dict(name=name, w=self.dr.read(int(t.data_offset), int(t.n_bytes), name=name), fmt=t.tensor_type.name,
                     rows=int(t.shape[1]) if len(t.shape) > 1 else 1, cols=int(t.shape[0]), rb=a.shape[-1] if a.ndim >= 2 else a.size,
                     slab=(a.shape[-2] * a.shape[-1]) if a.ndim == 3 else a.size)
 
     def _f32(self, name, shape=None):
         t = self.T[name]; assert t.tensor_type.name == 'F32', name
-        w = self.dr.read(int(t.data_offset), int(t.n_bytes)).view(torch.float32)
+        w = self.dr.read(int(t.data_offset), int(t.n_bytes), name=t.name).view(torch.float32)
         return w.reshape(shape) if shape else w
 
     def _mv(self, e, W, xq, out, dep, rpt=16, silu_scale=None, xf=None):
@@ -549,7 +608,7 @@ class FlashNextK3:
                 qn = e.rms_mul(res, self._f32(f'{p}.ple_norm_query.weight', (HC, D)), S['pqn'], EPS, dep=v_)   # after v_: pval ready
                 g_ = e.also(e.ple_gate(S['pkn'], S['pqn'], S['pval'], S['pgated'], S['pg'], dep=kn), qn)
                 dep = e.rms_mul(S['pgated'], self._f32(f'{p}.ple_norm_conv.weight', (HC, D)), S['pnrm'], EPS, dep=g_)
-                ct = self.T[f'{p}.ple_conv1d.weight']; cw = self.dr.read(int(ct.data_offset), int(ct.n_bytes))   # f16 bytes
+                ct = self.T[f'{p}.ple_conv1d.weight']; cw = self.dr.read(int(ct.data_offset), int(ct.n_bytes), name=ct.name)   # f16 bytes
                 dep = e.ple_conv(S['pnrm'].reshape(-1), cw, hist, S['pco'], pxp, dep=dep)
                 dep = e.add_sum(S['pgated'].reshape(-1), S['pco'], res.reshape(-1), dep=dep)
             M, inj = hc_mix(f'{p}.hc_attn', dep, post=post)

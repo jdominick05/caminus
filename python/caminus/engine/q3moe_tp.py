@@ -52,7 +52,7 @@ from ..device import capacity
 from . import k3, upload
 from .own_layout import q6k_planes
 from .q35_dense_tp import cut, vocab_cut
-from .q3moe_one import card_per_wgp, splits_for, ATS_SPLITS, ATS_LMIN, KV_FORMAT_Q8, _rope_mode
+from .q3moe_one import card_per_wgp, splits_for, ATS_SPLITS, ATS_LMIN, KV_FORMAT_Q8, _rope_mode, qk_par_host
 
 SPLITS_CAP = 128         # the most attention splits per kv head on a card (splits_cap); one card's engine caps at 64. A card holds half
                           # the kv heads, so 64 splits fill 128 of the XTX's 192 / the XT's 210 workgroups; the two-card
@@ -218,7 +218,7 @@ class Q3MoETP:
         self.tp_key = dict(exp_rows=self.exp_rows0, kv_heads=self.kv0, vocab_rows=self.vh)
         # VRAM, every term before the first allocation (the uploader's pinned staging is host memory, checked by it)
         terms = projection_terms(F, self.max_ctx, self.exp_rows0, self.kv0, self.vocab_share, self.splits_cap, q8=q8, yarn=self.rope is not None)
-        h2d = upload.mode_of(default=upload.TWO_CARD_DEFAULT)                     # (CAMINUS_H2D: how the weights reach the cards; engine/upload.py)
+        h2d = upload.mode_of()   # (CAMINUS_H2D: how the weights reach the cards; engine/upload.py)
         self.vram_mib = [sum(t.values()) / 2 ** 20 + 256 + e for t, e in zip(terms, upload.extra_mib(h2d, 2))]
         ex = [float(v) for v in vram_extra_mib]
         if vram_check:
@@ -259,7 +259,7 @@ class Q3MoETP:
         F = ggufio.GGUFFile(path)
         try:
             return [sum(t.values()) / 2 ** 20 + 256 + e for t, e in zip(projection_terms(F, max_ctx, exp_rows, kv_heads, vocab_share, splits_cap, q8, yarn),
-                                                                       upload.extra_mib(upload.mode_of(default=upload.TWO_CARD_DEFAULT), 2))]
+                                                                       upload.extra_mib(upload.mode_of(), 2))]
         finally: F.close()
 
     @staticmethod
@@ -308,16 +308,8 @@ class Q3MoETP:
         return out
 
     def _qk_par(self, il):
-        """OP_OWN_ATTS's block of layer il on the host: q_norm | k_norm | theta_scale, eps (fp32; Q3MoEOne's), then the YaRN
-        table in the long-context mode"""
-        p = f'blk.{il}.'
-        f = lambda n: self.F.T[n].pread(0, self.F.T[n].n_bytes).view(np.float32)
-        for n in (p + 'attn_q_norm.weight', p + 'attn_k_norm.weight'):
-            t = self.F.T[n]
-            if t.type != 'F32' or t.n_values != self.hd: raise ValueError(f'Q3MoETP: {n} is {t.type} {list(t.shape)}, the tape needs F32 [{self.hd}]')
-        return np.ascontiguousarray(np.concatenate([f(p + 'attn_q_norm.weight'), f(p + 'attn_k_norm.weight'),
-                                                    np.array([self.theta_scale, self.eps], dtype=np.float32)]
-                                                   + ([self.rope_table] if self.rope is not None else [])))   # (YaRN: + freq | mscale)
+        """OP_OWN_ATTS's block of layer il on the host (q3moe_one.qk_par_host, Q3MoEOne's)"""
+        return qk_par_host(self.F, il, self.hd, self.theta_scale, self.eps, self.rope_table if self.rope is not None else None, 'Q3MoETP')
 
     def _load(self):
         D, hd, nh, nkv, E, FF = self.D, self.hd, self.nh, self.nkv, self.n_exp, self.ffn

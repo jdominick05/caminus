@@ -1,12 +1,19 @@
-"""Host-to-card weight uploads of the dense qwen35 engines (engine/q35_dense.py one card, engine/q35_dense_tp.py two cards),
-behind one switch, with an optional upload log.
+"""Host-to-card weight uploads of the own-code engines (engine/q35_dense.py, engine/q35_moe.py and engine/q3moe_one.py
+one card, engine/q35_dense_tp.py and engine/q3moe_tp.py two cards, the drafters through their trunk's uploader), behind
+one switch, with a check of every copy and an optional upload log. engine/flashnext.py's DirectReader (the Coder, its
+DFlash drafter and feed, the paused GGUF engines) reads through the same switches into its own pinned buffers and checks
+each tensor with Uploader.checked.
 
-CAMINUS_H2D picks how a host array reaches a card (default pageable):
-  pageable  torch.from_numpy(a).to('cuda') under the caller's device: the engines' upload as it always was (a blocking copy
-            from ordinary memory; no staging, no added sync). The default, so a run without the switch measures the old path.
+CAMINUS_H2D picks how a host array reaches a card (default pinned, one card and two):
   pinned    one persistent pinned staging buffer per card, CHUNK bytes: numpy copies a chunk of the source into it, copy_
             moves it to the card, and torch.cuda.synchronize(card) runs before the buffer is written again. The source stays
-            referenced until that sync. The card never reads the source's own pages.
+            referenced until that sync. The card never reads the source's own pages. The default: pageable copies of large
+            routed-expert tensors left whole host pages of wrong bytes on the card in 3 of 30 loads (the source right;
+            one diffed: eight 4 KiB pages of the card copy wrong; 0 of 12 through the staging buffer under the same
+            memory pressure), and a pageable two-card load once faulted on the second card's SDMA engine.
+  pageable  torch.from_numpy(a).to('cuda') under the caller's device: the engines' old upload (a blocking copy from ordinary
+            memory; per the ROCclr source the HIP runtime pins the source's pages itself for copies over 1 MiB, unchecked
+            against the bundled runtime's version). Kept for A/B runs.
   peer      no card reads host memory but the first: the first card's arrays go through its pinned staging buffer as in
             pinned; every other card's array goes host -> that same staging buffer -> a CHUNK transit buffer on the first
             card (a sync of the first card) -> that card over peer access, with a sync of both cards before the staging and
@@ -15,6 +22,14 @@ pinned allocates CHUNK pinned host bytes per card, peer CHUNK pinned host bytes 
 capacity.check_host_pinned before they are allocated); peer also allocates a CHUNK transit buffer on the first card (extra_mib:
 the engines add it to that card's projection before they load). finish() drops both buffers after the load (torch's caching
 host allocator may keep the pinned block for reuse).
+
+The copy check (on by default; CAMINUS_UPLOAD_CHECK=off skips it, for A/B runs): after every copy, the card tensor's word sum
+(word_sum: its bytes as int32 words, summed exactly in int64) must equal the host source's (host_word_sum). A mismatch is
+reported on stderr, the bad copy dropped and the upload repeated, up to RETRIES times; then UploadMismatch (a
+NumericalFailure: caminus serve exits 75 at startup). The sums of the checked uploads stay in sums (by tensor name), so an
+engine can compare its load-end fingerprint with them (check_sums). The check reads the source once on the host (~10 GB/s)
+and the copy once on the card, and its read of the card waits for the copy, so in the pageable arm it also adds a sync per
+tensor that the plain copy never had.
 
 CAMINUS_UPLOAD_LOG=PATH (off by default) appends one line per event to PATH, written at once with os.write (no buffering;
 lines of several processes interleave whole):
@@ -31,6 +46,7 @@ lines of several processes interleave whole):
                   written at interpreter exit, so a crash leaves live buffers without a dropped line
   phase stage     card host bytes: a pinned staging buffer, at its allocation (live until finish() drops it)
   phase sync      card fills: the pinned / peer arms' syncs
+  phase check     id tensor attempt ok: the copy check's result for that copy (also on stderr when it failed)
   phase load      what=start|done|failed (+ engine, path base name, mode)
   phase exception type: an exception in the load or one that reached sys.excepthook / threading.excepthook
 tools/gates/sdma_classify.py reads it: a fault address -> live / freed / neither / ambiguous and the tensor."""
@@ -50,7 +66,7 @@ TRACE = None              # tests: a list that collects the arms' buffer events 
 ROLES = ('cut', 'mat', 'vec', 'emb', 'idx', 'bench')
 
 _ENV_KEYS = ('CAMINUS_H2D', 'HIP_VISIBLE_DEVICES', 'CUDA_VISIBLE_DEVICES', 'GLIBC_TUNABLES', 'LD_PRELOAD', 'PYTORCH_HIP_ALLOC_CONF',
-             'PYTORCH_CUDA_ALLOC_CONF', 'AMD_SERIALIZE_KERNEL', 'AMD_SERIALIZE_COPY', 'HSA_ENABLE_SDMA', 'CAMINUS_GUARD')
+             'PYTORCH_CUDA_ALLOC_CONF', 'AMD_SERIALIZE_KERNEL', 'AMD_SERIALIZE_COPY', 'HSA_ENABLE_SDMA', 'CAMINUS_GUARD', 'CAMINUS_UPLOAD_CHECK')
 _MEMINFO = ('MemTotal', 'MemFree', 'MemAvailable', 'Buffers', 'Cached', 'SwapCached', 'SwapTotal', 'SwapFree', 'AnonPages',
             'AnonHugePages', 'Shmem', 'Mlocked', 'Unevictable', 'Dirty', 'Writeback', 'CommitLimit', 'Committed_AS')
 _SYSFILES = (('thp.enabled', '/sys/kernel/mm/transparent_hugepage/enabled'),
@@ -64,17 +80,75 @@ _CGROUP_FILES = ('memory.max', 'memory.high', 'memory.current', 'memory.peak', '
                  'memory.events')
 
 
-# the default per engine: two cards stage through pinned memory (a pageable two-card load once faulted on the second
-# card's SDMA engine, cause unknown; the pinned path reads no pageable memory and passed every read-back), one card keeps
-# the plain pageable copy it has always used
-TWO_CARD_DEFAULT = 'pinned'
+DEFAULT = 'pinned'    # one card and two (module docstring: why not pageable)
+RETRIES = 2           # the copy check's repeated uploads of one tensor before UploadMismatch
+WSUM_WORDS = 1 << 20  # int32 words per word_sum chunk: its int64 partial sum is the only scratch
 
 
-def mode_of(env=None, default='pageable'):
-    """CAMINUS_H2D, or the engine's default when unset or empty; anything else is refused"""
+def mode_of(env=None, default=DEFAULT):
+    """CAMINUS_H2D, or the default when unset or empty; anything else is refused"""
     m = ((os.environ if env is None else env).get('CAMINUS_H2D') or default).strip()
     if m not in MODES: raise ValueError(f'CAMINUS_H2D={m!r}: one of {MODES}')
     return m
+
+
+def check_of(env=None):
+    """CAMINUS_UPLOAD_CHECK: on (the default, also when unset or empty) or off; anything else is refused"""
+    v = ((os.environ if env is None else env).get('CAMINUS_UPLOAD_CHECK') or 'on').strip()
+    if v not in ('on', 'off'): raise ValueError(f'CAMINUS_UPLOAD_CHECK={v!r}: on or off')
+    return v == 'on'
+
+
+def word_sum(t):
+    """int64 sum of a tensor's bytes as int32 words (the tail bytes zero-padded, summed on the host): a weight fingerprint,
+    exact (integer sums do not depend on order). Summed in WSUM_WORDS chunks into one int64 on the tensor's device, so the
+    card never holds more than one chunk's partial sum and the host waits once per tensor"""
+    b = t.reshape(-1).view(torch.uint8)
+    nw = b.numel() // 4
+    tot = 0
+    if nw:
+        w = b[:nw * 4].view(torch.int32)
+        acc = torch.zeros((), dtype=torch.int64, device=b.device)
+        for i in range(0, nw, WSUM_WORDS):
+            acc += w[i:i + WSUM_WORDS].sum(dtype=torch.int64)
+        tot = int(acc)
+    if b.numel() > nw * 4:
+        tot += host_word_sum(b[nw * 4:].cpu().numpy())
+    return tot
+
+
+def block_sums(blocks, bare, state, what, mats):
+    """an engine's weight fingerprint over its blocks (a list of dicts, one per layer): {name: word_sum} of every matrix
+    (mats(il, key, value) -> {name: card tensor}, None when the value is not one) and every bare tensor named in bare
+    (key -> its name after 'blk.N.'); a bare tensor in neither bare nor state is refused (a weight the fingerprint
+    would miss). The engines add their tensors outside the blocks"""
+    out = {}
+    for il, d in enumerate(blocks):
+        for k, v in d.items():
+            m = mats(il, k, v)
+            if m: out.update({n: word_sum(t) for n, t in m.items()})
+            elif isinstance(v, torch.Tensor):
+                if k in bare: out[f'blk.{il}.{bare[k]}'] = word_sum(v)
+                elif k not in state:
+                    raise ValueError(f'{what}.weight_sums: block {il} {k!r} is neither a weight (BARE) nor state (STATE)')
+    return out
+
+
+def host_word_sum(a, start=0):
+    """word_sum of a host array's bytes (np.add.reduce on the int32 view: ~10 GB/s on one core, no int64 copy). start:
+    the bytes' offset in a longer tensor; the sum is their share of the tensor's word sum (a word split between two parts
+    counts each part's bytes in their places, the top byte's sign in the part that holds it), so the parts of a tensor cut
+    anywhere add up to its sum"""
+    b = np.ascontiguousarray(a).reshape(-1).view(np.uint8)
+    k = start % 4
+    if k and b.size:
+        h = min(4 - k, b.size); w = np.zeros(4, np.uint8); w[k:k + h] = b[:h]
+        return int(w.view(np.int32)[0]) + host_word_sum(b[h:])
+    nw = b.size // 4
+    tot = int(np.add.reduce(b[:nw * 4].view(np.int32), dtype=np.int64)) if nw else 0
+    if b.size > nw * 4:
+        tot += int(np.concatenate([b[nw * 4:], np.zeros(4 - (b.size - nw * 4), np.uint8)]).view(np.int32)[0])
+    return tot
 
 
 def extra_mib(mode, ncards):
@@ -127,9 +201,12 @@ class UploadLog:
         s = f'{time.time():.6f} pid={os.getpid()} phase={phase}' + ''.join(f' {k}={v}' for k, v in kv.items())
         os.write(self.fd, (s.replace('\n', ' ') + '\n').encode())
 
+    _id_lock = threading.Lock()
+
     def next_id(self):
-        UploadLog._ids += 1
-        return UploadLog._ids
+        with UploadLog._id_lock:   # (DirectReader's pieces take ids from several threads)
+            UploadLog._ids += 1
+            return UploadLog._ids
 
     def env(self):
         """the environment lines: memory, swap, THP, the cgroup and its limits, the relevant variables"""
@@ -190,13 +267,17 @@ class UploadLog:
 
 
 class Uploader:
-    """up(a, name, card, role) -> a's copy on card devs[card] (module docstring: the three arms). The pageable arm must run
-    under the caller's torch.cuda.device(devs[card]), as the engines' uploads always did; the others name the device.
-    Counters: n_up, n_bytes; fills[card] / syncs[card] (pinned, peer)."""
+    """up(a, name, card, role) -> a's copy on card devs[card] (module docstring: the three arms and the copy check). The
+    pageable arm must run under the caller's torch.cuda.device(devs[card]), as the engines' uploads always did; the others
+    name the device. check None: CAMINUS_UPLOAD_CHECK. Counters: n_up, n_bytes; fills[card] / syncs[card] (pinned, peer);
+    retries (the copy check's repeated uploads) and bad (one (tensor, card, attempt, card sum - host sum) per failed check);
+    sums {tensor name: its checked word sum} (the last checked upload of that name)."""
 
-    def __init__(self, devs, mode=None, log=None, what='upload'):
+    def __init__(self, devs, mode=None, log=None, what='upload', check=None):
         self.devs = [int(d) for d in devs]
         self.mode = mode_of() if mode is None else mode
+        self.check = check_of() if check is None else bool(check)
+        self.retries = 0; self.bad = []; self.sums = {}
         if self.mode not in MODES: raise ValueError(f'h2d mode {self.mode!r}: one of {MODES}')
         if self.mode == 'peer' and len(self.devs) < 2:
             raise ValueError(f'{what}: CAMINUS_H2D=peer needs two cards (this engine has one); use pageable or pinned')
@@ -207,13 +288,53 @@ class Uploader:
         self.stage = [None] * len(self.devs); self.transit = None
         if self.mode in ('pinned', 'peer'):
             from ..device import capacity       # (peer stages through the first card's buffer only)
-            capacity.check_host_pinned(CHUNK * (len(self.devs) if self.mode == 'pinned' else 1), f'{what}: pinned upload staging')
+            capacity.check_host_pinned(CHUNK * (len(self.devs) if self.mode == 'pinned' else 1), f'{what}: pinned upload staging',
+                                       capacity.STAGING_MARGIN_MIB)
 
     # -- the arms --------------------------------------------------------------------------------------------------------
     def up(self, a, name, card, role):
+        """a's copy on the card, checked against a's word sum unless the check is off (the class docstring)"""
         self.n_up += 1; self.n_bytes += a.nbytes
+        if not self.check: return self._copy(a, name, card, role)
+        want = host_word_sum(a)
+        return self.checked(lambda: (self._copy(a, name, card, role), want), name, card, a.nbytes, f'card {self.devs[card]}')
+
+    def checked(self, copy, name, card, nbytes, where, uid=None):
+        """the copy check's loop (the class docstring) around copy() -> (the card tensor, its host source's word sum): the
+        card tensor once its sum matches, else the copy dropped and repeated up to RETRIES times, then UploadMismatch. card
+        goes into bad, where into the messages; uid: the log id of the check lines (None: the last upload's). Uploads that
+        are not up()'s (engine.flashnext.DirectReader's) use it too"""
+        for attempt in range(RETRIES + 1):
+            w, want = copy()
+            got = word_sum(w)
+            if self.log.on: self.log.line('check', id=UploadLog._ids if uid is None else uid, tensor=name, attempt=attempt, ok=int(got == want))
+            if got == want:
+                self.sums[name] = want
+                return w
+            self.bad.append((name, card, attempt, got - want))
+            del w                                                        # (never two card copies of one tensor)
+            last = attempt == RETRIES
+            print(f'{self.what}: the copy of {name} ({nbytes} bytes, {where}, {self.mode}) differs from its host source '
+                  f'(word sum off by {got - want}); ' + ('giving up' if last else f'uploading it again ({attempt + 1} of {RETRIES})'),
+                  file=sys.stderr, flush=True)
+            if not last: self.retries += 1
+        from ..errors import UploadMismatch
+        raise UploadMismatch(f'{self.what}: {name} differs from its host source after {RETRIES + 1} copies ({self.mode}); '
+                             f'the card or the host-to-card path corrupts uploads: refusing to serve')
+
+    def check_sums(self, now):
+        """now {tensor name: word sum} (an engine's fingerprint after its load): UploadMismatch when a name the copy check
+        verified has a different sum now (the weight changed on the card after its checked upload)"""
+        bad = sorted(n for n, v in now.items() if n in self.sums and self.sums[n] != v)
+        if bad:
+            from ..errors import UploadMismatch
+            raise UploadMismatch(f'{self.what}: {len(bad)} weights changed on the card after their checked upload: '
+                                 f'{bad[:8]}{" ..." if len(bad) > 8 else ""}: refusing to serve')
+
+    def _copy(self, a, name, card, role):
+        """one copy of a to the card in this uploader's arm (with its upload log lines)"""
         if not self.log.on and self.mode == 'pageable':
-            return torch.from_numpy(a).to('cuda')                       # (the default path, unchanged)
+            return torch.from_numpy(a).to('cuda')                       # (the old path: no staging, no sync of its own)
         uid = self.log.next_id() if self.log.on else 0
         if self.log.on:
             self.log.line('start', id=uid, tensor=name, card=card, reader=0 if self.mode == 'peer' else card,

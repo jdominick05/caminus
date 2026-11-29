@@ -145,7 +145,7 @@ class Qwen35One:
 
     def _full(self, name):
         t = self.T[name]
-        return self.dr.read(int(t.data_offset), int(t.n_bytes), device=self._devs())
+        return self.dr.read(int(t.data_offset), int(t.n_bytes), device=self._devs(), name=t.name)
 
     def _mat(self, name):
         """a whole GG matrix: dict(w, fmt, rows, cols, rb); a 1-row matrix may be stored 1-D"""

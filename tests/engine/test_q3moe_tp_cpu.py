@@ -19,7 +19,7 @@ calls (every tensor in host memory; nothing is launched).
     weights add up to more than the file's and less than twice it; past the file's context_length it is computed, not
     refused (and the engine refuses it); at splits_cap 128 the ATS term is that cap's scratch
   - the load: capacity.check runs (both cards, the projection) before the first allocation or upload; with CAMINUS_H2D
-    unset the uploader is built with 'pinned' (upload.TWO_CARD_DEFAULT) and the upload log from the environment; every kept
+    unset the uploader is built with 'pinned' (upload.DEFAULT) and the upload log from the environment; every kept
     tensor's host_bytes equals its upload
   - the prompt cache on it (caminus serve --cards 2): the checkpoint layout holds each card's own KV rows (its kv heads),
     no recurrent state, a slot within the registry's per-card slot projection; the cache key carries the two-card module,
@@ -309,8 +309,8 @@ check(ev[0] == 'check' and ev.count('check') == 1 and calls['devs'] == [0, 1]
       and all(abs(a - (b + e)) < 1e-9 for a, b, e in zip(calls['need'], pj, (5.0, 7.0))) and 'alloc' in ev and 'up' in ev and 'slots' in ev,
       f'capacity.check runs once on both cards with the projection + what follows ({calls["need"][0]:.1f} / {calls["need"][1]:.1f} MiB) before the '
       f'first allocation, upload or receive slot ({ev[:3]} ...)')
-check(calls['mode'] == 'pinned' == upload.TWO_CARD_DEFAULT and isinstance(calls['log'], upload.UploadLog) and m2.h2d.n_up == len(m2.uploads),
-      'with CAMINUS_H2D unset the uploader is built with \'pinned\' (upload.TWO_CARD_DEFAULT) and the upload log from the environment; every '
+check(calls['mode'] == 'pinned' == upload.DEFAULT and isinstance(calls['log'], upload.UploadLog) and m2.h2d.n_up == len(m2.uploads),
+      'with CAMINUS_H2D unset the uploader is built with \'pinned\' (upload.DEFAULT) and the upload log from the environment; every '
       'upload is kept for the read-back')
 host_eq = all(np.array_equal(np.ascontiguousarray(m.host_bytes(n, c, k, a)).reshape(-1).view(np.uint8),
                              w.contiguous().view(-1).view(torch.uint8).numpy()) for n, c, k, w, a in m.uploads)

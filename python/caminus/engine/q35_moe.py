@@ -42,7 +42,7 @@ from ..device import capacity
 from . import k3, upload, dec_q35m_attn
 from .own_layout import q6k_planes, iq_records, IQ_REC, IQ_PAD, q2k_records, iq1m_records
 from .q3moe_one import card_per_wgp
-from .q35_dense import RECURRENT, Q35Host, _wsum, _wsum_np, block_kinds, trunk_blocks   # (the dense line's host pass lifecycle, weight checks and block layout)
+from .q35_dense import RECURRENT, Q35Host, block_kinds, trunk_blocks   # (the dense line's host pass lifecycle, weight checks and block layout)
 
 MODULE = 'dec_q35m'
 
@@ -68,9 +68,6 @@ def kv_module(F, module=None, q8=False):
     if selected in k3.Q35MOE_KV_Q8_MODULES or selected in k3.Q35_KV_Q8_MODULES:
         raise ValueError(f'Moe35Own: {selected} requires q8=True')
     return selected
-
-
-WSUM_WORDS = 1 << 20   # int32 words per checksum chunk: its int64 cast is the only scratch (8 MiB, inside the 256 MiB working allowance)
 
 
 def yarn_table(theta_scale, n_rot, factor, n_ctx=None):
@@ -379,6 +376,7 @@ class Moe35Own(Q35Host):
         self.head = self._w('output.weight', self.vocab, D)
         self.emb_dev = self.h2d.up(self.emb.pread(0, self.emb.n_bytes), 'token_embd.weight', 0, 'emb')
         self.wsum0 = self.weight_sums()   # (the weights as uploaded: mark_broken compares against these)
+        self.h2d.check_sums(self.wsum0)   # (and each equals its checked copy: no weight changed after its upload)
 
     def _load_logged(self):
         """_load in the upload log's frame (engine/upload.py; Dense35TP._load_logged)"""

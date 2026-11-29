@@ -241,7 +241,7 @@ class FlashNextTP(FlashNextK3):
 
     def _full(self, name):
         t = self.T[name]
-        return self.dr.read(int(t.data_offset), int(t.n_bytes), device=self._dev(0))
+        return self.dr.read(int(t.data_offset), int(t.n_bytes), device=self._dev(0), name=name)
 
     def _info(self, name, w, rows, cols, rb, slab=None):
         t = self.T[name]
@@ -369,7 +369,8 @@ class FlashNextTP(FlashNextK3):
                 return memo[k]
             return g
         for n in names: setattr(self, n, cached(getattr(self, n)))
-        try: self._build_tapes()
+        try:
+            with self.dr.h2d.loading('FlashNextTP', self.path): self._build_tapes()   # (the upload log frames the load)
         finally:
             for n in names: self.__dict__.pop(n, None)
 
@@ -630,7 +631,7 @@ class FlashNextTP(FlashNextK3):
                 if il in self.ple_layers:                       # replicated (one layer, small)
                     kw, vw = self._rep(f'{p}.ple_key.weight'), self._rep(f'{p}.ple_value.weight')
                     nk_, nq_, nc_ = (self._rep_f32(f'{p}.ple_norm_{n}.weight', (HC, D)) for n in ('key', 'query', 'conv'))
-                    ct = self.T[f'{p}.ple_conv1d.weight']; cw = self.dr.read(int(ct.data_offset), int(ct.n_bytes), device=self._dev(0))
+                    ct = self.T[f'{p}.ple_conv1d.weight']; cw = self.dr.read(int(ct.data_offset), int(ct.n_bytes), device=self._dev(0), name=ct.name)
                     cws = [cw, cw.to(self._dev(1))]; cws = self.weights.setdefault(('ple_conv', f'{p}.ple_conv1d.weight'), cws)
                     for c in (0, 1):
                         with ON(c):

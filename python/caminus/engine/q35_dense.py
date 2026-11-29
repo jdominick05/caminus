@@ -71,31 +71,6 @@ def kv_module(F, module=None, q8=False):
     return selected
 
 
-WSUM_WORDS = 1 << 20   # int32 words per checksum chunk: its int64 cast is the only scratch (8 MiB, inside the 256 MiB working allowance)
-
-
-def _wsum(t):
-    """int64 sum of a device tensor's bytes as int32 words (the tail bytes zero-padded, summed on the host): a weight
-    fingerprint, computed in WSUM_WORDS chunks so the card never holds more than one chunk's int64 cast (no whole-tensor
-    copy: a 1 GB embedding would need 2 GB of unprojected scratch)"""
-    b = t.reshape(-1).view(torch.uint8)
-    nw = b.numel() // 4
-    tot = 0
-    if nw:
-        w = b[:nw * 4].view(torch.int32)
-        for i in range(0, nw, WSUM_WORDS):
-            tot += int(w[i:i + WSUM_WORDS].to(torch.int64).sum())
-    if b.numel() > nw * 4:
-        tot += _wsum_np(b[nw * 4:].cpu().numpy())
-    return tot
-
-
-def _wsum_np(b):
-    pad = (-b.size) % 4
-    if pad: b = np.concatenate([b, np.zeros(pad, np.uint8)])
-    return int(b.view(np.int32).astype(np.int64).sum())
-
-
 def trunk_blocks(F):
     """the number of blocks of the model's forward: block_count less the multi-token-prediction blocks after them"""
     return int(F.hp('block_count')) - int(F.hp('nextn_predict_layers') or 0)
@@ -270,16 +245,24 @@ class Q35Host:
         (Moe35Own: its slices past a depth)"""
         return [(self.E, self.h_st.tolist(), self.seg_names)]
 
+    # the bare tensors (not a _w dict) of a block that are weights: the block key -> the file tensor's name after
+    # 'blk.N.' (both engines: Moe35Own adds router and sh_inp); every other bare tensor of a block must be state (STATE)
+    BARE = dict(attn_norm='attn_norm.weight', post_norm='post_attention_norm.weight', router='ffn_gate_inp.weight',
+                sh_inp='ffn_gate_inp_shexp.weight', conv_w='ssm_conv1d.weight', dt='ssm_dt.bias', a='ssm_a',
+                nw='ssm_norm.weight', qn='attn_q_norm.weight', kn='attn_k_norm.weight')
+    STATE = ('conv_st', 'convx', 'gdn', 'cache')
+
     def weight_sums(self):
-        """{tensor name: int64 sum of its device bytes as int32 words (byte-padded)}: a cheap fingerprint of every weight
-        on the card (~16 GB at the card's read rate: tens of ms), taken at load and again when the engine breaks, so a
-        change says the weights were corrupted after the upload"""
-        out = {}
+        """{file tensor name: upload.word_sum of its device bytes}: a cheap fingerprint of every weight on the card (the
+        matrices, the bare norms / router / GDN vectors (BARE), the output norm, head and embedding; ~16 GB at the card's
+        read rate, one host wait per tensor), taken at load and again when the engine breaks, so a change says the
+        weights were corrupted after the upload. A bare block tensor neither in BARE nor STATE is refused (a weight the
+        fingerprint would miss)"""
         with torch.cuda.device(self.dev):
-            for d in self.L:
-                for v in d.values():
-                    if isinstance(v, dict) and 'w' in v: out[v['name']] = _wsum(v['w'])
-            out['output.weight'] = _wsum(self.head['w']); out['token_embd.weight'] = _wsum(self.emb_dev)
+            out = upload.block_sums(self.L, self.BARE, self.STATE, type(self).__name__,
+                                    lambda il, k, v: {v['name']: v['w']} if isinstance(v, dict) and 'w' in v else None)
+            out['output_norm.weight'] = upload.word_sum(self.out_norm)
+            out['output.weight'] = upload.word_sum(self.head['w']); out['token_embd.weight'] = upload.word_sum(self.emb_dev)
         return out
 
     def host_sums(self, names):
@@ -287,7 +270,7 @@ class Q35Host:
         out = {}
         for nm in names:
             b = self.emb.pread(0, self.emb.n_bytes) if nm == 'token_embd.weight' else self._w_host(nm)[1]
-            out[nm] = _wsum_np(np.ascontiguousarray(b).view(np.uint8).reshape(-1))
+            out[nm] = upload.host_word_sum(b)
         return out
 
     def selfcheck(self, toks=(248044, 9707, 11, 1879, 374)):
@@ -500,6 +483,7 @@ class Dense35Own(Q35Host):
         self.head = self._w('output.weight', self.vocab, D)
         self.emb_dev = self.h2d.up(self.emb.pread(0, self.emb.n_bytes), 'token_embd.weight', 0, 'emb')
         self.wsum0 = self.weight_sums()   # (the weights as uploaded: mark_broken compares against these)
+        self.h2d.check_sums(self.wsum0)   # (and each equals its checked copy: no weight changed after its upload)
 
     def _load_logged(self):
         """_load in the upload log's frame (engine/upload.py; Dense35TP._load_logged)"""
