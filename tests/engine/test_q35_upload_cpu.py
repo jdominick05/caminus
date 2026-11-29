@@ -28,7 +28,9 @@ torch.cuda calls (every tensor in host memory; the stand-in copy to a card makes
     refused), gu_rs's expected sum equal to its card sum, weight_sums covering them all and equal to the checked sums, a
     stray bare tensor refused, a router changed on the card refused
   - engine.flashnext.DirectReader: pinned (the default) and pageable buffers read a tensor in pieces to the same bytes with
-    its checked sum; a corrupted copy is read again, a persistent one refused; peer reads as pinned; readers share one buffer pool
+    its checked sum (1 MiB pieces, 3 threads, aligned and odd offsets; parts cut inside a word sum to the whole); a
+    corrupted copy is read again, a persistent one refused; the check off reads the same bytes; a piece under 1 MiB
+    refused; peer reads as pinned; the upload log's stage / start / done / check lines; readers share one buffer pool
 Prints PASS / FAIL lines and RESULT PASS | FAIL.
   python -I tests/engine/test_q35_upload_cpu.py --scratch DIR"""
 import argparse, contextlib, os, sys, types
@@ -637,39 +639,68 @@ check(got3['pageable'] == got3['pinned'] == got3[None] and modes3[None][0] == 'p
       f'its card sum; a stray bare tensor is refused; a router changed on the card is refused by name')
 
 # ---- engine.flashnext.DirectReader (the Coder, its drafter and feed, the paused GGUF engines): pinned buffers + the check ---
+import itertools
 from caminus.engine.flashnext import DirectReader
-PD = os.path.join(A.scratch, 'direct.bin'); OFF, NB = 3 * 4096 + 32, 100_003     # (a GGUF-aligned offset; a tail word)
-blob = np.random.default_rng(9).integers(0, 256, OFF + NB + 5000, dtype=np.uint8); blob.tofile(PD)
-want_b = blob[OFF:OFF + NB].tobytes(); want_s = upload.host_word_sum(blob[OFF:OFF + NB])
+MiB = 1 << 20
+# host_word_sum(part, start): a tensor cut anywhere (inside words too) sums to the whole's sum
+hb = np.random.default_rng(4).integers(0, 256, 4099, dtype=np.uint8); cuts = [0, 1, 2, 7, 1001, 1002, 4097, 4099]
+split_ok = sum(upload.host_word_sum(hb[x:y], x) for x, y in zip(cuts, cuts[1:])) == upload.host_word_sum(hb)
+PD = os.path.join(A.scratch, 'direct.bin'); NB = 2 * MiB + 1003                  # (several 1 MiB pieces; a tail word)
+blob = np.random.default_rng(9).integers(0, 256, 4 * MiB, dtype=np.uint8); blob.tofile(PD)
 res_d = {}
 for arm in ('pinned', 'pageable'):
-    with env(CAMINUS_H2D=arm, CAMINUS_UPLOAD_CHECK=None): dr = DirectReader(PD, chunk=16384, threads=3)
-    w = dr.read(OFF, NB, name='t.weight')
-    ok_read = bytes(w.numpy()) == want_b and dr.h2d.sums.get('t.weight') == want_s and dr.h2d.mode == arm
-    orig, calls = dr._piece, [0]
+    for OFF in (3 * 4096 + 32, 3 * 4096 + 33):                                    # (a GGUF-aligned offset; an odd one)
+        want_b = blob[OFF:OFF + NB].tobytes(); want_s = upload.host_word_sum(blob[OFF:OFF + NB])
+        with env(CAMINUS_H2D=arm, CAMINUS_UPLOAD_CHECK=None): dr = DirectReader(PD, chunk=MiB + 4095, threads=3)   # (3: not a power of two)
+        w = dr.read(OFF, NB, name='t.weight')
+        ok_read = bytes(w.numpy()) == want_b and dr.h2d.sums.get('t.weight') == want_s and dr.h2d.mode == arm and dr.chunk == MiB
+        orig, calls = dr._piece, itertools.count()
 
-    def flaky(out, offset, lo, hi, nbytes, check, orig=orig):
-        s_ = orig(out, offset, lo, hi, nbytes, check); calls[0] += 1
-        if calls[0] == 2: out[lo] ^= 0x5A                                     # (one bad copy in the first read)
-        return s_
-    dr._piece = flaky
-    se = sys.stderr; sys.stderr = io.StringIO()
-    w2 = dr.read(OFF, NB, name='t2.weight'); msg = sys.stderr.getvalue(); sys.stderr = se
-    ok_retry = bytes(w2.numpy()) == want_b and dr.h2d.retries == 1 and len(dr.h2d.bad) == 1 and 't2.weight' in msg
-    dr._piece = lambda out, offset, lo, hi, nbytes, check, orig=orig: (orig(out, offset, lo, hi, nbytes, check), out.__setitem__(lo, out[lo] ^ 1))[0]
-    sys.stderr = io.StringIO()
-    try: dr.read(OFF, NB, name='t3.weight'); refused_d = False
-    except UploadMismatch: refused_d = True
-    finally: sys.stderr = se
-    res_d[arm] = (ok_read, ok_retry, refused_d, dr.chunk, dr.pinned)
+        def flaky(out, offset, lo, hi, check, name, orig=orig):
+            s_ = orig(out, offset, lo, hi, check, name)
+            if next(calls) == 1: out[lo] ^= 0x5A                                 # (one bad copy in the first read; next() is atomic)
+            return s_
+        dr._piece = flaky
+        se = sys.stderr; sys.stderr = io.StringIO()
+        w2 = dr.read(OFF, NB, name='t2.weight'); msg = sys.stderr.getvalue(); sys.stderr = se
+        ok_retry = bytes(w2.numpy()) == want_b and dr.h2d.retries == 1 and len(dr.h2d.bad) == 1 and 't2.weight' in msg
+        dr._piece = lambda out, offset, lo, hi, check, name, orig=orig: (orig(out, offset, lo, hi, check, name), out.__setitem__(lo, out[lo] ^ 1))[0]
+        sys.stderr = io.StringIO()
+        try: dr.read(OFF, NB, name='t3.weight'); refused_d = False
+        except UploadMismatch: refused_d = True
+        finally: sys.stderr = se
+        with env(CAMINUS_H2D=arm, CAMINUS_UPLOAD_CHECK='off'): off_b = bytes(DirectReader(PD, chunk=MiB, threads=3).read(OFF, NB).numpy()) == want_b
+        res_d[(arm, OFF % 4)] = (ok_read, ok_retry, refused_d, off_b, dr.pinned)
+small = []
+for arm, kw in (('pageable', dict(chunk=MiB - 4096)), ('pinned', dict(threads=64)), ('pageable', dict(chunk=0))):
+    try:
+        with env(CAMINUS_H2D=arm): DirectReader(PD, **kw); small.append(False)
+    except ValueError as e: small.append('at least' in str(e))
 with env(CAMINUS_H2D='peer'): peer_d = DirectReader(PD).pinned
-with env(CAMINUS_H2D=None): dflt_d = DirectReader(PD); dflt_2 = DirectReader(PD)
-dflt_d.read(OFF, NB); dflt_2.read(OFF, NB)
+with env(CAMINUS_H2D=None):
+    dflt_d = DirectReader(PD); dflt_2 = DirectReader(PD); dflt_3 = DirectReader(PD, threads=3)
+    # the upload log: a stage line per buffer, start / done per piece (host address, bytes), the read's own id on its checks
+    LG = os.path.join(A.scratch, 'direct-ulog.txt')
+    with env(CAMINUS_UPLOAD_LOG=LG): dlg = DirectReader(PD, chunk=MiB + 8192, threads=3)   # (its own pool: new buffers, stage lines)
+    dlg.read(3 * 4096, NB, name='logged.weight')
+L_ = [ln.split() for ln in open(LG).read().splitlines()]
+ph = lambda p_: [dict(x.split('=', 1) for x in f[1:] if '=' in x) for f in L_ if f'phase={p_}' in f]
+st, dn, ck = ph('start'), ph('done'), ph('check')
+log_ok = (len(st) == len(dn) >= 3 and all(x['tensor'] == 'logged.weight' and x['role'] == 'direct' for x in st)
+          and sum(int(x['bytes']) for x in st) == NB and len(ck) == 1 and ck[0]['id'] not in {x['id'] for x in st}
+          and len(ph('stage')) >= 1)
+dflt_d.read(3 * 4096, NB); dflt_2.read(3 * 4096, NB)
 pool_n = dflt_d.bufs.qsize() if dflt_d.bufs is dflt_2.bufs else -1               # (one pool per process: <= threads buffers)
-check(all(v[:3] == (True, True, True) for v in res_d.values()) and res_d['pinned'][4] and not res_d['pageable'][4] and peer_d
-      and dflt_d.pinned and (dflt_d.chunk + 12288) * 8 == upload.CHUNK and 1 <= pool_n <= 8,
-      f'DirectReader: pinned (the default: 8 buffers of CHUNK / 8 bytes) and pageable read the same bytes in pieces and record '
-      f'the checked sum; a corrupted copy is read again, a persistent one refused with UploadMismatch; peer reads as pinned; two readers share one pool of buffers ({pool_n}) ({res_d})')
+check(split_ok and all(v[:4] == (True, True, True, True) for v in res_d.values()) and all(res_d[('pinned', o)][4] for o in (0, 1))
+      and not any(res_d[('pageable', o)][4] for o in (0, 1)) and all(small) and peer_d and log_ok
+      and dflt_d.pinned and (dflt_d.chunk + 12288) * 8 == upload.CHUNK and 1 <= pool_n <= 8
+      and dflt_3.chunk + 12288 == 16 * MiB,
+      f'DirectReader: pinned (the default: 8 buffers of CHUNK / 8 bytes; 3 threads: 16 MiB, a power of two) and pageable read '
+      f'the same bytes in 1 MiB pieces (aligned and odd file offsets, 3 threads) and record the checked sum (the parts\' '
+      f'sums add up when a cut falls inside a word: {split_ok}); a corrupted copy is read again, a persistent one refused '
+      f'with UploadMismatch; the check off reads the same bytes; a piece under 1 MiB is refused ({small}); peer reads as '
+      f'pinned; the upload log has a stage line per buffer and start / done per piece, the check its own id ({log_ok}); two '
+      f'readers share one pool of buffers ({pool_n}) ({res_d})')
 
 print('RESULT', 'PASS' if ok else 'FAIL')
 sys.exit(0 if ok else 1)

@@ -369,7 +369,8 @@ class FlashNextTP(FlashNextK3):
                 return memo[k]
             return g
         for n in names: setattr(self, n, cached(getattr(self, n)))
-        try: self._build_tapes()
+        try:
+            with self.dr.h2d.loading('FlashNextTP', self.path): self._build_tapes()   # (the upload log frames the load)
         finally:
             for n in names: self.__dict__.pop(n, None)
 

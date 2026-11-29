@@ -232,7 +232,9 @@ CLAUDE.md imports this file.
   serve exits 75); the one-card engines also compare their load-end `weight_sums` (`upload.block_sums`; bare norms, router, GDN vectors, qk_par
   included) with the checked sums. `engine/flashnext.py`'s DirectReader (the Coder, its DFlash drafter and prefill feed,
   the paused GGUF engines) follows the same switches: O_DIRECT reads into 8 pinned buffers of 8 MiB, one pool per process (pageable: the old
-  8 x 64 MiB anonymous ones), every tensor checked through `Uploader.checked`. The torch drafters in `decode/` do not.
+  8 x 64 MiB anonymous ones; a piece under 1 MiB is refused), every host-to-card read checked through `Uploader.checked`
+  and logged per piece (stage / start / done lines; FlashNextTP and DFlashK3 frame their loads). The copies FlashNextTP
+  and DFlashK3 make from card 0 to card 1 are not checked. The torch drafters in `decode/` do not use it.
   `CAMINUS_UPLOAD_LOG=PATH` (off by default) logs every copy (tensor, card, the card that reads host memory, host address,
   bytes, start / done / dropped / check), the environment and /proc/self/maps; `tools/gates/sdma_classify.py` reads it to place a
   fault address in a live, freed or both (ambiguous) source. `tests/engine/test_q35_upload_cpu.py` is its CPU test.

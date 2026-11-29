@@ -363,7 +363,7 @@ class DFlashK3:
         self.dr = DirectReader(path)
         self.path = path   # (the prompt cache's key fingerprints the drafter GGUF: caminus.cache.prompt)
         self._target_gguf = target_gguf
-        self._load()
+        with self.dr.h2d.loading('DFlashK3', path): self._load()   # (the upload log frames the drafter's load)
         self._buffers()
         self.engines = {kd: self._build(kd) for kd in ('inject', 'draft', 'fused', 'step')}
         torch.cuda.set_device(self.devs[0] if not self.solo else self.dx)

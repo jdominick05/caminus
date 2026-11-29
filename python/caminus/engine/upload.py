@@ -134,9 +134,16 @@ def block_sums(blocks, bare, state, what, mats):
     return out
 
 
-def host_word_sum(a):
-    """word_sum of a host array's bytes (np.add.reduce on the int32 view: ~10 GB/s on one core, no int64 copy)"""
+def host_word_sum(a, start=0):
+    """word_sum of a host array's bytes (np.add.reduce on the int32 view: ~10 GB/s on one core, no int64 copy). start:
+    the bytes' offset in a longer tensor; the sum is their share of the tensor's word sum (a word split between two parts
+    counts each part's bytes in their places, the top byte's sign in the part that holds it), so the parts of a tensor cut
+    anywhere add up to its sum"""
     b = np.ascontiguousarray(a).reshape(-1).view(np.uint8)
+    k = start % 4
+    if k and b.size:
+        h = min(4 - k, b.size); w = np.zeros(4, np.uint8); w[k:k + h] = b[:h]
+        return int(w.view(np.int32)[0]) + host_word_sum(b[h:])
     nw = b.size // 4
     tot = int(np.add.reduce(b[:nw * 4].view(np.int32), dtype=np.int64)) if nw else 0
     if b.size > nw * 4:
@@ -194,9 +201,12 @@ class UploadLog:
         s = f'{time.time():.6f} pid={os.getpid()} phase={phase}' + ''.join(f' {k}={v}' for k, v in kv.items())
         os.write(self.fd, (s.replace('\n', ' ') + '\n').encode())
 
+    _id_lock = threading.Lock()
+
     def next_id(self):
-        UploadLog._ids += 1
-        return UploadLog._ids
+        with UploadLog._id_lock:   # (DirectReader's pieces take ids from several threads)
+            UploadLog._ids += 1
+            return UploadLog._ids
 
     def env(self):
         """the environment lines: memory, swap, THP, the cgroup and its limits, the relevant variables"""
@@ -289,14 +299,15 @@ class Uploader:
         want = host_word_sum(a)
         return self.checked(lambda: (self._copy(a, name, card, role), want), name, card, a.nbytes, f'card {self.devs[card]}')
 
-    def checked(self, copy, name, card, nbytes, where):
+    def checked(self, copy, name, card, nbytes, where, uid=None):
         """the copy check's loop (the class docstring) around copy() -> (the card tensor, its host source's word sum): the
         card tensor once its sum matches, else the copy dropped and repeated up to RETRIES times, then UploadMismatch. card
-        goes into bad, where into the messages. Uploads that are not up()'s (engine.flashnext.DirectReader's) use it too"""
+        goes into bad, where into the messages; uid: the log id of the check lines (None: the last upload's). Uploads that
+        are not up()'s (engine.flashnext.DirectReader's) use it too"""
         for attempt in range(RETRIES + 1):
             w, want = copy()
             got = word_sum(w)
-            if self.log.on: self.log.line('check', id=UploadLog._ids, tensor=name, attempt=attempt, ok=int(got == want))
+            if self.log.on: self.log.line('check', id=UploadLog._ids if uid is None else uid, tensor=name, attempt=attempt, ok=int(got == want))
             if got == want:
                 self.sums[name] = want
                 return w

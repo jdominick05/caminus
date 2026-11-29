@@ -319,44 +319,59 @@ class DirectReader:
     page-aligned staging buffer, taken from a pool; preadv releases the GIL). Memory-mapping a 65 GB file on this 29 GB
     machine thrashes the page cache (llama.cpp needs -lm dio for the same reason).
     The buffers follow CAMINUS_H2D (engine/upload.py): pinned (the default) reads into pinned host buffers, so the card's
-    copy never reads pageable memory; all threads' buffers together are upload.CHUNK bytes (8 x 8 MiB, each request a
-    power of two so the pinned allocator does not round it up). pageable keeps the old anonymous buffers (8 x 64 MiB). The
-    buffers are one pool per process (_POOLS: every reader of a load shares them, so the Coder, its drafter and the feed
-    hold 64 MiB of pinned memory together, not each). peer (the qwen35 two-card arm, which no DirectReader engine runs)
-    reads as pinned. Every read is checked like Uploader.up's copies (CAMINUS_UPLOAD_CHECK): each piece's word sum is
-    taken on the host from the buffer it is copied from, and the tensor's sum on the card must equal their total, else
-    the tensor is read again (Uploader.checked: RETRIES, then UploadMismatch). h2d: the uploader whose counters and
-    record the reads join (None: one of its own)"""
-    _POOLS = {}   # (pinned, chunk) -> queue.SimpleQueue of _buf()'s buffers, shared by every reader in the process
+    copy never reads pageable memory; each buffer is the largest power of two <= upload.CHUNK / threads (8 x 8 MiB by
+    default: a power of two, so the pinned allocator does not round it up), the pieces 12 KiB less. pageable keeps
+    anonymous buffers of `chunk` (64 MiB) each. A piece is a whole number of pages and at least MIN_CHUNK bytes (a
+    smaller chunk is refused). The buffers are one pool per process (_POOLS: every reader of a load shares them, so the
+    Coder, its drafter and the feed hold 64 MiB of pinned memory together, not each). peer (the qwen35 two-card arm,
+    which no DirectReader engine runs) reads as pinned.
+    Every host-to-card read is checked like Uploader.up's copies (CAMINUS_UPLOAD_CHECK): each piece's share of the
+    tensor's word sum is taken on the host from the buffer it is copied from (upload.host_word_sum with its offset: a
+    piece may start inside a word), and the tensor's sum on the card must equal their total, else the tensor is read
+    again (Uploader.checked: RETRIES, then UploadMismatch). With CAMINUS_UPLOAD_LOG each buffer writes a stage line and
+    each piece start / done lines (its host address and bytes), each read its own id for its check lines; the engines
+    frame their loads with self.h2d.loading. Copies a card makes from another card are not this reader's"""
+    _POOLS = {}            # (pinned, chunk) -> queue.SimpleQueue of _buf()'s buffers, shared by every reader in the process
+    MIN_CHUNK = 1 << 20    # bytes: the smallest piece (a smaller one would leave nothing to read past the 8 KiB overlap)
 
-    def __init__(self, path, chunk=64 << 20, threads=8, h2d=None):
+    def __init__(self, path, chunk=64 << 20, threads=8):
         import queue
         from concurrent.futures import ThreadPoolExecutor
         from . import upload
         self.upload = upload
-        mode = upload.mode_of() if h2d is None else h2d.mode
+        mode = upload.mode_of()
         mode = 'pinned' if mode == 'peer' else mode      # (only the host-to-card source matters here)
-        self.h2d = h2d if h2d is not None else upload.Uploader([0], mode, upload.UploadLog.from_env(), what=f'DirectReader {os.path.basename(path)}')
+        self.h2d = upload.Uploader([0], mode, upload.UploadLog.from_env(), what=f'DirectReader {os.path.basename(path)}')
         self.pinned = mode == 'pinned'
-        self.chunk = min(chunk, upload.CHUNK // threads - 12288) if self.pinned else chunk   # (+ 8 KiB tail + 4 KiB alignment)
+        if self.pinned:
+            per = 1 << ((upload.CHUNK // max(1, int(threads))).bit_length() - 1)   # (a power of two <= CHUNK / threads)
+            chunk = min(chunk, per - 12288)                                       # (+ 8 KiB tail + 4 KiB alignment)
+        self.chunk = int(chunk) & ~4095
+        if self.chunk < self.MIN_CHUNK:
+            raise ValueError(f'DirectReader: pieces of {self.chunk} bytes ({threads} threads, chunk {chunk}): at least {self.MIN_CHUNK}')
         self.fd = os.open(path, os.O_RDONLY | os.O_DIRECT)
         self.bufs = DirectReader._POOLS.setdefault((self.pinned, self.chunk), queue.SimpleQueue()); self._empty = queue.Empty
         self.pool = ThreadPoolExecutor(threads)
 
     def _buf(self):
         """a staging buffer from the pool (a new one when every buffer is in use: at most `threads` while one reader
-        reads at a time, as a load does): (pinned tensor or
-        None, its writable numpy / mmap view, the view's offset in the tensor)"""
+        reads at a time, as a load does): (pinned tensor or None, its writable numpy / mmap view, the view's offset in
+        the tensor, the view's host address)"""
         try: return self.bufs.get_nowait()
         except self._empty: pass
         n = self.chunk + 8192
-        if not self.pinned: return None, mmap.mmap(-1, n), 0
-        t = torch.empty(n + 4096, dtype=torch.uint8, pin_memory=True); off = (-t.data_ptr()) % 4096   # (O_DIRECT: page-aligned)
-        return t, t.numpy()[off:off + n], off
+        if not self.pinned:
+            import ctypes
+            m = mmap.mmap(-1, n); b = (None, m, 0, ctypes.addressof(ctypes.c_char.from_buffer(m)))
+        else:
+            t = torch.empty(n + 4096, dtype=torch.uint8, pin_memory=True); off = (-t.data_ptr()) % 4096   # (O_DIRECT: page-aligned)
+            b = (t, t.numpy()[off:off + n], off, t.data_ptr() + off)
+        if self.h2d.log.on: self.h2d.log.line('stage', card='direct', host=hex(b[3]), bytes=n, mode=self.h2d.mode)
+        return b
 
-    def _piece(self, out, offset, lo, hi, nbytes, check):
-        """bytes lo .. hi of the tensor at offset into out; the host word sum of what it copied (0 unchecked)"""
-        b = self._buf(); t, buf, boff = b; done, s = lo, 0
+    def _piece(self, out, offset, lo, hi, check, name):
+        """bytes lo .. hi of the tensor at offset into out; the host share of the tensor's word sum it copied (0 unchecked)"""
+        b = self._buf(); t, buf, boff, addr = b; done, s = lo, 0; log = self.h2d.log
         try:
             while done < hi:
                 pos = offset + done; base = pos & ~4095; skip = pos - base
@@ -364,30 +379,32 @@ class DirectReader:
                 n = os.preadv(self.fd, [memoryview(buf)[:want]], base)
                 take = min(n - skip, hi - done)
                 if take <= 0: raise IOError(f'short read at {pos}')
-                if check:   # (whole int32 words of the tensor in every piece but its last: the pieces' sums add up)
-                    if done % 4 or (take % 4 and done + take != nbytes):
-                        raise ValueError(f'DirectReader: a piece at byte {done} (+{take}) of a {nbytes}-byte tensor at file offset {offset} is not word-aligned')
-                    s += self.upload.host_word_sum(np.frombuffer(buf, dtype=np.uint8, count=take, offset=skip))
+                if check: s += self.upload.host_word_sum(np.frombuffer(buf, dtype=np.uint8, count=take, offset=skip), done)
                 src = torch.frombuffer(buf, dtype=torch.uint8, count=take, offset=skip) if t is None else t[boff + skip:boff + skip + take]
+                if log.on:
+                    uid = log.next_id(); c = out.device.index
+                    log.line('start', id=uid, tensor=name, card=c, reader=c, host=hex(addr + skip), bytes=take, role='direct', mode=self.h2d.mode)
                 out[done:done + take].copy_(src)   # (blocking: the buffer is rewritten only after the copy)
+                if log.on: log.line('done', id=uid)
                 done += take
         finally: self.bufs.put(b)
         return s
 
     def read(self, offset, nbytes, device='cuda', out=None, name=None):
         """nbytes at offset into a new uint8 tensor on device, or into out (a preallocated uint8 tensor of nbytes); name:
-        the tensor's, for the copy check's record and messages"""
+        the tensor's, for the copy check's record, the log and the messages"""
         if out is None: out = torch.empty(nbytes, dtype=torch.uint8, device=device)
         assert out.dtype == torch.uint8 and out.is_contiguous() and out.numel() == nbytes, (out.dtype, out.numel(), nbytes)
         step = self.chunk - 8192
-        chk = self.h2d.check
+        chk = self.h2d.check; name = name or f'bytes {offset} +{nbytes}'
         self.h2d.n_up += 1; self.h2d.n_bytes += nbytes
+        rid = self.h2d.log.next_id() if self.h2d.log.on else None
 
         def once():
-            futs = [self.pool.submit(self._piece, out, offset, lo, min(nbytes, lo + step), nbytes, chk) for lo in range(0, nbytes, step)]
+            futs = [self.pool.submit(self._piece, out, offset, lo, min(nbytes, lo + step), chk, name) for lo in range(0, nbytes, step)]
             return out, sum(f.result() for f in futs)
         if not chk: return once()[0]
-        return self.h2d.checked(once, name or f'bytes {offset} +{nbytes}', out.device.index, nbytes, str(out.device))
+        return self.h2d.checked(once, name, out.device.index, nbytes, str(out.device), uid=rid)
 
 EPS = 9.999999974752427e-07
 
