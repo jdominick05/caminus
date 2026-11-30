@@ -174,8 +174,8 @@ headings, counts and the time stamp):
 - your messages on the goal (steers, nudges, answers to its questions), word for word, newest first, as many as fit
   8 KB. One that does not fit is folded to its first line (160 characters) and an older one that still fits stays
   whole; the folded ones are counted, up to 2 KB of first lines and then how many more there are. No message is cut
-  mid-text, except the newest when its text alone is longer than 8 KB: it keeps its head and says how much is not
-  restated. The note that your message settled a request (`--settle`) is restated with that message (the CLI names the
+  mid-text, except the newest when its text alone is longer than the budget (8 KB, or less on a small window, below):
+  it keeps its head and says how much is not restated. The note that your message settled a request (`--settle`) is restated with that message (the CLI names the
   message in the settle); when you withdrew the message before the agent read it, the note stays the harness's and
   says so;
 - the harness's own notes (gate results, nudges, cut-off warnings, a root command's or a hand-off's result) and
@@ -184,12 +184,23 @@ headings, counts and the time stamp):
 
 Each compaction restates from the stored messages, not from the previous summary, so a message one compaction kept,
 the next keeps, until newer messages of yours take its room; it replaces an earlier restatement in the history it
-keeps. On a window the whole restatement does not fit (or would leave past the compaction trigger), it is folded
-harder, to half, a quarter, then headings and counts, before the compaction gives up. Each `compacted` event says
-what was restated (`restated`: `owner_whole` and `owner_folded`, the ids restated whole and by their first lines,
-`owner_unshown` the count not shown at all, `owner_cut`, `goal_cut`, `notes_kept` / `notes_total`, `peers_kept` /
-`peers_total`, `settles_attached` / `settles_unattached`, `dropped_earlier`, `scale`, `chars`):
-`caminus ember agent events NAME` lists them. `owner_unshown` above 0 means some of your messages were not restated.
+keeps. On a window the whole restatement does not fit, or would leave past the compaction trigger, it gets smaller
+step by step: first the goal's copy goes (the conversation's first message keeps the goal whole), then every budget
+above, the 8 KB cut threshold included, shrinks to half, a quarter, then nothing (headings and counts). Only a result
+below the trigger is kept (a `/compact` needs only the window); past the last step the compaction gives up with an
+error that says so, rather than compact again on every turn.
+
+Each `compacted` event says what was restated, in `restated` (`caminus ember agent events NAME` lists them):
+
+- after a summary (`tier: summary`): `owner_whole`, `owner_cut_ids` and `owner_folded`, the messages restated whole,
+  cut, and by their first lines, each named by its inbox id, which stays the same from sending through every later
+  compaction (`steer-N` for one from before that id was kept); `owner_unshown` the count not shown at all, `owner_cut`
+  the characters cut; `goal_copy`, `goal_cut`, `notes_kept` / `notes_total`, `peers_kept` / `peers_total`,
+  `settles_attached` / `settles_unattached`, `dropped_earlier`, `scale`, `chars`. Every `owner_*` key is there, empty
+  when there is nothing to list. `owner_unshown` above 0 means some of your messages were not restated;
+- after a trim, the tier with no model call that only stubs old tool outputs (`tier: trim`): nothing is restated,
+  since nothing was summarized; `owner_removed` counts your messages the trim took out of the history, and should
+  always be 0.
 
 `define_done` states what done looks like as something checkable, and `verify`
 records what the check actually showed. `finish` is refused while the goal has
@@ -208,7 +219,9 @@ runs (in the agent's home, with the terminal's environment: `$WORKSPACE`, no mod
 key); a non-zero exit refuses the finish and its output becomes the next prompt,
 naming any variable the gate uses that is not set there. The
 **judge** is a fresh model call with no tools that sees the goal, the done check,
-the human's steers and the recorded evidence, not the agent's reasoning, and
+the human's steers, the root commands and GitHub hand-offs the human approved or denied (each with its exit code
+and the tail of its output: their results are the harness's notes, not steers), and the recorded evidence, not the
+agent's reasoning, and
 answers met, not yet or wait. Not yet refuses the finish with what is missing;
 after three in a row the advisor is asked what the agent should try differently,
 and its advice goes back with a fresh set of tries (without an advisor, or past

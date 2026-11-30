@@ -1,5 +1,6 @@
 """The resident agent: receive goals, reason, use the OS, ask, and wait durably."""
 from contextlib import contextmanager
+import collections
 import re
 import fcntl
 import getpass
@@ -259,9 +260,10 @@ RESTATE_LINE = 160       # one folded message's first line
 RESTATE_NOTES = 4096     # the harness's notes and peers' mail, after the owner's words, plus the owner's unused room
 RESTATE_PEERS = 1024     # of that, kept for peers' mail when there is any (gate notes cannot starve it)
 RESTATE_MAX = RESTATE_GOAL + RESTATE_OWNER + RESTATE_FOLDED + RESTATE_NOTES + 1024   # in all: + headings, counts, stamp
-# A window the full restatement does not fit (a small model, a free-time context cap) gets it folded harder, down to
-# its headings and counts, before a compaction gives up (`_compact`).
-RESTATE_SCALES = (1, .5, .25, 0)
+# A window the full restatement does not fit, or that it would leave past the compaction trigger (a small model, a
+# free-time context cap), gets it smaller step by step before a compaction gives up (`_compact`): (goal copy, scale of
+# the rest). The goal's copy goes first: the transcript's first message keeps the goal whole anyway.
+RESTATE_LEVELS = ((True, 1), (False, 1), (False, .5), (False, .25), (False, 0))
 GOAL_HEADING = '[goal, restated verbatim after compaction]'
 OWNER_HEADING = ("[your human's messages on this goal (steers, nudges, their answers to your questions), restated "
                  'verbatim after compaction, newest first]')
@@ -839,10 +841,24 @@ class Runtime:
                                              (gid, text, 'settle' if settled else 'nudge', source)).lastrowid
                 self.store.settle_request(r['id'], 'done')
                 # by: 'timeout' when nobody answered (the owner's record says "timed out", not a human's no)
+                # A root command's or a hand-off's outcome is named here for the finish judge (judge.evidence): its
+                # note is the harness's, which the judge's HUMAN STEERS leave out, so the owner's approval went unseen.
+                decided = {}
+                if d['name'] in ('ask_root', 'github_handoff'):
+                    from . import github
+                    args = d.get('args') or {}
+                    try:
+                        what = ((result.get('cmd') or args.get('command')) if d['name'] == 'ask_root'   # (as run: edited)
+                                else github.describe(args))
+                    except ValueError:
+                        what = args.get('action', '')
+                    decided = dict(name=d['name'], what=str(what or '')[:300], rc=result.get('rc'),
+                                   tail=str(result.get('out') or result.get('url') or result.get('err')
+                                            or result.get('reason') or '')[-300:])
                 self.store.event('request_answered', dict(request=d['rid'], decision=result.get('decision'),
                                                           by=result.get('by', ''),
                                                           **(dict(note=note, message=result.get('message'))
-                                                             if settled else {})), gid)
+                                                             if settled else {}), **decided), gid)
 
     def open_requests(self, gid):
         return [json.loads(r['data'])['rid'] for r in self.store.db.execute(
@@ -1817,23 +1833,29 @@ class Runtime:
                     self.store.event('report', dict(level='need_you', text=result['pause']), action['goal'])
         return True
 
-    def _restate_goal(self, gid, messages, report=None, scale=1):
+    def _restate_goal(self, gid, messages, report=None, scale=1, goal_copy=True):
         """Put the human's own words back after a compaction: the goal, then every message of theirs, verbatim, then the
         harness's notes and peers' mail.
 
-        Bounded on purpose (`RESTATE_*`, each times `scale`): restating everything would rebuild the very prompt
+        Bounded on purpose (`RESTATE_*`, each times `scale`; without `goal_copy` the goal is named, not copied: the
+        transcript's first message holds it whole): restating everything would rebuild the very prompt
         compaction just shrank. Each part has its own budget, so neither a long goal nor a churning gate takes the
         owner's room. A function of the stored rows alone: a message one compaction kept, the next keeps, until newer
         words of the owner's take its room (`_restate_owner`). `report` gets what was restated and what was not (the
         `compacted` event's `restated`)."""
         budget = lambda n: int(n * scale)
         report = {} if report is None else report
-        report.update(scale=scale, goal_cut=0)
+        report.update(tier='summary', scale=scale, goal_copy=goal_copy, goal_cut=0, owner_whole=[], owner_folded=[],
+                      owner_unshown=0, owner_cut_ids=[], owner_cut=0)
         g = self.store.goal(gid)
         parts = []
         # (the prompt column: the first message also carries the time it was sent)
         goal_text = (g.get('prompt') or (messages[0].get('content') if messages else '') or '').strip()
-        if goal_text:
+        if goal_text and not goal_copy:
+            report['goal_cut'] = len(goal_text)
+            parts.append(GOAL_HEADING + '\n[the goal is the first message of this conversation, kept whole there; '
+                         'not repeated here]')
+        elif goal_text:
             keep = goal_text[:budget(RESTATE_GOAL)]
             report['goal_cut'] = len(goal_text) - len(keep)
             parts.append(GOAL_HEADING + '\n' + keep +
@@ -1960,7 +1982,13 @@ class Runtime:
                     + ''.join('\n' + line for line in lines))
             if len(lines) < len(folded):
                 out += '\n[and %d more, not shown]' % (len(folded) - len(lines))
-        return out, used, dict(owner_whole=[st['id'] for st, _ in whole], owner_folded=[st['id'] for st in folded[:len(lines)]],
+        # The report names each message by its inbox row (`origin`), which it keeps from sending to every later
+        # compaction (the label changes from `inbox-N` to the steer's id once it is applied); a row from before
+        # `steers.inbox` existed is named `steer-N`.
+        rid = lambda st: st['origin'] if st.get('origin') is not None else 'steer-%s' % st['id']
+        return out, used, dict(owner_whole=[rid(st) for st, _ in whole if not (cut and st is whole[0][0])],
+                               owner_cut_ids=[rid(whole[0][0])] if cut else [],
+                               owner_folded=[rid(st) for st in folded[:len(lines)]],
                                owner_unshown=len(folded) - len(lines), owner_cut=cut)
 
     def context_note(self, gid, tokens, size):
@@ -2021,9 +2049,22 @@ class Runtime:
                 if after <= target_tokens and after + reserve < size:
                     self.store.update(gid, messages=trimmed)
                     self.store.stamped.pop(gid, None)   # the stubs may hold its last stamp: the next result is stamped
+                    # restated on this tier too: nothing is restated (no summary replaced anything), and the owner's
+                    # messages must all still be in the history as they were; owner_removed counts any that are not.
+                    users = collections.Counter(m.get('content') if isinstance(m.get('content'), str) else
+                                                json.dumps(m.get('content')) for m in trimmed if m.get('role') == 'user')
+                    removed_users = 0
+                    for m in messages:
+                        if m.get('role') == 'user':
+                            key = m.get('content') if isinstance(m.get('content'), str) else json.dumps(m.get('content'))
+                            if users[key]:
+                                users[key] -= 1
+                            else:
+                                removed_users += 1
                     self.store.event('compacted', dict(tier='trim', trimmed=count, chars=removed, before=len(messages),
                                      after=len(trimmed), before_tokens=before_tokens, after_tokens=after,
-                                     trigger_tokens=trigger_tokens, target_tokens=target_tokens), gid)
+                                     trigger_tokens=trigger_tokens, target_tokens=target_tokens,
+                                     restated=dict(tier='trim', owner_removed=removed_users)), gid)
                     self.context_note(gid, after, size)
                     return trimmed, True
                 messages = trimmed
@@ -2129,17 +2170,18 @@ class Runtime:
             raise ModelContextError('compaction did not reduce the context; shorten the goal or memory')
         # The human's own words go back after the summary: fixed overhead, checked against the window but
         # not against "must be smaller" - on a short goal that overhead is legitimately the larger part. A window it
-        # does not fit (or that it would leave past the trigger, compacting every turn) gets it folded harder, down to
-        # its headings and counts (RESTATE_SCALES), before the compaction gives up.
-        for scale in RESTATE_SCALES:
+        # does not fit, or that it would leave past the trigger (so every turn compacted again), gets it smaller step
+        # by step (RESTATE_LEVELS: the goal's copy first, then the rest down to headings and counts); a /compact
+        # needs only the window. Past the last step the compaction gives up rather than leave the context over.
+        for goal_copy, scale in RESTATE_LEVELS:
             report = dict(dropped_earlier=dropped)
-            restated = self._restate_goal(gid, compacted, report, scale)
+            restated = self._restate_goal(gid, compacted, report, scale, goal_copy)
             restated_tokens = self.model.tokens([system,*restated,*tail],self.tools)
-            if restated_tokens + reserve < size and (force or restated_tokens < trigger_tokens or not scale):
+            if restated_tokens + reserve < size and (force or restated_tokens < trigger_tokens):
                 break
         else:
-            raise ModelContextError('the goal does not fit the model window even with its restatement folded to '
-                                    'counts; shorten the goal')
+            raise ModelContextError('the goal and its restated messages do not fit below the compaction trigger even '
+                                    'folded to counts; shorten the goal or memory, or use a bigger window')
         compacted, after_tokens = restated, restated_tokens
         self.store.update(gid, messages=compacted)
         # restated: what the restatement kept (`_restate_goal`'s report), so a session's events show whether a given

@@ -168,7 +168,10 @@ on the same `send` settles that pending request with the message, after the mess
 answer as `decision: "settled"`, `by: "owner"` (the agent's own `withdraw` writes `by: "agent"`), which ends only the
 request and is never a yes. The answer also names the inbox row of the message (`message`); the resident files the
 note it delivers for an owner's settle as kind `settle`, its `request_answered` event names that row and the note's
-(`message`, `note`), and a compaction restates the note with that message (docs/resident-agent.md, "The loop"). Not `withdrawn`, the cancel tombstone: a resident from before settling cancels the goal on
+(`message`, `note`), and a compaction restates the note with that message (docs/resident-agent.md, "The loop"). For
+a root request or a GitHub hand-off the event also names the tool (`name`), the command or action (`what`), its exit
+code (`rc`) and the last 300 characters of its output (`tail`): the finish judge's brief lists them, since that answer
+is filed as the harness's note, not as a steer. Not `withdrawn`, the cancel tombstone: a resident from before settling cancels the goal on
 that, and reads `settled` as an invalid answer, which only ends the request.
 
 Memory: the agent's `~/MEMORY.md` (seeded by `setup` from `ember/prompt.py`'s MEMORY_TEMPLATE) is its

@@ -9741,7 +9741,7 @@ for line in sys.stdin:
         rt=Runtime(self.home,model=BoundedModel())
         try:
             gid=rt.store.enqueue('Read many logs.')
-            history=list(rt.store.goal(gid)['messages'])
+            history=list(rt.store.goal(gid)['messages'])+[dict(role='user',content='[steer #1] only the kernel log')]
             for i in range(12):
                 msg=call('terminal',dict(command=f'cat log{i}'))
                 history+=[msg,dict(role='tool',tool_call_id=msg['tool_calls'][0]['id'],content=f'log {i} '+'x'*60000)]
@@ -9755,6 +9755,7 @@ for line in sys.stdin:
             self.assertEqual(len(out),len(history),'nothing is dropped or reordered: tool calls keep their results')
             ev=next(e for e in rt.store.events() if e['kind']=='compacted')['data']
             self.assertEqual((ev['tier'],ev['trimmed']),('trim',12))
+            self.assertEqual(ev['restated'],dict(tier='trim',owner_removed=0),'the trim tier says it removed no message')
             # history that is mostly the agent's own text still needs the summary
             talk=list(rt.store.goal(gid)['messages'])+[dict(role='assistant',content='thinking '*9000) for _ in range(12)]
             out,done=rt._compact(gid,talk)
@@ -10820,9 +10821,12 @@ for line in sys.stdin:
                         rt.tick(gid)
                     self.assertIsNone(unread())
                 kept=None
-                for again in range(2):   # the second compaction has nothing new: it restates the same words
+                for again in range(2):   # between the two only the gate moves: the owner's part stays the same
+                    if again:
+                        rt.store.db.execute('INSERT INTO inbox(goal,text,kind,source) VALUES(?,?,?,?)',
+                                            (gid,gate(100+n),'nudge','harness'))
                     rt.store.request(gid,'compact')
-                    self.replies(dict(role='assistant',content='Earlier work summarized.'))
+                    self.replies(*[dict(role='assistant',content='Earlier work summarized.') for _ in range(4)])
                     rt.compact_request(gid)
                     compactions+=1
                     self.assertEqual(len([e for e in rt.store.events(limit=10**6)
@@ -10840,14 +10844,32 @@ for line in sys.stdin:
                         self.assertIn('never a yes',head[settle:])
                     if again:
                         self.assertEqual(head,kept,'a message kept by one compaction is kept by the next')
+                    if n==2:         # still unread: labelled by its inbox row
+                        wip=rt.store.db.execute("SELECT id FROM inbox WHERE goal=? AND text LIKE '[WIP]%'",
+                                                (gid,)).fetchone()['id']
+                        self.assertIn('[nudge #inbox-%d] [WIP]' % wip,head)
                     kept=head
                     # the event says what survived: every message whole, none folded or unshown, the settle attached
                     restated=[e for e in rt.store.events(limit=10**6) if e['kind']=='compacted'][-1]['data']['restated']
                     self.assertEqual(len(restated['owner_whole']),n+1);self.assertEqual(restated['owner_unshown'],0)
                     self.assertEqual((restated['owner_folded'],restated['settles_attached']),([],int(n>=1)))
                     self.assertEqual(restated['chars'],len(out))
-            # the loop line counts the gate notes (6 applied) as nudges, never the settle note
-            self.assertIn('LOOP: 6 nudge(s) on this goal',rt._loop_state(gid))
+            # one message is followed by one id in every event: the last one unread at compactions 5 and 6, applied
+            # before a 7th (its label changes from inbox-N to its steer's id; the recorded id does not)
+            self.replies(*[call('wait',dict(until='time',target='0',timeout=1)) for _ in range(3)])
+            for _ in range(3):
+                if not unread():break
+                rt.tick(gid)
+            self.assertIsNone(unread())
+            rt.store.request(gid,'compact')
+            self.replies(*[dict(role='assistant',content='Earlier work summarized.') for _ in range(4)])
+            rt.compact_request(gid)
+            seen=[e['data']['restated']['owner_whole'] for e in rt.store.events(limit=10**6) if e['kind']=='compacted']
+            self.assertEqual([wip in ids for ids in seen[-3:]],[True]*3,seen[-3:])
+            sid=rt.store.db.execute('SELECT id FROM steers WHERE inbox=?',(wip,)).fetchone()['id']
+            self.assertIn('[nudge #%d] [WIP]' % sid,rt.store.goal(gid)['messages'][-1]['content'],'applied: its steer id')
+            # the loop line counts the 12 gate notes and the owner's [WIP] nudge, never the settle note
+            self.assertIn('LOOP: 13 nudge(s) on this goal',rt._loop_state(gid))
         finally:
             rt.mail.close();rt.store.close()
 
@@ -10885,13 +10907,14 @@ for line in sys.stdin:
             rt.store.db.execute('DELETE FROM steers WHERE id>=?',(sid,))
             # one message past the whole budget is the newest: its head is kept, and the cut is said
             paste='paste: '+'y'*(2*RESTATE_OWNER)
-            rt.store.add_steer(gid,paste)
+            pid=rt.store.add_steer(gid,paste)
             report={}
             out=rt._restate_goal(gid,[],report)[-1]['content']
             import re
             more=int(re.search(r'cut here: (\d+) more characters of this message are not restated',out).group(1))
             self.assertIn(paste[:len(paste)-more]+'\n[cut here',out);self.assertGreater(len(paste)-more,RESTATE_OWNER-100)
-            self.assertEqual(report['owner_cut'],more)
+            self.assertEqual((report['owner_cut'],report['owner_cut_ids'],report['owner_whole']),(more,['steer-%d' % pid],[]),
+                             'a message cut mid-text is not listed as whole')
             self.assertIn("[%d of your human's messages did not fit whole" % len(many),out,'and every older one folds')
             owner=out.partition("[your human's messages")[2].partition('[harness notes,')[0]
             self.assertLessEqual(len(owner.split('\n',1)[1].partition('\n[%d of' % len(many))[0]),RESTATE_OWNER,
@@ -10944,7 +10967,28 @@ for line in sys.stdin:
             self.assertIn(steer,owner,'the steer stays whole');self.assertNotIn('amdgpu reset',owner)
             self.assertIn('amdgpu reset',notes,'the output is restated as the harness\'s')
             restated=[e for e in rt.store.events(limit=10**6) if e['kind']=='compacted'][-1]['data']['restated']
-            self.assertEqual((restated['owner_whole'],restated['owner_folded'],restated['notes_kept']),(['inbox-1'],[],1))
+            # the finish judge still sees that the human approved it, with its exit code and output's tail (its note
+            # is the harness's, which the judge's HUMAN STEERS leave out)
+            from caminus.ember.resident import judge
+            brief=judge.evidence(rt,gid,'done','')
+            self.assertIn('- the human approved: journalctl -k -b -1 (exit 0); output ends: ',brief)
+            self.assertIn('kernel: amdgpu reset',brief.partition('THE HUMAN DECIDED')[2])
+            self.assertEqual((restated['owner_whole'],restated['owner_folded'],restated['notes_kept']),([1],[],1))
+            # an edited command is named as it ran, and a hand-off the human refused by what it would have done
+            (self.bridge/'res'/'r-ed.json').write_text(json.dumps(dict(id='r-ed',decision='edited',cmd='dmesg -T',rc=1,
+                                                                       out='',err='dmesg: read kernel buffer failed')))
+            rt.store.db.execute('INSERT INTO requests(goal,kind,data) VALUES(?,?,?)',(gid,'bridge',json.dumps(
+                dict(name='ask_root',rid='r-ed',action='ar-ed',args=dict(command='dmesg',reason='the logs')))))
+            rt.poll_requests(gid)
+            self.assertIn('- the human approved, edited: dmesg -T (exit 1); output ends: dmesg: read kernel buffer failed',
+                          judge.evidence(rt,gid,'done',''))
+            (self.bridge/'res'/'r-pr.json').write_text(json.dumps(dict(id='r-pr',decision='denied',reason='not yet')))
+            rt.store.db.execute('INSERT INTO requests(goal,kind,data) VALUES(?,?,?)',(gid,'bridge',json.dumps(
+                dict(name='github_handoff',rid='r-pr',action='ar-pr',args=dict(action='open_pr',repo='o/r',head='me:fix',
+                                                                               base='testing',title='Fix the reset')))))
+            rt.poll_requests(gid)
+            self.assertIn('- the human denied: open a pull request on o/r: me:fix -> testing: Fix the reset; output ends: '
+                          'not yet',judge.evidence(rt,gid,'done',''))
         finally:
             rt.mail.close();rt.store.close()
 
@@ -11013,7 +11057,7 @@ for line in sys.stdin:
 
     def test_a_small_window_folds_the_restatement_instead_of_refusing_to_compact(self):
         # #481 review: the restatement, up to ~23 KB, made an automatic compaction on a small window raise "shorten the
-        # goal", and the goal paused on every retry. It folds harder now (RESTATE_SCALES) and says how far.
+        # goal", and the goal paused on every retry. It folds harder now (RESTATE_LEVELS) and says how far.
         class Small:
             size=0
             def context_size(self):return self.size
@@ -11036,10 +11080,53 @@ for line in sys.stdin:
             out,done=rt._compact(gid,messages)
             self.assertTrue(done)
             ev=[e for e in rt.store.events(limit=10**6) if e['kind']=='compacted'][-1]['data']
-            self.assertLess(ev['restated']['scale'],1);self.assertLess(ev['after_tokens'],ev['trigger_tokens'])
+            self.assertTrue(ev['restated']['scale']<1 or not ev['restated']['goal_copy'])
+            self.assertLess(ev['after_tokens'],ev['trigger_tokens'])
             r=ev['restated']
-            self.assertEqual(len(r['owner_whole'])+len(r['owner_folded'])+r['owner_unshown'],3,'every message counted')
+            self.assertEqual(len(r['owner_whole'])+len(r['owner_cut_ids'])+len(r['owner_folded'])+r['owner_unshown'],3,
+                             'every message counted')
             self.assertTrue(out[-1]['content'].startswith('[goal, restated verbatim after compaction]'))
+            # A window that only the goal's copy overfills: the copy goes first (the first message keeps the goal
+            # whole), and the owner's messages stay whole at full scale.
+            copy=full-model.tokens([rt._restate_goal(gid,[],{},1,False)[-1]],[])
+            self.assertGreater(copy,1000)
+            model.size=int((head+full-copy//2)/.85)
+            out,done=rt._compact(gid,messages)
+            r=[e for e in rt.store.events(limit=10**6) if e['kind']=='compacted'][-1]['data']['restated']
+            self.assertEqual((r['goal_copy'],r['scale'],len(r['owner_whole'])),(False,1,3),'the goal copy went, not a steer')
+            self.assertIn('keep the old reader working. '*90,out[-1]['content'])
+            self.assertIn('the first message of this conversation',out[-1]['content'])
+            self.assertEqual(out[0]['content'],messages[0]['content'],'where the goal is whole')
+        finally:
+            rt.mail.close();rt.store.close()
+
+    def test_a_compaction_that_would_stay_over_the_trigger_gives_up_instead(self):
+        # #481 review: the last fold (headings and counts) was accepted when it fitted the window but not the trigger,
+        # so every turn compacted again. It gives up with a clear error instead, as the docs say.
+        from caminus.ember.resident.model import ModelContextError
+        class Small:
+            size=0
+            def context_size(self):return self.size
+            def reply_limit(self):return 512
+            def tokens(self,messages,tools):return len(json.dumps([messages,tools]))//4
+            def complete(self,messages,tools=None,max_tokens=None,on_delta=None):
+                return dict(role='assistant',content='Earlier work summarized.')
+        model=Small();rt=Runtime(self.home,model=model)
+        try:
+            gid=rt.store.enqueue('Port the cache to the new layout. '*900)   # ~30 KB: a head big enough to compact
+            for i in range(3):
+                rt.store.add_steer(gid,'steer %d: keep the old reader working.' % i)
+            messages=rt.store.goal(gid)['messages']+[dict(role='assistant',content='work %d ' % i+'v'*8000) for i in range(4)]
+            tail=[c] if (c:=rt.context_message(gid)) else []
+            summarized=[messages[0],dict(role='assistant',content='Earlier working memory:\nEarlier work summarized.')]
+            after=model.tokens([rt.system(gid),*summarized,*tail],rt.tools)
+            least=model.tokens([rt._restate_goal(gid,[],{},0)[-1]],[])   # about the size of the last fold
+            model.size=int((after+least//2)/.85)+1   # the trigger lands inside the smallest restatement
+            self.assertTrue(after<int(model.size*.85)<after+least)
+            with self.assertRaises(ModelContextError) as e:
+                rt._compact(gid,messages)
+            self.assertIn('below the compaction trigger',str(e.exception))
+            self.assertFalse([x for x in rt.store.events(limit=10**6) if x['kind']=='compacted'])
         finally:
             rt.mail.close();rt.store.close()
 

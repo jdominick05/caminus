@@ -181,6 +181,19 @@ def evidence(rt, gid, summary, open_work, images=None, sees=False):
     steers = [s['text'] for s in rt.store.steers(gid) if from_human(s.get('source'))]
     if steers:
         parts.append('HUMAN STEERS (newest last):\n' + '\n'.join('- ' + s[:600] for s in steers[-10:]))
+    # A root command or a GitHub hand-off the human decided on: its result is the harness's note (not a steer), so
+    # the decision is named here, from the event poll_requests records, with the command's exit code and output tail.
+    decided = []
+    for r in rt.store.db.execute("SELECT data FROM events WHERE goal=? AND kind='request_answered' ORDER BY seq", (gid,)):
+        d = json.loads(r['data'])
+        if d.get('name') in ('ask_root', 'github_handoff'):
+            who = ('no answer from the human (not run)' if d.get('by') == 'timeout' else
+                   'the human ' + {'approved': 'approved', 'edited': 'approved, edited', 'denied': 'denied'}.get(
+                       d.get('decision'), str(d.get('decision'))))
+            decided.append(f"- {who}: {d.get('what', '')}" + (f" (exit {d['rc']})" if d.get('rc') is not None else '')
+                           + (f"; output ends: {d['tail']}" if d.get('tail') else ''))
+    if decided:
+        parts.append('ROOT COMMANDS AND GITHUB HAND-OFFS THE HUMAN DECIDED (newest last):\n' + '\n'.join(decided[-10:]))
     # The agent's own plan, which this brief was missing: a goal passed its gate and finished with five of six todo
     # items open, because the one thing that decides "done" was never shown the list. An item the agent left open is
     # work the agent itself says is not done.
