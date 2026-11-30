@@ -1,7 +1,7 @@
 """qwen3moe (Qwen3-30B-A3B) decode on one card, on Caminus's own code from the GGUF file to the logits: our reader
 (caminus.ggufio), our weight layout (engine/own_layout.py: Q6_K planes), our matvec tiles (OP_OWN_MV one-round-trip,
 the 8 experts of a layer grouped by device ids), the embedding row decoded on the device (OP_OWN_EMB, bitwise
-caminus.own_dequant), and the K3 engine's own norm / q-k norm + RoPE / KV append / decode attention / router ops; module k3_gguf_q3m_own. One token per
+caminus.own_dequant), and the K3 engine's own norm / q-k norm + RoPE / KV append / decode attention / router ops; module dec_q3m_gg. One token per
 pass (T = 1). The test oracle is caminus.ref_q3moe (float64, the same code path's math).
 
 Per layer (fp32 residual x; h16 = fp16 activations for the matvecs):
@@ -20,15 +20,17 @@ import torch
 
 from .. import ggufio
 from ..device import capacity, hip
-from . import k3
+from . import k3, upload
+from .k3 import GRID_WGS, card_per_wgp   # (the per-card grid lives with the module loader: it picks the object for it)
 from .own_layout import q6k_planes, iq_records, IQ_REC, rs_planes, RS_CONT
 
-MODULE = 'k3_gguf_q3m_own'         # every tape form (the unfused ones, the five-segment attention: tests and A/Bs)
-MODULE_LEAN = 'k3_q3m_lean'   # the default tape's ops only: the module the engine decodes with (k3.Q3M_LEAN_OPS)
-MODULE_IQ = 'k3_q3m_iq'       # ... plus the codebook formats' tiles: a file with IQ tensors (docs/dev/iq-quant-study.md)
-MODULE_RS = {'Q4_0': ('k3_q3m_rs4', 'RS4'), 'Q2_0': ('k3_q3m_rs2', 'RS2')}   # ... or the row-scale study's: Q4_0 / Q2_0 tensors with one scale per row (docs/dev/row-scale-study.md)
-# the KV cache as Q8_0 rows (q8=True): kernels/own_kv_codec.h's blocks of the fp16 values the F16 cache holds, K (and q)
-# through the head's Walsh-Hadamard transform first (kernels/own_kv_rot128.h): a Q8 row is
+SCALES = '#scales'   # a row-scale matrix's row scales: uploaded (and fingerprinted) as its tensor name + this
+MODULE = 'dec_q3m_gg'         # every tape form (the unfused ones, the five-segment attention: tests and A/Bs)
+MODULE_LEAN = 'dec_q3m'   # the default tape's ops only: the module the engine decodes with (k3.Q3M_LEAN_OPS)
+MODULE_IQ = 'dec_q3m_iq'       # ... plus the codebook formats' tiles: a file with IQ tensors (docs/dev/iq-quant-study.md)
+MODULE_RS = {'Q4_0': ('dec_q3m_rs4', 'RS4'), 'Q2_0': ('dec_q3m_rs2', 'RS2')}   # ... or the row-scale study's: Q4_0 / Q2_0 tensors with one scale per row (docs/dev/row-scale-study.md)
+# the KV cache as Q8_0 rows (q8=True): kernels/kv_codec_ops.h's blocks of the fp16 values the F16 cache holds, K (and q)
+# through the head's Walsh-Hadamard transform first (kernels/kv_rot128.h): a Q8 row is
 # caminus.ref_kv.encode_q8_kv(ref_kv.hadamard128(K), V) of the F16 row's K and V; the lean decode form only, one card.
 # The engine key carries this id, so rows of another layout (the unrotated rows of an earlier draft) never restore here
 KV_FORMAT_Q8 = 'q8_0-v1:qk-hadamard128:f16-rounded-v1'
@@ -38,27 +40,6 @@ ATS_SPLITS, ATS_LMIN = 64, 64   # OP_OWN_ATTS: the most splits per kv head (the 
                                 # 322 / 631; S 64 Lmin 64: 10.3 / 14.0 / 24.9 / 35.0 (Lmin 128: 10.8 / 16.1 / 30.5 / 35.2).
                                 # Measured and dropped: copies of the tape with fewer splits and smaller head groups for
                                 # shallow positions (slower at every depth tried: XT 4.79 -> 4.99 ms at positions 8 .. 48)
-GRID_WGS = 200   # the engine's grid on a card: the workgroups-per-WGP count whose grid is nearest this many workgroups
-                 # (RX 7900 XTX, 48 WGPs: 4 = 192 workgroups; RX 7900 XT, 42 WGPs: 5 = 210), with the attention split
-                 # into as many tasks as that grid runs at once (splits_for). Interleaved at the same positions, 3
-                 # rounds of 24 tokens, with the link keep-alive in the tape, ms per token at depth 8 / 1,024 / 4,096 /
-                 # 16,384 / 40,900 (workgroups per WGP, splits):
-                 #   XTX  6, 64 (the grid and the layout before): 4.110 / 4.331 / 5.085 / 6.675 / 9.393
-                 #        5, 60: 3.932 / 4.215 / 4.735 / 6.242 / 9.141     4, 48: 3.968 / 4.206 / 4.679 / 6.183 / 8.986
-                 #        3, 36: 4.076 / 4.334 / 4.812 / 6.230 / 8.969     4, 40: 3.975 / 4.191 / 4.665 / 6.220 / 9.147
-                 #   XT   6, 64 (before): 4.775 / 5.147 / 5.858 / 7.612    6, 63: 4.709 / 5.130 / 5.782 / 7.560
-                 #        5, 52: 4.768 / 5.024 / 5.646 / 7.345             4, 42: 4.816 / 5.116 / 5.637 / 7.412
-                 # A segment's hop costs each active wave its share of the SIMD, so fewer workgroups than fit hop faster;
-                 # the attention's tasks must fit the grid at once (XTX, 5 per WGP with 64 splits at 40,900: 10.634).
-
-
-def card_per_wgp():
-    """workgroups per WGP of the engine's grid on the current card (GRID_WGS), at most the 8 a 96-VGPR module keeps
-    resident"""
-    wgps = torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count
-    return max(1, min(8, int(GRID_WGS / wgps + 0.5)))
-
-
 def splits_for(nkv, cap=ATS_SPLITS):
     """OP_OWN_ATTS splits per kv head on the current card: as many as the card's own grid (card_per_wgp) runs at once
     (one workgroup per (split, kv head) task), at most cap (ATS_SPLITS; a two-card module takes up to k3.ATS_MAXS_TP). A second round of attention tasks costs a whole
@@ -76,11 +57,25 @@ def _rope_mode(rope, who):
     return rope
 
 
+
+def qk_par_host(F, il, hd, theta_scale, eps, rope_table, what):
+    """the attention ops' per-layer block of layer il (OP_OWN_ATTN / OP_OWN_ATTS, Q3MoEOne and Q3MoETP) built on the host
+    from GGUF file F: q_norm | k_norm | theta_scale, eps (fp32), then rope_table (YaRN: freqs | mscale; None: none). A
+    norm that is not F32 [hd] is refused (a wrong length would shift the scalars and the table inside the block)"""
+    p, parts = f'blk.{il}.', []
+    for n in (p + 'attn_q_norm.weight', p + 'attn_k_norm.weight'):
+        t = F.T[n]
+        if t.type != 'F32' or t.n_values != hd: raise ValueError(f'{what}: {n} is {t.type} {list(t.shape)}, the tape needs F32 [{hd}]')
+        parts.append(t.pread(0, t.n_bytes).view(np.float32))
+    parts.append(np.array([theta_scale, eps], dtype=np.float32))
+    if rope_table is not None: parts.append(np.asarray(rope_table, np.float32))
+    return np.ascontiguousarray(np.concatenate(parts))
+
 class Q3MoEOne:
     def __init__(self, path, device=0, max_ctx=4096, limit_us=200_000, module=None, fused=True, rpt=16, per_wgp='card', gu=True, attn_batched=True, attn_one=True,
                  attn_split=True, splits=None, lmin=ATS_LMIN, vram_check=True, vram_extra_mib=0.0, max_retries=8,
                  link_keepalive=True, q8=False, rope=None):
-        """q8: the KV cache as Q8_0 rows on k3_q3m_lean_kvq8 (KV_FORMAT_Q8; the lean tape form and a file without codebook
+        """q8: the KV cache as Q8_0 rows on dec_q3m_kvq8 (KV_FORMAT_Q8; the lean tape form and a file without codebook
         or row-scale tensors only; its batched prefill is Q3MPrefill's Q8 path). A refused encoding (a non-finite K / V
         value) raises caminus.errors.InvalidKVEncoding and leaves the engine broken: reset() keeps it.
         rope: None (the trained RoPE: max_ctx up to the file's context_length) or a caminus.rope.YarnMode (the long-context
@@ -158,7 +153,17 @@ class Q3MoEOne:
         self.gdn_keys = self.moe_blocks = 0; self.vocab_share = 1.0
         self._during = None
         self.model_tag = 'qwen3moe'
-        with torch.cuda.device(self.dev): self._load(); self._build_tape()
+        # the weights reach the card through the uploader (engine/upload.py: pinned staging by default, every copy checked
+        # against its source; CAMINUS_H2D / CAMINUS_UPLOAD_CHECK / CAMINUS_UPLOAD_LOG), from ordinary memory (pread), never
+        # the file's mapping
+        self.h2d = upload.Uploader([self.dev], upload.mode_of(), upload.UploadLog.from_env(), what=f'Q3MoEOne {os.path.basename(path)}')
+        with torch.cuda.device(self.dev):
+            self.h2d.begin('Q3MoEOne', self.path)
+            try: self._load()
+            except BaseException as e:
+                self.h2d.failed(e); raise
+            self.h2d.finish()
+            self._build_tape()
 
     @staticmethod
     def projection_mib(path, max_ctx, splits=ATS_SPLITS, q8=False):
@@ -200,7 +205,7 @@ class Q3MoEOne:
 
     def _module_base(self):
         lean = self.fused and self.gu and self.attn_one and self.attn_split
-        if getattr(self, 'q8', False):   # (the Q8 cache: k3_q3m_lean's Q8 build only; set explicitly or picked here)
+        if getattr(self, 'q8', False):   # (the Q8 cache: dec_q3m's Q8 build only; set explicitly or picked here)
             one = k3.Q3M_KV_Q8_OF[MODULE_LEAN]   # (the one-card Q8 module; its two-card build only when set by name: the
             #  one-card probe of that object, tests/engine/test_q3m_tp_probe.py --kv q8, as the F16 two-card module)
             if self._module not in (None, one, k3.Q3M_TP_OF[one]) or not lean or self.iq or self.rs:
@@ -223,21 +228,23 @@ class Q3MoEOne:
 
     def _w(self, name):
         """(format, rows per matrix, K, device bytes in our layout) of a matrix (experts: the whole tensor): Q4_K and
-        IQ4_XS as the GGUF blocks, Q6_K as planes, IQ3_XXS / IQ3_S / IQ2_XXS as records (engine.own_layout)"""
+        IQ4_XS as the GGUF blocks, Q6_K as planes, IQ3_XXS / IQ3_S / IQ2_XXS as records (engine.own_layout); a row-scale
+        format adds a fifth entry, its row scales (uploaded as NAME + SCALES)"""
         t = self.F.T[name]; K = int(t.shape[0]); R, _ = t.rows()
-        b = np.asarray(t.data())
+        b = t.pread(0, t.n_bytes)
         if t.type == 'Q6_K': b = q6k_planes(b, R, K)
         elif t.type in IQ_REC: b = iq_records(b, R, K, t.type)
         elif t.type in RS_CONT:   # (-> the codes and, a fifth entry, the row scales; a row with two scales is refused there)
             b, sc = rs_planes(b, R, K, t.type)
-            return (MODULE_RS[t.type][1], int(t.shape[1]), K, torch.from_numpy(np.ascontiguousarray(b)).to('cuda'), torch.from_numpy(sc).to('cuda'))
+            return (MODULE_RS[t.type][1], int(t.shape[1]), K, self.h2d.up(np.ascontiguousarray(b), name, 0, 'mat'),
+                    self.h2d.up(np.ascontiguousarray(sc), name + SCALES, 0, 'vec'))
         elif t.type not in ('Q4_K', 'IQ4_XS'): raise ValueError(f'Q3MoEOne: {name} is {t.type} ({sorted((set(k3.OWN_BLOCK) - set(k3.OWN_RS_FMT)) | set(RS_CONT))} only)')
-        return t.type, int(t.shape[1]), K, torch.from_numpy(np.ascontiguousarray(b)).to('cuda')
+        return t.type, int(t.shape[1]), K, self.h2d.up(np.ascontiguousarray(b), name, 0, 'mat')
 
     def _f32(self, name, shape=None):
         t = self.F.T[name]; assert t.type == 'F32', (name, t.type)
-        a = np.asarray(t.data()).view(np.float32).copy()
-        return torch.from_numpy(a.reshape(shape) if shape else a).to('cuda')
+        a = t.pread(0, t.n_bytes).view(np.float32)
+        return self.h2d.up(np.ascontiguousarray(a.reshape(shape) if shape else a), name, 0, 'mat' if shape else 'vec')
 
     def _load(self):
         self.L = []
@@ -247,19 +254,48 @@ class Q3MoEOne:
                                                                       'ffn_gate_exps', 'ffn_up_exps', 'ffn_down_exps')},
                                attn_norm=self._f32(p + 'attn_norm.weight'), ffn_norm=self._f32(p + 'ffn_norm.weight'),
                                q_norm=self._f32(p + 'attn_q_norm.weight'), k_norm=self._f32(p + 'attn_k_norm.weight'),
-                               qk_par=None,   # (OP_OWN_ATTN's block: q_norm | k_norm | theta_scale, eps; built below)
+                               qk_par=self._qk_par(il),
                                router=self._f32(p + 'ffn_gate_inp.weight', (self.n_exp, self.D)),
                                cache=(torch.zeros(self.cache_rows * k3.kv_pos_bytes(self.nkv * self.hd, True), dtype=torch.uint8, device='cuda')
                                       if self.q8 else torch.zeros(self.cache_rows * 2 * self.nkv * self.hd, dtype=torch.float16, device='cuda'))))
-        for d in self.L:
-            if len(d['ffn_gate_exps']) > 4:   # (the row-scale tile's fused gate | up: the gate's scales, then the up's)
-                d['gu_rs'] = torch.cat([d['ffn_gate_exps'][4], d['ffn_up_exps'][4]]).contiguous()
-            d['qk_par'] = torch.cat([d['q_norm'], d['k_norm'], torch.tensor([self.theta_scale, self.eps], dtype=torch.float32,
-                                                                              device='cuda')]
-                                    + ([torch.from_numpy(self.rope_table).to('cuda')] if self.rope is not None else [])).contiguous()
+        for il, d in enumerate(self.L):
+            if len(d['ffn_gate_exps']) > 4: self._gu_rs(il, d)   # (the row-scale tile: the gate's scales, then the up's)
         self.out_norm = self._f32('output_norm.weight')
         self.head = self._w('output.weight')
-        self.emb_dev = torch.from_numpy(np.ascontiguousarray(np.asarray(self.emb.data()))).to('cuda')
+        self.emb_dev = self.h2d.up(self.emb.pread(0, self.emb.n_bytes), 'token_embd.weight', 0, 'emb')
+        self.h2d.check_sums(self.weight_sums())   # (each weight equals its checked copy: none changed after its upload)
+
+    def _qk_par(self, il):
+        """layer il's qk_par (qk_par_host), uploaded once as blk.N.attn_qk_par (checked and fingerprinted like the weights)"""
+        b = qk_par_host(self.F, il, self.hd, self.theta_scale, self.eps, self.rope_table if self.rope is not None else None, 'Q3MoEOne')
+        return self.h2d.up(b, f'blk.{il}.attn_qk_par', 0, 'vec')
+
+    def _gu_rs(self, il, d):
+        """the row-scale tile's fused gate | up scales of layer il (block d), concatenated on the card from the two checked
+        uploads; its expected sum is theirs (a word sum adds over a concatenation of whole words), so check_sums covers it"""
+        d['gu_rs'] = torch.cat([d['ffn_gate_exps'][4], d['ffn_up_exps'][4]]).contiguous()
+        g, u = (f'blk.{il}.{r}.weight{SCALES}' for r in ('ffn_gate_exps', 'ffn_up_exps'))
+        if g in self.h2d.sums and u in self.h2d.sums: self.h2d.sums[f'blk.{il}.gu_rs'] = self.h2d.sums[g] + self.h2d.sums[u]
+
+    # the bare tensors of a block that are weights: the block key -> its name after 'blk.N.' (the file tensor's; qk_par:
+    # uploaded under its own name by _qk_par; gu_rs: _gu_rs); the matrices are (format, rows, K, w[, row scales]) tuples named
+    # blk.N.<key>.weight; the cache is state
+    BARE = dict(attn_norm='attn_norm.weight', ffn_norm='ffn_norm.weight', q_norm='attn_q_norm.weight',
+                k_norm='attn_k_norm.weight', router='ffn_gate_inp.weight', qk_par='attn_qk_par', gu_rs='gu_rs')
+    STATE = ('cache',)
+
+    def weight_sums(self):
+        """{uploaded name: upload.word_sum of its device bytes}: every weight on the card (the matrices and their row
+        scales, the norms, the router, qk_par, gu_rs, the output norm, head and embedding: upload.block_sums), one host
+        wait per tensor; taken at load and compared with the uploader's checked sums. A bare block tensor neither in BARE
+        nor STATE is refused (a weight the fingerprint would miss)"""
+        mat = lambda nm, v: {nm: v[3], **({nm + SCALES: v[4]} if len(v) > 4 else {})}
+        with torch.cuda.device(self.dev):
+            out = upload.block_sums(self.L, self.BARE, self.STATE, 'Q3MoEOne',
+                                    lambda il, k, v: mat(f'blk.{il}.{k}.weight', v) if isinstance(v, tuple) else None)
+            out.update({n: upload.word_sum(t) for n, t in dict(mat('output.weight', self.head), **{
+                'output_norm.weight': self.out_norm, 'token_embd.weight': self.emb_dev}).items()})
+        return out
 
     # -- the tape ----------------------------------------------------------------------------------------------------------
     TAPE_MIB = 4   # an upper bound of one tape's buffers (S and the stage; held below): what each further tape a caller

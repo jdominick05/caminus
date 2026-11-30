@@ -1,7 +1,7 @@
 """qwen3moe (Qwen3-30B-A3B) decoding on TWO cards with tensor parallelism, on Caminus's own code from the GGUF file to the
 logits: engine/q3moe_one.py's reader, weight layouts and fused tape (Q3MoEOne._tape_fused, layer for layer), each card
-running the two-card build of the lean decode module (k3_q3m_lean_tp: the lean ops plus a push-only OP_XCHG and
-OP_OWN_SLOT_SUM, kernels/k3_q3m_ops.h under K3_Q3M_TP). The host shell is engine/q35_dense_tp.py's (the uploader, the
+running the two-card build of the lean decode module (dec_q3m_tp: the lean ops plus a push-only OP_XCHG and
+OP_OWN_SLOT_SUM, kernels/ops_q3m.h under K3_Q3M_TP). The host shell is engine/q35_dense_tp.py's (the uploader, the
 capacity check before any allocation, the exchange slots of engine/tp_slots.py, the server contract). No gguf-py, no
 tokenizers. Served by `caminus serve --cards 2` (caminus.arch.Q3MoETP, the 'qwen3moe-tp' entry; one card stays the model's
 default).
@@ -28,8 +28,8 @@ No link keep-alive segment (Q3MoEOne's): the exchanges keep both links busy (an 
 Not bitwise to the one-card engine by design (the K-split down, the attn_output column split and the split count each
 change a summation order); bitwise to itself across grids, and its replicas equal after every pass.
 
-q8=True: each card's KV cache as Q8_0 rows on k3_q3m_lean_tp_kvq8 (the two-card module with the one-card Q8 module's
-OP_OWN_ATTS: kernels/k3_own_atts.h under K3_Q3M_KV_Q8), the one-card engine's format (q3moe_one.KV_FORMAT_Q8: each block
+q8=True: each card's KV cache as Q8_0 rows on dec_q3m_tp_kvq8 (the two-card module with the one-card Q8 module's
+OP_OWN_ATTS: kernels/ops_own_atts.h under K3_Q3M_KV_Q8), the one-card engine's format (q3moe_one.KV_FORMAT_Q8: each block
 the encode of the fp16 values the F16 cache holds, K and q through the head's Walsh-Hadamard transform) over that card's
 2 kv heads: 544 bytes per position and layer on each card instead of 1,024. A refused block (a non-finite K / V value)
 sets that card's error word after Sync; both words come back in each card's one status copy and are read before the
@@ -52,7 +52,7 @@ from ..device import capacity
 from . import k3, upload
 from .own_layout import q6k_planes
 from .q35_dense_tp import cut, vocab_cut
-from .q3moe_one import card_per_wgp, splits_for, ATS_SPLITS, ATS_LMIN, KV_FORMAT_Q8, _rope_mode
+from .q3moe_one import card_per_wgp, splits_for, ATS_SPLITS, ATS_LMIN, KV_FORMAT_Q8, _rope_mode, qk_par_host
 
 SPLITS_CAP = 128         # the most attention splits per kv head on a card (splits_cap); one card's engine caps at 64. A card holds half
                           # the kv heads, so 64 splits fill 128 of the XTX's 192 / the XT's 210 workgroups; the two-card
@@ -61,7 +61,7 @@ SPLITS_CAP = 128         # the most attention splits per kv head on a card (spli
 from .tp_slots import Slots, _hip
 
 TAPE_MIB = 4      # an upper bound of one card's tape buffers (checked in _build_tapes), counted in the projection
-MODULE = 'k3_q3m_lean_tp'
+MODULE = 'dec_q3m_tp'
 EXP_ROWS, VOCAB_SHARE = 512, 0.532   # the design defaults: the XTX (card 0) takes 512 of each expert's 768 rows; the
                                      # head at the pair's bandwidth share (XTX 881 vs XT 774 GB/s)
 
@@ -145,7 +145,7 @@ class Q3MoETP:
         """path: a qwen3moe GGUF with Q4_K / Q6_K matrices (the lean module's formats). devices: the two torch / HIP device
         indices (card 0 first: its partials come first in every sum). exp_rows: card 0's rows of every expert's
         intermediate (a multiple of 256); kv_heads: card 0's kv heads (None: half); vocab_share: card 0's part of the
-        head rows. module None: k3_q3m_lean_tp (or its one-card base / the _trace builds, by name). per_wgp: workgroups
+        head rows. module None: dec_q3m_tp (or its one-card base / the _trace builds, by name). per_wgp: workgroups
         per WGP ('card': q3moe_one.card_per_wgp on each card, or an int for both; the logits are the same bits at every
         grid). rpt: rows per matvec task (an int, or one per card); rpt_down: the expert down's (per card; None: rpt;
         the second card's down is K = ffn - exp_rows wide, so larger tasks there are a measured option); rpt_head: the
@@ -154,7 +154,7 @@ class Q3MoETP:
         engine's projection: another tape set is TAPE_MIB). splits_cap: the most attention splits per kv head on a card
         (1 .. k3.atts_max_splits of the module: 128 on the two-card modules; default SPLITS_CAP = 128); each card takes
         q3moe_one.splits_for(its kv heads, splits_cap), and the projection counts the cap's scratch. q8: the KV caches as Q8_0
-        rows on k3_q3m_lean_tp_kvq8 (KV_FORMAT_Q8; module None or that module only; not with the _trace build); a refused
+        rows on dec_q3m_tp_kvq8 (KV_FORMAT_Q8; module None or that module only; not with the _trace build); a refused
         encoding raises caminus.errors.InvalidKVEncoding and leaves the engine broken (reset() keeps it). rope: None or a
         caminus.rope.YarnMode (the long-context mode: the two-card module's YaRN build, k3.Q3M_YARN_OF, the table after eps in
         every layer's qk_par on both cards, max_ctx up to the mode's positions; Q3MoEOne's)"""
@@ -184,7 +184,7 @@ class Q3MoETP:
         if len(devices) != 2 or devices[0] == devices[1]: raise ValueError(f'Q3MoETP: two different devices, not {devices}')
         self.devs, self.max_ctx, self.limit_us = list(devices), int(max_ctx), limit_us
         self.cache_rows = self.max_ctx + k3.Engine.ATS_PAD   # (OP_OWN_ATTS's chunks read up to ATS_PAD - 1 rows past the position)
-        one = module or ('k3_q3m_lean_kvq8' if q8 else 'k3_q3m_lean')
+        one = module or ('dec_q3m_kvq8' if q8 else 'dec_q3m')
         one = {v: k for k, v in k3.Q3M_TP_OF.items()}.get(one, one)          # (a two-card module named: its one-card base)
         if one in k3.Q3M_YARN_MODULES and self.rope is None: raise ValueError(f'Q3MoETP: {one} is a YaRN build: it needs rope=YarnMode')
         if self.rope is not None:   # (the long-context mode: the YaRN build of the module the rest of these checks pick)
@@ -194,7 +194,7 @@ class Q3MoETP:
         if one not in k3.Q3M_TP_OF: raise ValueError(f'Q3MoETP: module {one} has no two-card build ({sorted(k3.Q3M_TP_OF)})')
         if (k3.Q3M_TP_OF[one] in k3.Q3M_KV_Q8_MODULES) != q8:   # (before anything is read: the module decides the cache format)
             raise ValueError(f'Q3MoETP: module {k3.Q3M_TP_OF[one]} ' + ('needs q8=True' if not q8 else
-                             f'reads F16 rows (the Q8 KV cache runs on {k3.Q3M_TP_OF[k3.Q3M_KV_Q8_OF["k3_q3m_lean"]]} only, or its YaRN build)'))
+                             f'reads F16 rows (the Q8 KV cache runs on {k3.Q3M_TP_OF[k3.Q3M_KV_Q8_OF["dec_q3m"]]} only, or its YaRN build)'))
         self.module = k3.Q3M_TP_OF[one]
         if q8: self.kv_format_id = KV_FORMAT_Q8   # (the engine key carries it: Q8 rows never restore into F16 ones)
         self.emb = F.T['token_embd.weight']
@@ -218,7 +218,7 @@ class Q3MoETP:
         self.tp_key = dict(exp_rows=self.exp_rows0, kv_heads=self.kv0, vocab_rows=self.vh)
         # VRAM, every term before the first allocation (the uploader's pinned staging is host memory, checked by it)
         terms = projection_terms(F, self.max_ctx, self.exp_rows0, self.kv0, self.vocab_share, self.splits_cap, q8=q8, yarn=self.rope is not None)
-        h2d = upload.mode_of(default=upload.TWO_CARD_DEFAULT)                     # (CAMINUS_H2D: how the weights reach the cards; engine/upload.py)
+        h2d = upload.mode_of()   # (CAMINUS_H2D: how the weights reach the cards; engine/upload.py)
         self.vram_mib = [sum(t.values()) / 2 ** 20 + 256 + e for t, e in zip(terms, upload.extra_mib(h2d, 2))]
         ex = [float(v) for v in vram_extra_mib]
         if vram_check:
@@ -259,7 +259,7 @@ class Q3MoETP:
         F = ggufio.GGUFFile(path)
         try:
             return [sum(t.values()) / 2 ** 20 + 256 + e for t, e in zip(projection_terms(F, max_ctx, exp_rows, kv_heads, vocab_share, splits_cap, q8, yarn),
-                                                                       upload.extra_mib(upload.mode_of(default=upload.TWO_CARD_DEFAULT), 2))]
+                                                                       upload.extra_mib(upload.mode_of(), 2))]
         finally: F.close()
 
     @staticmethod
@@ -308,16 +308,8 @@ class Q3MoETP:
         return out
 
     def _qk_par(self, il):
-        """OP_OWN_ATTS's block of layer il on the host: q_norm | k_norm | theta_scale, eps (fp32; Q3MoEOne's), then the YaRN
-        table in the long-context mode"""
-        p = f'blk.{il}.'
-        f = lambda n: self.F.T[n].pread(0, self.F.T[n].n_bytes).view(np.float32)
-        for n in (p + 'attn_q_norm.weight', p + 'attn_k_norm.weight'):
-            t = self.F.T[n]
-            if t.type != 'F32' or t.n_values != self.hd: raise ValueError(f'Q3MoETP: {n} is {t.type} {list(t.shape)}, the tape needs F32 [{self.hd}]')
-        return np.ascontiguousarray(np.concatenate([f(p + 'attn_q_norm.weight'), f(p + 'attn_k_norm.weight'),
-                                                    np.array([self.theta_scale, self.eps], dtype=np.float32)]
-                                                   + ([self.rope_table] if self.rope is not None else [])))   # (YaRN: + freq | mscale)
+        """OP_OWN_ATTS's block of layer il on the host (q3moe_one.qk_par_host, Q3MoEOne's)"""
+        return qk_par_host(self.F, il, self.hd, self.theta_scale, self.eps, self.rope_table if self.rope is not None else None, 'Q3MoETP')
 
     def _load(self):
         D, hd, nh, nkv, E, FF = self.D, self.hd, self.nh, self.nkv, self.n_exp, self.ffn

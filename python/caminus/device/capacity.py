@@ -80,7 +80,7 @@ def geometry(path_or_reader):
 
 def tp_kv_bytes(g, max_ctx, q8=True):
     """per card: the TP engine's KV cache bytes for max_ctx positions in its cache format (q8_0 K and V, else fp32: the
-    bytes FlashNextTP allocates, kernels/k3_gguf_ops.h kv_pos_bytes; VRAM or, with kv_host, pinned host memory)"""
+    bytes FlashNextTP allocates, kernels/ops_gg.h kv_pos_bytes; VRAM or, with kv_host, pinned host memory)"""
     m = g['nkv'] // 2 * g['hd']
     return g['n_attn'] * max_ctx * (2 * q8_bytes(m) if q8 else 4 * m)
 
@@ -94,6 +94,7 @@ def tp_ctx_bytes(g, max_ctx, idx=True, q8=True):
 
 
 HOST_KV_MARGIN_MIB = 4096   # host RAM left for everything else while the KV cache is pinned (kv_host)
+STAGING_MARGIN_MIB = 512   # check_host_pinned margin for the weight uploads' small pinned staging buffers
 
 
 def host_kv_room():
@@ -112,12 +113,15 @@ def check_host_kv(nbytes):
     return check_host_pinned(nbytes, 'host KV cache')
 
 
-def check_host_pinned(nbytes, what):
-    """refuse (CapacityError) nbytes of pinned host memory that would leave less than HOST_KV_MARGIN_MIB of MemAvailable or
-    pass the GTT page limit, before anything is allocated (the host KV cache, the weight uploads' pinned staging)"""
+def check_host_pinned(nbytes, what, margin_mib=None):
+    """refuse (CapacityError) nbytes of pinned host memory that would leave less than margin_mib (default
+    HOST_KV_MARGIN_MIB) of MemAvailable or pass the GTT page limit, before anything is allocated (the host KV cache, the
+    weight uploads' pinned staging, which passes the smaller STAGING_MARGIN_MIB: 64 MiB per card must not refuse a load
+    on a busy host that the old pageable path would have loaded)"""
+    margin = HOST_KV_MARGIN_MIB if margin_mib is None else margin_mib
     need = nbytes / MIB; ma, lim = host_kv_room()
-    if ma is not None and need + HOST_KV_MARGIN_MIB > ma:
-        raise CapacityError(f'{what} {need:.0f} MiB + {HOST_KV_MARGIN_MIB} MiB margin > MemAvailable {ma:.0f} MiB')
+    if ma is not None and need + margin > ma:
+        raise CapacityError(f'{what} {need:.0f} MiB + {margin} MiB margin > MemAvailable {ma:.0f} MiB')
     if lim is not None and need > 0.95 * lim:
         raise CapacityError(f'{what} {need:.0f} MiB > 95 % of the GTT page limit {lim:.0f} MiB (ttm pages_limit)')
     return need
@@ -233,10 +237,10 @@ def drafter_need_mib(kind, g, max_ctx, ntok=4, dflash_geom=None, ring=None):
 # (caminus.prefill.plan.PrefillPlan), which FlashNextTP(vram_prefill=...) builds and counts before the target allocates, and
 # checked again by each allocation
 PREFILL_TABLE_CARD = 1     # the token_embd table's card: the XT, which has the most headroom at 262,144 + DFlash
-# the prefill's code objects on each card (the 11 prefill_mmq_* modules, prefill_glue, prefill_gdn, prefill_tp and gemm:
-# ~1.1 MB of ELF; since impl:moe-gemm also the 7 prefill_moe_* modules, ~1.4 MB; since impl:q6k-dense prefill_dense_q6_k, 0.27 MB) as HIP
+# the prefill's code objects on each card (the 11 pf_gg_mmq_* modules, pf_gg_glue, pf_gg_gdn, pf_tp and pf_gemm:
+# ~1.1 MB of ELF; since impl:moe-gemm also the 7 pf_gg_moe_* modules, ~1.4 MB; since impl:q6k-dense pf_gg_dense_q6_k, 0.27 MB) as HIP
 # loads them: measured +1.3 / +1.3 MiB device-level (impl:prefill-safety, test_prefill_mmq tp at 262,144 + DFlash,
-# 11-04), the prefill_moe modules +1.5 MiB more (the XT alone, 11-04), counted with room for growth. What else the 11-03 comparison (XT 17,078 measured vs 16,772 projected) was
+# 11-04), the pf_gg_moe modules +1.5 MiB more (the XT alone, 11-04), counted with room for growth. What else the 11-03 comparison (XT 17,078 measured vs 16,772 projected) was
 # missing, measured the same way: the card's own use before the process started (XT 271 / XTX 110 MiB: the desktop and
 # the driver, read live by check() and subtracted by the k3_capacity table, but not in a projection's total) and the
 # GEMMs' fp32 inputs, which S2's test allocated outside every count (+82 MiB on the XT; now in mmq.workspace_layout)
