@@ -560,6 +560,10 @@ def parser():
             p.add_argument('--steer',action='store_true',
                            help='redirect the goal: the message supersedes conflicting instructions and voids the '
                                 'plan. Without it a message is a nudge, which keeps the plan.')
+            p.add_argument('--settle',action='append',default=[],metavar='REQUEST',
+                           help="this message settles that pending request of the goal (its id, from agent status's "
+                                'waiting): the request leaves the queue unanswered, never as a yes, and the agent is '
+                                'told your message settles it (repeat for more than one)')
         if op in ('once','resume'):
             p.add_argument('--max-steps',type=int,help='optional test budget; production daemon has no step limit')
             p.add_argument('--max-seconds',type=float,help='optional test budget, retained in the goal checkpoint')
@@ -1292,6 +1296,9 @@ def main(argv=None,stdin=None):
             # owner's cap; None only when nobody can say, and the panel then shows the tokens in use alone
             from . import catalog
             window=catalog.window(cfg,None if paid else catalog.local_window(cfg),not paid)
+            # the open questions and approvals, from the bridge requests themselves: a CLI-only owner saw none (#468)
+            try:waiting,waiting_error=approval.waiting(Path(cfg['bridge']).expanduser(),cfg['name']),None
+            except (OSError,ValueError,KeyError) as e:waiting,waiting_error=[],str(e)
             emit(dict(name=a.name,home=str(home),model=cfg['model'],context=window,
                       context_used=measured.get('tokens') if isinstance(measured,dict) else None,
                       tok_per_s=speed.get('tps'),prompt_tok_per_s=speed.get('prompt_tps'),
@@ -1304,7 +1311,8 @@ def main(argv=None,stdin=None):
                       spend_today=spend_today,spend_goals=spend.get('goals') or {},cache_hit=cache_hit,
                       **({'allowance_today':allowance_today} if allowance_today else {}),
                       daemon_alive=alive(heartbeat.get('pid')),heartbeat=heartbeat,
-                      online_s=_online_s(heartbeat.get('pid')),**store.status()),True)
+                      online_s=_online_s(heartbeat.get('pid')),**store.status(),waiting=waiting,
+                      **({'waiting_error':waiting_error} if waiting_error else {})),True)
             store.close();return 0
         if a.op=='events':
             emit(store.events(a.after),True);store.close();return 0
@@ -1516,12 +1524,21 @@ def main(argv=None,stdin=None):
                 time.sleep(max(.02,a.interval))
         if a.op in ('send','once'):
             text=(stdin or sys.stdin).read() if a.stdin else a.goal if a.goal is not None else a.text
+            def said():   # a message filed: the owner is here, so an open question takes the present wait
+                from .runtime import QUESTION_TIMEOUT
+                approval.stamp_said(home,float(json.loads((home/'config.json').read_text()).get('question_timeout',QUESTION_TIMEOUT)))
             if a.op=='send' and a.goal_id:
                 if not text:raise ValueError('steering text is required')
+                bridge=Path(json.loads((home/'config.json').read_text())['bridge']).expanduser() if a.settle else None
                 with store.transaction():
                     state=store.goal(a.goal_id)['state']
                     if state=='cancelled' or state=='completed' and not a.continue_goal:
                         raise ValueError('goal finished; submit a new goal instead of steering it')
+                    for rid in a.settle:   # every id is checked before anything is filed
+                        try:req=approval.snapshot(bridge,rid)
+                        except (OSError,ValueError):req={}
+                        if req.get('goal')!=a.goal_id or approval.response(bridge,rid) is not None:
+                            raise ValueError(f'{rid} is not a pending request of this goal (agent status lists them)')
                     if state=='completed':
                         store.update(a.goal_id,state='working',summary='',error='',deadline=None,step_limit=None)
                         store.event('goal_continued',{},a.goal_id)
@@ -1538,7 +1555,21 @@ def main(argv=None,stdin=None):
                     # A paused goal keeps the text but will not read it until someone resumes: say so
                     # rather than reporting a delivery the agent will never act on.
                     resume_required=state in ('paused','error','waiting_user','waiting_root')
-                emit(dict(id=a.goal_id,queued=True,resume_required=resume_required),a.json);store.close();return 0
+                said()
+                # Then the steer settles them, once it is filed (a settle before a steer that rolled back told the
+                # agent to follow a message it never got): approval.settle ends only the request, which the resident
+                # delivers as a note after the steer. Each says what came of it: an answer or the resident's timeout
+                # that got there first is what stands.
+                settled={}
+                for rid in a.settle:
+                    try:r=approval.settle(bridge,rid,a.goal_id,'owner',"settled by your human's message")
+                    except OSError as e:settled[rid]=f'not settled: {e}';continue
+                    d=r.get('decision')
+                    settled[rid]=('settled' if d==approval.SETTLED and r.get('by')=='owner' else
+                                  'not settled: no longer pending (it timed out)' if d=='gone' else f'not settled: already {d}')
+                emit(dict(id=a.goal_id,queued=True,resume_required=resume_required,**({'settled':settled} if settled else {})),
+                     a.json);store.close();return 0
+            if getattr(a,'settle',None):raise ValueError('--settle goes with --goal-id: it settles a request of the goal you steer')
             if a.goal_id:
                 if a.plan:raise ValueError('--plan creates a new goal; --goal-id steers an existing one')
                 gid=a.goal_id
@@ -1547,6 +1578,7 @@ def main(argv=None,stdin=None):
                 gid=store.enqueue(text or '',getattr(a,'max_steps',None),getattr(a,'max_seconds',None),
                                   plan=1 if a.plan else 0)
             if a.op=='send':
+                said()
                 out=dict(id=gid,state='queued')
                 try:running=alive(json.loads((home/'heartbeat.json').read_text()).get('pid'))
                 except (OSError,ValueError,AttributeError):running=False

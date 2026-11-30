@@ -279,6 +279,58 @@ const presenceAwayAfter = 300.0
 // presenceEvery is how often the stamp is rewritten while the human keeps typing (the threshold is minutes).
 const presenceEvery = 30.0
 
+// listening is which sessions panels show, by agent, and so notify need_you reports for (listening.json in the
+// bridge: {agent: {ts, notify}}), restamped every listenEvery while one is in view, so the resident's report says
+// whether anything reaches the human (approval.listening). Its own file, not presence.json: a stamp there with no
+// input yet would read as away to a runtime from before it.
+type listening struct {
+	stamps map[string]listenStamp
+	own    float64 // this panel's newest stamp, and the one it last wrote
+	heard  float64
+}
+
+type listenStamp struct {
+	Ts     float64 `json:"ts"`
+	Notify bool    `json:"notify"` // desktop notifications on (notifyOn)
+}
+
+// listenEvery is how often the stamp is rewritten while a session is in view (the resident counts one older than
+// approval.LISTENING_FRESH, 180 s, as no panel).
+const listenEvery = 60.0
+
+// listen stamps that this panel shows agent's session now (notifyResident: it notifies that session's reports).
+func (l *listening) listen(agent string, now time.Time) {
+	if agent == "" {
+		return
+	}
+	if l.stamps == nil {
+		l.stamps = map[string]listenStamp{}
+	}
+	l.own = float64(now.UnixMilli()) / 1000
+	l.stamps[agent] = listenStamp{Ts: l.own, Notify: notifyOn()}
+}
+
+// sync writes this panel's stamp at most every listenEvery, over the newer stamps other panels left. A write that
+// fails is retried at the next interval.
+func (l *listening) sync(bridge string) {
+	if bridge == "" || l.own-l.heard < listenEvery {
+		return
+	}
+	path := filepath.Join(bridge, "listening.json")
+	file := map[string]listenStamp{}
+	if data, err := os.ReadFile(path); err == nil {
+		_ = json.Unmarshal(data, &file)
+	}
+	for a, st := range l.stamps {
+		if st.Ts > file[a].Ts {
+			file[a] = st
+		}
+	}
+	data, _ := json.Marshal(file)
+	_ = writeBridgeJSON(path, data)
+	l.heard = l.own
+}
+
 func (p *presence) input(now time.Time) {
 	t := float64(now.UnixMilli()) / 1000
 	if p.Seen == 0 || t-p.Seen > presenceAwayAfter {

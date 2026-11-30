@@ -70,6 +70,14 @@ The agent user files a request; only the harness side answers and executes. File
 - `res/<id>.json`: `{'id', 'decision', 'cmd', 'approved_by', 'rc', 'out', 'err', 'ts'}` — written by the harness side.
 - `presence.json`: `{'seen', 'back'}` — written by the panel on your keys and mouse: the last input, and the first input
   after more than 5 minutes without one. The resident reads it to know whether you are at the screen (§9).
+- `listening.json`: `{agent: {'ts', 'notify'}}` — each agent whose session a panel shows (and so notifies its
+  `need_you` reports), when it last did (restamped every minute) and whether its desktop notifications are on. A
+  `need_you` report says no panel reaches you when the agent's stamp is older than 3 minutes, and that it is unknown
+  when there is none. Its own file: in `presence.json`, a stamp with no input would read as away to an older resident.
+- `said.json` in the agent's home: `{'seen', 'back'}` for your messages (`agent send`, which the panel's composer uses
+  too), stamped by the CLI as the agent (the bridge's `presence.json` is the panel's to write).
+- A question's request also carries `approval: true` when it asks permission: its timeout is no, so the panel
+  preselects nothing.
 
 `caminus ember watch` drains `req/`, shows you each command with its origin, and asks: **a**pprove runs exactly that
 string as `sudo env DEBIAN_FRONTEND=noninteractive APT_LISTCHANGES_FRONTEND=none NEEDRESTART_MODE=l PAGER=cat
@@ -143,13 +151,23 @@ when the package is installed in that user. Harness side: `caminus ember watch` 
 
 A work question waits `question_timeout` (15 minutes) while you are at the screen. While `presence.json` says you are
 away it waits on, until `question_timeout` after you come back, at most `question_away_max` (8 hours) from when it was
-asked; with no stamp at all (no panel has run) it waits the plain `question_timeout`. Its request carries the rule
+asked; with no stamp at all (no panel has run) it waits the plain `question_timeout`. A message you send counts as
+being there for `question_timeout` after it (`said.json`: one message where the panel sees many inputs; an older one
+adds nothing, and only the panel's stamp says away), so a question
+asked while you steer from the command line waits `question_timeout` from the later of its asking and your return, not
+the away cap. Its request carries the rule
 (`expires` - `ts`, `away_max`, `away_after`, in seconds) so the panel's countdown matches the resident
-(`approval.wait_left`).
+(`approval.wait_left`). The countdown knows only the panel's own stamp; with both fresh the later return counts, so a
+command-line message only lengthens what it shows. A question can end sooner than the panel shows in one case: the
+panel's stamp says away (no countdown) while a command-line message is still fresh.
 Root requests and GitHub hand-offs always time out after `question_timeout`: silence never grants root.
 
 Steering runs the other way through the resident's own channel: a message, `/steer` or `caminus ember agent send
---steer` reaches the running goal at its next step (the old notes inbox, `env say` / `env-note`, is gone).
+--steer` reaches the running goal at its next step (the old notes inbox, `env say` / `env-note`, is gone). `--settle ID`
+on the same `send` settles that pending request with the message, after the message is filed: the CLI writes its
+answer as `decision: "settled"`, `by: "owner"` (the agent's own `withdraw` writes `by: "agent"`), which ends only the
+request and is never a yes. Not `withdrawn`, the cancel tombstone: a resident from before settling cancels the goal on
+that, and reads `settled` as an invalid answer, which only ends the request.
 
 Memory: the agent's `~/MEMORY.md` (seeded by `setup` from `ember/prompt.py`'s MEMORY_TEMPLATE) is its
 persistent, self-writable memory; ROBOTS.md tells it to read it every task and append learnings. `caminus ember

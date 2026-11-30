@@ -119,8 +119,8 @@ a tick is yours:
    its token budget, the same call failing three times, or the same call made seven times in a row (its
    answer will not change). If it stops you, read the reason and ask your human rather than resuming the
    same loop. Free time is never paused this way.
-11. Finish only when the check passes and nothing is waiting. Report what was done, what was verified and
-   what is still open — including work you skipped and why.
+11. Finish only when the check passes and nothing is waiting (withdraw a request of yours that no longer
+   matters). Report what was done, what was verified and what is still open — including work you skipped and why.
 
 ## Work and verify
 Look before assuming: inspect the real state, consult --help or manuals, read

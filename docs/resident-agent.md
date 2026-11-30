@@ -108,7 +108,9 @@ arguments are appended) and is sent as a message.
 
 A waiting request asks where you type: the composer becomes a prompt with the command (and why) or the question,
 "1 of N" when more wait, and the time left. A root command or a GitHub hand-off offers Yes / No / "Tell it something
-else", with No preselected; a question offers its choices (the recommended one marked and preselected) and "Answer in your own words". The
+else", with No preselected; a question offers its choices (the recommended one marked and preselected) and "Answer in your own words";
+a permission question (`ask_user` with `approval`) preselects nothing (Enter opens your own words) and its countdown says
+"times out as NO in 12:30". The
 arrows and Enter, or a digit, pick; the last option opens a line for your text (for a root command: a denial that
 tells the agent what to do instead, filed as a steer). Esc leaves it waiting: a line above the composer says so, and
 Tab, or the next request, brings it back. Yes runs the command under your sudo; the resident never runs root. The
@@ -121,7 +123,20 @@ agent is told it is pending, works on what does not need the answer, and gets
 the answer as a message (`wait` with `until message` sleeps until it arrives);
 it cannot finish while a request is open. Timeouts: see "When you are away".
 Desktop notifications announce what needs you (`CAMINUS_PANEL_NOTIFY=0`
-turns them off).
+turns them off). `caminus ember agent status NAME --json` lists, under `waiting`, the open requests this resident's
+tools filed (`ask_user`, `ask_root`, `github_handoff`; read from the bridge request files themselves: goal, tool, id,
+the question or command, `approval`, `ts`, `expires`), for an owner who drives the agent from the command line. A
+request filed from the agent account's own shell (`ask-root`, `env-ask`) names no resident and is not listed there;
+the panel and `caminus ember watch` show it. A request ends without an answer two ways: the agent's `withdraw` (it no
+longer needs it), or your message that settles it, `agent send NAME --goal-id GOAL --steer --settle ID "TEXT"` (the id
+from `waiting`; repeat `--settle` for more). Every id is checked before the message is filed, and each is settled after
+it: the result says per id whether it was settled, or not (already answered, timed out, the bridge busy). A settled
+request leaves the queue, the agent is told your message settles it, and it is never a yes (a root command is not
+run). The same question asked again while it is open (the same goal, words and choices, case and spacing aside)
+returns the open request instead of filing another; asked again as a permission question, the open one becomes one.
+A `need_you` report says whether a panel is open on the session and whether its desktop notifications are on (the
+panel stamps the bridge's `listening.json` while it shows one), so the agent is not told "your human is notified"
+when nothing is listening.
 
 Question tool arguments are rendered as the interactive question rather than raw
 JSON. The chosen human answer remains in conversation history. Normal PTY CRLF
@@ -241,7 +256,7 @@ loop; real residents get the gates by default.
 Besides `terminal` (its `timeout`, 1 to 3600 seconds, kills a command that runs
 longer and the result says so, as `sandbox`'s does; `yield_ms` only bounds how long
 one call waits for output), `discover`, the loop's tools and the bridge
-(`ask_user`, `ask_root`), a resident has:
+(`ask_user`, `ask_root`, `github_handoff`), a resident has:
 
 | Tool | What it does |
 |---|---|
@@ -254,6 +269,7 @@ one call waits for output), `discover`, the loop's tools and the bridge
 | `machine` | GPUs, memory, disk, load, the model servers, its sessions, peers and leases |
 | `lease` | A visible, expiring claim on GPU cards and memory, checked against the human's GPU windows; a claim, not a lock |
 | `report`, `budget`, `schedule` | fyi or need_you to the human; what the goal has used and has left; park the goal and wake it later |
+| `withdraw` | End one of its own pending requests (`request`: the id its pending result gave; `reason`) when it no longer needs it; an answer that came first wins |
 | `web_search`, `web_fetch` | Search through [ddgs](https://pypi.org/project/ddgs/) (in the agent's Python, which `caminus ember setup` fills: [ember.md](ember.md#where-things-live)); a page or a PDF as readable text (retries, cache, arXiv papers: [the web tools](ember.md#the-web-tools)) |
 | `sandbox` | Code the agent did not write or does not trust (exploit proofs of concept, CVE reproductions, unknown repositories, install scripts) in a [bubblewrap](https://github.com/containers/bubblewrap) box: nothing of the agent's home, `/usr` and `/etc` read-only, a private `/tmp`, no GPUs, no D-Bus, display or host services, no capabilities. `folder` is mounted read-only at `/work` (refused: a resident's workspace or its state, the account home, a hidden folder of the account, a folder holding the token); `/box` (`boxes/GOAL` in the workspace) is writable, kept across the goal's sandbox calls and removed when the goal completes or is cancelled (a paused or failed goal keeps it, since it can resume). No user namespace can be made inside (`--disable-userns`). No network unless the call names `hosts`: then a proxy outside the box allows HTTPS (port 443) to those names and their subdomains when every address is public, and each connection shows as an event and in the card's expanded view (one made after the last poll, when the goal ends). Limits per call: `timeout` (600 s, at most 3600), 4 GB, half the CPUs, 512 processes (config.json `sandbox`: `memory_mb`, `tasks`, `cpu_percent`, `limiter`) through a user systemd scope, else rlimits; `/box` at most 4 GB on disk (`disk_mb`, checked every 2 s) and the tmpfs `/tmp` and `/run` at most the memory limit; going over kills the box and the result names the limit. The connection log keeps 1000 connections per box and a result returns at most 50 new ones (`connections_more` counts the rest). Polled like a terminal session |
 | `browser` | Headless Google Chrome (or a Chromium that is not a snap) in the goal's sandbox box, over the DevTools protocol: `open` (`url`; `allow`: more `host:port` names), `snapshot`, `click` (`ref`), `type` (`ref`, `text`), `select` (`ref`, `value`), `press` (`key`), `scroll` (`direction`, `amount`), `back`, `eval` (`js`), `screenshot` (a PNG in `outputs/GOAL/screenshots/`, outside the box, kept after the goal; the result says to look at it with `read` when the brain can see images, else it is for the human), `console`, `close`. Downloads land in the box's `downloads/` (a note says so) and are copied to `outputs/GOAL/downloads/` when the goal ends (regular files only, at most 512 MB). One browser per goal, kept across calls and closed with the goal's box; its profile and downloads are in the box. The page reads as a snapshot: its accessibility tree as indented lines (role, name, value) with refs (`e5`) for the controls, capped at 250 lines; page actions return the new one. Chrome's own sandbox is off (bubblewrap is the sandbox); the box adds Chrome's install folder read-only. Network through the box proxy's web mode: any public address on any port, logged; a LAN, loopback or link-local address, or this machine, only when a call named that `host:port`: opening a URL whose host is `localhost` or an address names it; a DNS name that resolves to the LAN needs `allow` (a page could steer the agent to one). It refuses to type into a password field (`type`, or `press` of a printing key while one, or a frame of another site, has the focus), and the refusal and the prompt say this is a rule, not a limit of the browser: no password is sent any other way (terminal, curl, eval); a login goes through `ask_user`. `eval` is not guarded. After a refused browser call, the turn's later page-changing browser calls (`open`, `back`, `click`, `type`, `select`, `press`, `eval`) are skipped, each with a `skipped` result (not counted as a failure). Alerts are accepted, confirm and prompt dismissed. Before `define_done` and in plan mode it may open, snapshot, scroll, go back, screenshot and read the console; `click`, `type`, `select`, `press` and `eval` wait. No time limit: it lasts its goal, and by default closes itself after 30 minutes without a call (config.json `sandbox`: `browser_idle_s`, seconds; `0` keeps it open until the goal ends; [Defaults](ember.md#defaults)); the sandbox's memory, CPU, process and `/box` disk limits apply through a user systemd scope; without one (the rlimit fallback) the browser has no memory limit, since Chrome does not start under an address-space limit. Not offered when no such Chrome is installed |
@@ -302,7 +318,8 @@ On a remote model free time spends its own allowance (`free_time.budget_usd`,
 Nothing waits on you. A question you have not answered within `question_timeout`
 (900 seconds by default; free time uses its own shorter window) while you are at the
 screen, or by `question_timeout` after you come back when you were away (at most
-`question_away_max`, 8 hours; how away is judged: docs/specs/spec-ember.md §9), is withdrawn by the
+`question_away_max`, 8 hours; how away is judged: docs/specs/spec-ember.md §9; a message you send, from the panel or
+`agent send`, counts as being there for `question_timeout`), is withdrawn by the
 resident itself, never answered in your name, and the agent carries on: with the
 advisor's pick when an advisor is configured, else with the option it recommended,
 recording the choice in `STATE.md` and its finish. Silence is never approval: a

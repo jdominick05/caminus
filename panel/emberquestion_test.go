@@ -409,3 +409,84 @@ func TestPresenceStampReachesTheBridgeAndThePrompt(t *testing.T) {
 		t.Fatal("while you keep typing the stamp is rewritten at most every 30 s")
 	}
 }
+
+func TestAnApprovalQuestionPreselectsNothingAndSaysItsTimeoutIsNo(t *testing.T) {
+	m, bridge := promptFixture(t)
+	now := float64(time.Now().Unix())
+	writeQuestion(t, bridge, "q1", "May I force-push the branch?", []string{"yes, force-push", "no"}, "yes, force-push", now)
+	path := filepath.Join(bridge, "req", "q1.json")
+	var r map[string]any
+	data, _ := os.ReadFile(path)
+	_ = json.Unmarshal(data, &r)
+	r["approval"], r["expires"] = true, now+900 // (the resident writes the flag: a timeout on it is no)
+	if err := os.WriteFile(path, mustJSON(r), 0o660); err != nil {
+		t.Fatal(err)
+	}
+	m.refreshLocal()
+	m.syncQuestion()
+	box := ansi.Strip(m.chatComposer())
+	if strings.Contains(box, "› 1.") || !strings.Contains(box, "› 3. Answer in your own words") || !regexp.MustCompile(`times out as NO in 1[45]:\d\d`).MatchString(box) {
+		t.Fatalf("an approval: nothing preselected, and the countdown says a timeout is no:\n%s", box)
+	}
+	if got := timeLeft(emberReq{Kind: "question", Ts: 1000, Expires: 1900, Approval: true}, presence{}, time.Unix(1150, 0)); got != "times out as NO in 12:30" {
+		t.Fatalf("an approval's countdown: %q", got)
+	}
+	m = press(t, m, kEnter) // one Enter opens your own words; it never answers yes
+	if _, err := os.Stat(filepath.Join(bridge, "res", "q1.json")); err == nil {
+		t.Fatal("one Enter on an approval answered it")
+	}
+	// its record after a timeout says no, whichever of the resident's events comes last
+	m.residentEvents = []residentEvent{
+		{Seq: 1, Goal: "original", Kind: "question", Data: map[string]any{"id": "q9", "text": "May I delete it?", "approval": true, "recommended": "yes"}},
+		{Seq: 2, Goal: "original", Kind: "request_answered", Data: map[string]any{"request": "q9", "decision": "answered", "by": "timeout"}},
+		{Seq: 3, Goal: "original", Kind: "tool_result", Data: map[string]any{"name": "ask_user", "result": map[string]any{
+			"id": "q9", "decision": "answered", "by": "timeout", "answer": "Treat this as NO"}}},
+		{Seq: 4, Goal: "original", Kind: "question", Data: map[string]any{"id": "q8", "text": "Which one?"}},
+		{Seq: 5, Goal: "original", Kind: "request_answered", Data: map[string]any{"request": "q8", "decision": "settled", "by": "owner"}},
+	}
+	out := m.requestOutcomes()
+	if out["q9"] != "timed out (no)" || out["q8"] != "withdrawn" {
+		t.Fatalf("an approval's timeout is no and a settled request is withdrawn: %v", out)
+	}
+}
+
+func TestAPanelShowingASessionStampsThatItListens(t *testing.T) {
+	bridge := t.TempDir()
+	read := func() map[string]listenStamp {
+		f := map[string]listenStamp{}
+		data, _ := os.ReadFile(filepath.Join(bridge, "listening.json"))
+		_ = json.Unmarshal(data, &f)
+		return f
+	}
+	var l listening
+	at := time.Unix(10000, 0)
+	l.listen("resident", at)
+	l.sync(bridge)
+	if f := read(); f["resident"].Ts != 10000 || f["resident"].Notify {
+		t.Fatalf("a session in view is stamped at once, notifications off in a test binary: %+v", f)
+	}
+	if _, err := os.Stat(filepath.Join(bridge, "presence.json")); err == nil {
+		t.Fatal("no presence stamp without input: an older runtime read seen 0 as away")
+	}
+	l.listen("resident", at.Add(30*time.Second))
+	l.sync(bridge)
+	if f := read(); f["resident"].Ts != 10000 {
+		t.Fatalf("restamped at most every minute: %+v", f)
+	}
+	var other listening // another panel's session
+	other.listen("peer", time.Unix(10050, 0))
+	other.sync(bridge)
+	l.listen("resident", at.Add(61*time.Second))
+	l.sync(bridge)
+	if f := read(); f["resident"].Ts != 10061 || f["peer"].Ts != 10050 {
+		t.Fatalf("a minute on it is restamped, keeping the other panel's: %+v", f)
+	}
+	m, b := promptFixture(t)
+	m.notifyResident(nil) // (each resident refresh of the session in view: what notifies its need_you reports)
+	m.refreshLocal()
+	f := map[string]listenStamp{}
+	data, _ := os.ReadFile(filepath.Join(b, "listening.json"))
+	if json.Unmarshal(data, &f) != nil || m.agentName == "" || f[m.agentName].Ts == 0 {
+		t.Fatalf("the session in view is stamped as listened to: %s", data)
+	}
+}
