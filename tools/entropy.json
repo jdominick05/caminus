@@ -36,7 +36,25 @@
   "fields": {
    "panel/emberchat.go": {
     "residentChat": {
-     "cap": 105
+     "cap": 76
+    }
+   },
+   "panel/embercomposer.go": {
+    "composeBox": {
+     "cap": 23,
+     "reason": "split out of residentChat (#483)"
+    }
+   },
+   "panel/emberhead.go": {
+    "headState": {
+     "cap": 5,
+     "reason": "split out of residentChat (#483)"
+    }
+   },
+   "panel/embermarkdown.go": {
+    "chatMarkdown": {
+     "cap": 4,
+     "reason": "split out of residentChat (#483)"
     }
    }
   },
@@ -49,10 +67,10 @@
      "cap": 2063
     },
     "panel/emberchat.go": {
-     "cap": 4134
+     "cap": 2523
     },
     "panel/emberchat_test.go": {
-     "cap": 4339
+     "cap": 3291
     },
     "python/caminus/cache/prompt.py": {
      "cap": 2303
