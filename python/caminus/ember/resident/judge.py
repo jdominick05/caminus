@@ -328,6 +328,9 @@ def review(rt, gid, result):
                 return rt.advisor.raw(gid, brief(False) + extra, 600)
             except ValueError:          # (no advisor, no budget, or the call failed and raw logged it: the own model judges)
                 pass
+            except Exception as e:      # (anything raw did not wrap, a cut-off read: recorded, and the own model judges)
+                log_failure(getattr(rt, 'home', None), dict(goal=gid, who='judge', place='advisor',
+                                                            error_type=type(e).__name__, error=str(e)[:300]))
         msgs = brief(bool((getattr(rt.model, 'config', None) or {}).get('vision'))) + extra
         reply = rt.model.complete(msgs, tools=None, max_tokens=600)
         try:

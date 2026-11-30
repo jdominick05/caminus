@@ -12,7 +12,7 @@
  "limits": {
   "catches": {
    "broad": {
-    "cap": 132
+    "cap": 133
    },
    "silent": {
     "cap": 18

@@ -250,9 +250,8 @@ check(out.get('judge', '').startswith('met') and [(r['place'], r['error_type']) 
 rt, gid = resident('judge-advisor-bug', advisor=NS(raw=boom()))
 rt.config['judge_model'] = 'advisor'
 out = judge.review(rt, gid, dict(summary='done'))
-ev = [e for e in rt.store.events() if e['kind'] == 'judged']
-check('could not run' in out.get('judge', '') and ev and 'RuntimeError' in ev[-1]['data']['reason'],
-      'judge: any other error from the advisor surfaces as "the judge could not run", not a silent fallback')
+check(out.get('judge', '').startswith('met') and [(r['who'], r['place'], r['error_type']) for r in failures(rt.home)]
+      == [('judge', 'advisor', 'RuntimeError')], 'judge: any other error from the advisor is recorded, and the own model still judges')
 rt, gid = resident('judge-fresh', brains=NS(account=boom(TypeError, 'ledger')),
                    advisor=NS(ask=boom(ValueError, 'no advisor')))
 rt.model.complete = lambda *a, **k: {'content': '{"verdict": "not_yet", "reason": "no proof"}'}
