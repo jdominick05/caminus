@@ -1,4 +1,5 @@
-"""tools/entropy.py on small trees made here (CPU, no git; the fields cases run `go`), then on this tree: each check's
+"""tools/entropy.py on small trees made here (CPU; the fields cases run `go`, the --base REF cases `git` in a repository
+made here), then on this tree: each check's
 PASS and FAIL, the baseline, --prune, the limits and --update; last, that the repository itself passes (its FAIL lines
 are printed as the tool wrote them).
 
@@ -11,9 +12,11 @@ that no longer applies, and a listed doc that is gone, failing until --prune dro
 a tool and a benchmark nothing names (naming itself does not count, a short stem needs the whole file name, a
 run_all.py directory is discovered); two files with the same bytes, a declared pair, a declared pair that differs, and
 what is not a copy (test data, a link, a small file); the limits: a file at its cap and one line over it, the default cap,
-an excluded file, a value that went down (printed, written by --update, an entry under the default dropped), a cap raised
-against --base without a reason, with one and with an empty one; a struct's fields at its cap and one more, a struct that
-is gone; the broad and silent catches by ast (a string or comment saying `except Exception` is not one, a handler that
+an excluded file, a value that went down (printed, written by --update, an entry under the default dropped, a reason kept
+while the cap stays above --base's, dropped at or under it), --update on a failed run writing nothing, a cap raised
+against --base (a file, or a git ref: a commit without a baseline compares nothing, an unreadable one fails) without a
+reason, with one and with an empty one; a struct's fields at its cap and one more, a struct that is gone, a new struct
+against --base, an excluded struct; the broad and silent catches by ast (a string or comment saying `except Exception` is not one, a handler that
 logs or raises is not silent), over their caps, -v's file:line list and the tests' uncapped counts."""
 import argparse
 import json
@@ -158,6 +161,41 @@ check(rc == 1 and 'FAIL lines: docs/long.md: its cap 41 has an empty "reason"' i
 rc, out = run(tree(grown, lim({'docs/long.md': {'cap': '41'}, 'docs/new.md': cap(39, reason='data')})))
 check(rc == 1 and 'a cap is {"cap": N}' in out, 'an entry that is not {"cap": N} fails')
 
+# ---- --update and a reason
+d = tree(dict(grown, **{'docs/long.md': nl(39), 'docs/new.md': nl(35)}),
+         lim({'docs/long.md': cap(41, reason='one table'), 'docs/new.md': cap(39, reason='data')}))
+rc, out = run(d, '--update', '--base', B)
+check(rc == 0 and listed(d)['limits']['lines']['files'] == {'docs/long.md': cap(39), 'docs/new.md': cap(35, reason='data')},
+      '--update keeps a reason while the lowered cap is above --base\'s (new.md: 35 > the default 30), drops it at or under (long.md: 39 <= 40)')
+rc, out = run(d, '--base', B)
+check(rc == 0 and 'RAISED lines docs/new.md: cap 35 (was 30): data' in out, 'so the lowered record passes its own --base check')
+d = tree(dict(grown, **{'docs/long.md': nl(39)}), lim({'docs/long.md': cap(41, reason='one table'), 'docs/new.md': cap(39, reason='data')}))
+rc, out = run(d, '--update')
+check(rc == 0 and listed(d)['limits']['lines']['files']['docs/long.md'] == cap(39, reason='one table'), 'without --base, --update keeps the reason')
+d = tree(dict(LONG, **{'docs/long.md': nl(39), 'docs/a.md': nl(31)}), lim({'docs/long.md': cap(40)}))
+rc, out = run(d, '--update')
+check(rc == 1 and 'writes no limit' in out and listed(d)['limits']['lines']['files'] == {'docs/long.md': cap(40)},
+      '--update on a run that fails writes nothing')
+
+# ---- --base REF: a git ref
+G = dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM='1')
+def git(d, *args): return subprocess.run(['git', '-C', d, '-c', 'user.name=t', '-c', 'user.email=t@t.invalid', *args],
+                                         capture_output=True, text=True, env=G, check=True).stdout
+d = tree(LONG, lim({'docs/long.md': cap(40)}))
+git(d, 'init', '-q'); git(d, 'add', 'README.md'); git(d, 'commit', '-q', '-m', 'one'); git(d, 'add', '-A'); git(d, 'commit', '-q', '-m', 'two')
+with open(os.path.join(d, 'docs', 'long.md'), 'w') as f: f.write(nl(41))
+with open(os.path.join(d, 'tools', 'entropy.json'), 'w') as f: json.dump(lim({'docs/long.md': cap(41)}), f)
+rc, out = run(d, '--base', 'HEAD')
+check(rc == 1 and 'FAIL lines: docs/long.md: its cap went up from 40 to 41' in out, 'a cap raised against a git ref without a reason fails')
+rc, out = run(d, '--base', 'HEAD~1')
+check(rc == 0 and '--base HEAD~1 records no limits: no cap is compared with it' in out, 'a commit without a baseline compares nothing, and says so')
+rc, out = run(d, '--base', 'nosuch')
+check(rc == 1 and 'is neither a file nor a commit' in out, 'a ref that is not a commit fails')
+blob = git(d, 'rev-parse', 'HEAD:tools/entropy.json').strip()
+os.remove(os.path.join(d, '.git', 'objects', blob[:2], blob[2:]))
+rc, out = run(d, '--base', 'HEAD')
+check(rc == 1 and 'git show failed' in out, 'a baseline git cannot read fails loudly, never compares nothing')
+
 # ---- fields (go/ast)
 GO = 'package p\n\ntype big struct {\n\ta, b int\n\tc    string // d int\n\tfmt.Stringer\n\tf struct{ g, h int }\n}\n'
 F = {'limits': {'fields': {'panel/x.go': {'big': cap(5)}}}}
@@ -169,6 +207,14 @@ check(rc == 1 and fails(out, 'fields') == ['FAIL fields: big (panel/x.go) is 6, 
                                            'only by hand, with a "reason")'], 'a new field over the cap fails, naming the struct and both numbers')
 rc, out = run(tree(dict(GOOD, **{'panel/x.go': GO.replace('type big', 'type large')}), F))
 check(rc == 1 and 'has no struct type big' in out, 'a listed struct that is gone fails')
+B2 = os.path.join(S, 'base-fields.json')
+with open(B2, 'w') as f: json.dump({'limits': {}}, f)
+rc, out = run(tree(dict(GOOD, **{'panel/x.go': GO}), F), '--base', B2)
+check(rc == 1 and 'FAIL fields: big (panel/x.go): its cap 5 is new against --base with no "reason"' in out, 'a new struct against --base needs a reason')
+rc, out = run(tree(dict(GOOD, **{'panel/x.go': GO}), {'limits': {'fields': {'panel/x.go': {'big': cap(5, reason='split from y')}}}}), '--base', B2)
+check(rc == 0 and 'RAISED fields big (panel/x.go): cap 5 (new): split from y' in out, 'with one it passes and is printed')
+rc, out = run(tree(dict(GOOD, **{'panel/x.go': GO}), {'limits': {'fields': {'panel/x.go': {'big': cap(1)}}, 'exclude': {'panel/': 'generated'}}}))
+check(rc == 0 and 'PASS fields: no struct listed' in out, 'an excluded file\'s struct is not counted')
 
 # ---- catches (ast)
 SAID = 'S = "except Exception: pass"\n# except Exception:\n#     pass\n'

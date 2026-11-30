@@ -30,7 +30,8 @@
    "kernels/ggml_mmq/": "vendored: ggml's MMQ (tools/release/vendor_mmq.py)",
    "kernels/quant_grid_iq*.h": "generated from python/caminus/iq_tables.py",
    "panel/go.sum": "written by go mod",
-   "python/caminus/_vendor/": "vendored: gguf-py (tools/release/vendor_gguf.py)"
+   "python/caminus/_vendor/": "vendored: gguf-py (tools/release/vendor_gguf.py)",
+   "tools/release/bench_rows.json": "data: the hand-kept inventory of docs/dev/benchmarks.md's rows, which grows with it"
   },
   "fields": {
    "panel/emberchat.go": {
@@ -64,9 +65,6 @@
     },
     "tests/ember/test_resident.py": {
      "cap": 13430
-    },
-    "tools/release/bench_rows.json": {
-     "cap": 3383
     }
    }
   }

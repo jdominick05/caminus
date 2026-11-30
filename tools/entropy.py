@@ -4,7 +4,8 @@ uses, and the numbers that only go down. CPU, standard library only (and `go`), 
 
   python -I tools/entropy.py [DIR]           the checks on DIR (default: this repository); exit 1 on a FAIL
   python -I tools/entropy.py --prune [DIR]   first drop the baseline entries that stopped applying (it never adds one)
-  python -I tools/entropy.py --update [DIR]  write the limits that went down into the baseline (it never raises one)
+  python -I tools/entropy.py --update [DIR]  write the limits that went down into the baseline (it never raises one, and
+                                             writes nothing on a run that fails)
   python -I tools/entropy.py --base REF      a cap above its value in REF's baseline (a git ref, or a file) needs a reason
   python -I tools/entropy.py -v              also the largest files and every silent catch, by file:line
 
@@ -28,7 +29,9 @@ The baseline, tools/entropy.json, lists by name what was already wrong when a ch
 listed and on a listed entry that no longer applies, so the file is exactly what is wrong today and only shrinks; adding
 an entry is an edit by hand that the pull request explains (tools/pr_ready.py, `size`, asks for it). Its "limits" are a
 ratchet (ENTROPY.md, "The limits"): a number over its cap fails; one under it passes and prints the value to record; a
-cap is {"cap": N}, and one raised by hand carries a "reason", which the tool prints for the reviewer."""
+cap is {"cap": N}, and one raised by hand carries a "reason", which the tool prints for the reviewer. Against --base, a
+cap above the base's, and a struct or catch cap the base has none of, needs one; --update keeps a reason while the
+lowered cap stays above the base's (without --base it always keeps it)."""
 import argparse
 import ast
 import collections
@@ -206,20 +209,30 @@ def cap_of(entry):
 
 
 def base_record(root, ref):
-    """the baseline as REF holds it: a file, or a git ref's tools/entropy.json ({} when it has none)"""
+    """the baseline as REF holds it: a file, or a git ref's tools/entropy.json; {} (said) when that commit has no such
+    file. Any other git failure exits: a base that cannot be read compares nothing, so it never passes quietly."""
     if os.path.isfile(ref):
         with open(ref, encoding='utf-8') as f:
-            return json.load(f)
-    if subprocess.run(['git', '-C', root, 'rev-parse', '-q', '--verify', ref + '^{commit}'], capture_output=True).returncode:
-        raise SystemExit(f'entropy: --base {ref} is neither a file nor a commit of {root}')
-    r = subprocess.run(['git', '-C', root, 'show', f'{ref}:{BASELINE}'], capture_output=True, text=True)
-    return json.loads(r.stdout) if r.returncode == 0 else {}
+            rec = json.load(f)
+    else:
+        def git(*args):
+            r = subprocess.run(['git', '-C', root, *args], capture_output=True, text=True)
+            if r.returncode:
+                raise SystemExit(f'entropy: --base {ref}: git {args[0]} failed: {r.stderr.strip()[:300]}')
+            return r.stdout
+        if subprocess.run(['git', '-C', root, 'rev-parse', '-q', '--verify', ref + '^{commit}'], capture_output=True).returncode:
+            raise SystemExit(f'entropy: --base {ref} is neither a file nor a commit of {root}')
+        rec = json.loads(git('show', f'{ref}:{BASELINE}')) if git('ls-tree', ref, '--', BASELINE) else {}
+    if 'limits' not in rec:
+        print(f'entropy: --base {ref} records no limits: no cap is compared with it')
+    return rec
 
 
 class Run:
     def __init__(self, tree, base, prune, update=False, was=None):
         self.tree, self.base, self.prune, self.update = tree, base, prune, update
         self.limits = base.get('limits', {})
+        self.recorded = json.loads(json.dumps(self.limits))              # (what --update must not overwrite on a failed run)
         self.was = (was or {}).get('limits')                              # the --base record's limits (None: no raise check)
         self.fails = self.pruned = self.updated = 0
         self.notes, self.details = [], []                                 # LOWER / RAISED lines; -v's lists
@@ -320,10 +333,11 @@ class Run:
             print(f'PASS copies: no two files are the same bytes ({len(pairs)} declared pairs, equal)')
 
 
-    def cap(self, check, what, n, entry, was, put):
-        """n against its cap entry: over it fails; under it passes and prints the value to record (--update: put(n) writes
-        it; n None: no count, the entry alone); a cap above was (its --base value) needs a "reason", and every reason is
-        printed. Returns the failures."""
+    def cap(self, check, what, n, entry, was, put, new=False):
+        """n against its cap entry: over it fails; under it passes and prints the value to record (--update: put(entry)
+        writes it, keeping its reason unless the new cap is at or under was; n None: no count, the entry alone); a cap
+        above was (its --base value; new: the base has none, so any cap) needs a "reason", and every reason is printed.
+        Returns the failures."""
         cap = cap_of(entry)
         if cap is None:
             self.fail(check, f'{BASELINE} records {what} as {json.dumps(entry)}: a cap is {{"cap": N}}, and {{"cap": N, '
@@ -333,11 +347,12 @@ class Run:
         if reason is not None and not (isinstance(reason, str) and reason.strip()):
             bad += 1
             self.fail(check, f'{what}: its cap {cap} has an empty "reason" in {BASELINE}: say why it is raised')
-        elif was is not None and cap > was and reason is None:
+        elif was is not None and (new or cap > was) and reason is None:
             bad += 1
-            self.fail(check, f'{what}: its cap went up from {was} to {cap} with no "reason" beside it in {BASELINE}')
+            self.fail(check, f'{what}: ' + (f'its cap {cap} is new against --base' if new else f'its cap went up from {was} to {cap}')
+                             + f' with no "reason" beside it in {BASELINE}')
         if reason:
-            self.notes.append(f'RAISED {check} {what}: cap {cap}' + (f' (was {was})' if was is not None and was != cap else '')
+            self.notes.append(f'RAISED {check} {what}: cap {cap}' + (' (new)' if new else f' (was {was})' if was is not None and was != cap else '')
                               + f': {reason.strip()}')
         if n is None:
             pass
@@ -349,7 +364,7 @@ class Run:
             self.notes.append(f'LOWER {check} {what}: {n}, under its cap {cap}: ' +
                               ('recorded' if self.update else 'record it (python -I tools/entropy.py --update)'))
             if self.update:
-                put(n)
+                put(dict(cap=n, **({'reason': reason} if reason and not (was is not None and not new and n <= was) else {})))
                 self.updated += 1
         return bad
 
@@ -364,11 +379,11 @@ class Run:
         sizes = {f: line_count(t.data(f)) for f in t.files if not excluded(f, ex)}
 
         def put(f):
-            def w(n):
-                if n <= dcap:
+            def w(e):
+                if e['cap'] <= dcap:
                     del files[f]
                 else:
-                    files[f] = {'cap': n}
+                    files[f] = e
             return w
         for f in sorted(set(sizes) | set(files)):
             n = sizes.get(f, 0)
@@ -387,8 +402,8 @@ class Run:
             self.details += [f'lines: the largest {w} files:'] + [f'  {n:6d}  {f}' for n, f in top[k][:10]]
 
     def fields(self):
-        t, lim = self.tree, self.limits.get('fields', {})
-        want = [(f, s) for f in sorted(lim) for s in sorted(lim[f])]
+        t, lim, ex = self.tree, self.limits.get('fields', {}), self.limits.get('exclude', {})
+        want = [(f, s) for f in sorted(lim) if not excluded(f, ex) for s in sorted(lim[f])]
         if not want:
             print('PASS fields: no struct listed')
             return
@@ -404,8 +419,10 @@ class Run:
             return
         bad, got = 0, []
         for (f, s), n in zip(want, map(int, counts)):
-            w = None if self.was is None else cap_of(self.was.get('fields', {}).get(f, {}).get(s))
-            bad += self.cap('fields', f'{s} ({f})', n, lim[f][s], w, lambda n, f=f, s=s: lim[f].__setitem__(s, {'cap': n}))
+            had = None if self.was is None else self.was.get('fields', {}).get(f, {}).get(s)
+            w = None if self.was is None else 0 if had is None else cap_of(had)
+            bad += self.cap('fields', f'{s} ({f})', n, lim[f][s], w, lambda e, f=f, s=s: lim[f].__setitem__(s, e),
+                            new=self.was is not None and had is None)
             got.append(f'{s} ({f}) {n}')
         if not bad:
             print(f'PASS fields: {", ".join(got)}, none over its cap')
@@ -425,9 +442,9 @@ class Run:
         src, tst = count(lim.get('source', [])), count(lim.get('tests', []))
         bad, said = 0, []
         for k, n in (('broad', len(src)), ('silent', sum(s for *_, s in src))):
-            w = None if self.was is None else cap_of(self.was.get('catches', {}).get(k))
+            w = None if self.was is None else cap_of(self.was.get('catches', {}).get(k, {'cap': 0}))
             bad += self.cap('catches', f'{k} in {", ".join(lim.get("source", [])) or "no source"}', n,
-                            lim.get(k, {'cap': 0}), w, lambda n, k=k: lim.__setitem__(k, {'cap': n}))
+                            lim.get(k, {'cap': 0}), w, lambda e, k=k: lim.__setitem__(k, e))
             said.append(f'{n} {k}')
         if not bad:
             print(f'PASS catches: shipped Python ({", ".join(lim.get("source", [])) or "none"}) {" and ".join(said)}, none over '
@@ -449,6 +466,11 @@ def check(root, prune=False, update=False, was=None, verbose=False):
         c()
     for line in run.notes + (run.details if verbose else []):
         print(line)
+    if run.updated and run.fails:
+        print(f'entropy: the run failed, so --update writes no limit to {BASELINE} (fix the failures first)')
+        run.updated = 0
+        if 'limits' in base:
+            base['limits'] = run.recorded
     if run.pruned or run.updated:
         with open(path, 'w', encoding='utf-8') as f:
             f.write(json.dumps(base, indent=1, sort_keys=True) + '\n')

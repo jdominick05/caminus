@@ -59,13 +59,15 @@ ratchet on those numbers, recorded at what they were when the check arrived:
   pass, continue or return a default, counted with Python's `ast` so a string or a comment is not one (the exact forms
   are in `tools/entropy.py`'s docstring). The tests' counts are printed and not capped; `-v` lists every silent one by
   file:line.
-- `exclude` names the vendored and generated files none of them counts.
+- `exclude` names the vendored, generated and data files none of them counts.
 
 A number over its cap fails, naming the file or struct and both numbers: split the file, move the fields out, handle
 or log the error. A number under its cap passes and prints the value to record; `python -I tools/entropy.py --update`
 writes it, in the same pull request. A cap is `{"cap": N}`. Raising one is an edit by hand that adds a `"reason"`
 beside it, and the tool prints every cap that carries one, for the reviewer; on a pull request CI runs
-`tools/entropy.py --base` against the base branch's record, where a cap above the base's with no reason fails.
+`tools/entropy.py --base` against the base branch's record, where a cap above the base's, or a struct or catch cap the
+base does not have, fails with no reason. `--update` keeps a reason while the lowered cap is still above the base's, and
+writes nothing on a run that fails.
 
 ## Adding a rule
 
