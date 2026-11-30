@@ -6072,6 +6072,191 @@ for line in sys.stdin:
             self.assertIn('request_answered',[e['kind'] for e in rt.store.events()])
         finally:rt.mail.close();rt.store.close()
 
+    def _nonblocking(self):
+        conf=json.loads((self.home/'config.json').read_text());conf['nonblocking_approvals']=True
+        (self.home/'config.json').write_text(json.dumps(conf))
+
+    @staticmethod
+    def _pending_id(body):
+        """The request id of the newest pending result the model has seen (for a fixture reply that names it)."""
+        import re
+        return re.findall(r'request\\?": ?\\?"([0-9a-f]{16})',json.dumps(body))[-1]
+
+    def _run(self,rt,gid,until,steps=12):
+        results=lambda name:[e['data']['result'] for e in rt.store.events(limit=100000)
+                             if e['kind']=='tool_result' and e['data']['name']==name and e['goal']==gid]
+        for _ in range(steps):
+            if results(until):break
+            rt.tick(gid)
+        return results
+
+    def test_status_lists_the_open_requests_from_the_bridge(self):
+        # a non-blocking ask_user marks its action done once filed, so `waiting` read from the actions was always []
+        # while a question was open: a CLI-only owner saw none of them (#468)
+        self._nonblocking()
+        self.replies(call('ask_user',dict(question='May I force-push dev?',choices=['yes','no'],recommended='yes',approval=True)),
+                     call('ask_user',dict(question='Which Python?',choices=['3.12','3.14'])),
+                     call('wait',dict(until='time',target='0',timeout=1)))
+        rt=Runtime(self.home)
+        try:
+            gid=rt.store.enqueue('Ask two things.')
+            ids=[r['request'] for r in self._run(rt,gid,'wait')('ask_user')]
+            self.assertEqual(len(ids),2)
+            waiting=self.cmd('status')['waiting']
+            self.assertEqual([(w['bridge_id'],w['goal'],w['name'],w['kind']) for w in waiting],
+                             [(ids[0],gid,'ask_user','question'),(ids[1],gid,'ask_user','question')])
+            req=json.loads((self.bridge/'req'/(ids[0]+'.json')).read_text())
+            self.assertIs(req.get('approval'),True,'the request file carries the approval flag for the panel')
+            self.assertNotIn('approval',json.loads((self.bridge/'req'/(ids[1]+'.json')).read_text()))
+            self.assertEqual((waiting[0]['text'],waiting[0]['approval']),('May I force-push dev?',True))
+            self.respond(ids[1],'answered',answer='3.14')
+            self.assertEqual([w['bridge_id'] for w in self.cmd('status')['waiting']],[ids[0]],'an answered one is gone')
+        finally:rt.mail.close();rt.store.close()
+        # a blocking request (the goal parks on it, no pending row) is listed the same way
+        conf=json.loads((self.home/'config.json').read_text());conf['nonblocking_approvals']=False
+        (self.home/'config.json').write_text(json.dumps(conf))
+        self.replies(call('ask_root',dict(command='apt-get install jq',reason='need jq')))
+        parked=self.cmd('once',['--goal','Install jq.'],code=21)
+        names={w['bridge_id']:(w['name'],w['goal']) for w in self.cmd('status')['waiting']}
+        self.assertIn(('ask_root',parked['id']),names.values())
+
+    def test_the_agent_withdraws_its_own_request_and_then_finishes(self):
+        self._nonblocking()
+        self.replies(call('ask_user',dict(question='Archive or delete the logs?',choices=['archive','delete'])),
+                     lambda body:call('withdraw',dict(request=self._pending_id(body),reason='answered in your message')),
+                     call('finish',dict(summary='Archived, as you said.')))
+        rt=Runtime(self.home)
+        try:
+            gid=rt.store.enqueue('Tidy the logs.')
+            results=self._run(rt,gid,'finish')
+            rid=results('ask_user')[0]['request']
+            self.assertEqual(results('withdraw'),[dict(withdrawn=True,request=rid,note=results('withdraw')[0]['note'])])
+            self.assertNotIn('error',results('finish')[0],'nothing is open, so finish is not refused')
+            self.assertEqual(rt.store.goal(gid)['state'],'completed','a withdrawal is not a cancel')
+            res=json.loads((self.bridge/'res'/(rid+'.json')).read_text())
+            self.assertEqual((res['decision'],res['by'],res['err']),('withdrawn','agent','answered in your message'))
+            self.assertEqual(self.cmd('status')['waiting'],[],'out of the queue')
+            # only its own goal's pending requests: an unknown id is refused with what is pending
+            with self.assertRaisesRegex(ValueError,'no pending request nope on this goal'):rt._withdraw(gid,'nope','x')
+            # one the human answered first is not withdrawn: the answer arrives as usual
+            gid2=rt.store.enqueue('Ask again.')
+            self.replies(call('ask_user',dict(question='Keep the tmp folder?',choices=['keep','drop'])),
+                         call('wait',dict(until='time',target='0',timeout=1)))
+            rid2=self._run(rt,gid2,'ask_user')('ask_user')[-1]['request']
+            self.respond(rid2,'answered',answer='drop')
+            out=rt._withdraw(gid2,rid2,'moot')
+            self.assertFalse(out['withdrawn']);self.assertNotIn('ok',out)
+            rt.poll_requests(gid2)
+            inbox=[r['text'] for r in rt.store.db.execute('SELECT text FROM inbox WHERE goal=?',(gid2,))]
+            self.assertTrue(any(f'answer to your question {rid2}' in t and 'drop' in t for t in inbox))
+        finally:rt.mail.close();rt.store.close()
+
+    def test_a_steer_settles_a_pending_request_and_finish_stops_refusing(self):
+        self._nonblocking()
+        self.replies(call('ask_user',dict(question='May I push to main?',choices=['yes','no'],approval=True)),
+                     call('finish',dict(summary='too early')),
+                     call('finish',dict(summary='Pushed to dev, as you said.')))
+        rt=Runtime(self.home)
+        try:
+            gid=rt.store.enqueue('Ship the fix.')
+            results=self._run(rt,gid,'finish')
+            rid=results('ask_user')[0]['request']
+            self.assertIn('withdraw it',results('finish')[0]['error'],'refused while it is open, and it says the way out')
+            # every id is checked before anything is filed
+            bad=subprocess.run(self.argv('send',['--goal-id',gid,'--steer','--settle','0123456789abcdef','x']),
+                               capture_output=True,text=True,timeout=15)
+            self.assertNotEqual(bad.returncode,0);self.assertIn('not a pending request of this goal',bad.stdout+bad.stderr)
+            self.assertEqual(rt.store.db.execute("SELECT count(*) FROM inbox WHERE goal=? AND text='x'",(gid,)).fetchone()[0],0)
+            out=self.cmd('send',['--goal-id',gid,'--steer','--settle',rid,'No: push to dev, not main.'])
+            self.assertEqual(out['settled'],{rid:'withdrawn'})
+            self.assertEqual(self.cmd('status')['waiting'],[],'settled: out of the queue at once')
+            for _ in range(6):
+                if len(results('finish'))>1:break
+                rt.tick(gid)
+            self.assertNotIn('error',results('finish')[-1],'nothing is open: finish goes through')
+            self.assertEqual(rt.store.goal(gid)['state'],'completed','settling is not cancelling')
+            rows=list(rt.store.db.execute('SELECT text,source FROM inbox WHERE goal=? ORDER BY id',(gid,)))
+            steer=next(i for i,r in enumerate(rows) if r['text']=='No: push to dev, not main.')
+            note=next(r for r in rows[steer+1:] if rid in r['text'])
+            self.assertEqual(note['source'],'harness','the note is the harness, the owner\'s words are their steer')
+            self.assertIn('never a yes',note['text']);self.assertIn('Follow what their message says',note['text'])
+            ev=[e['data'] for e in rt.store.events(limit=100000) if e['kind']=='request_answered']
+            self.assertEqual((ev[-1]['request'],ev[-1]['decision'],ev[-1]['by']),(rid,'withdrawn','owner'))
+        finally:rt.mail.close();rt.store.close()
+
+    def test_a_repeat_question_returns_the_open_request(self):
+        self._nonblocking()
+        q='May I delete the  old builds?'
+        self.replies(call('ask_user',dict(question=q,choices=['yes','no'],approval=True)),
+                     call('ask_user',dict(question='may i DELETE the old builds? ',choices=['yes','no'],approval=True)),
+                     call('ask_user',dict(question='May I delete the old logs?',choices=['yes','no'])),
+                     call('wait',dict(until='time',target='0',timeout=1)))
+        rt=Runtime(self.home)
+        try:
+            gid=rt.store.enqueue('Free some disk.')
+            asked=self._run(rt,gid,'wait')('ask_user')
+            self.assertEqual(len(asked),3)
+            self.assertEqual((asked[1]['request'],asked[1].get('repeat')),(asked[0]['request'],True),
+                             'same goal, same words (case and spacing aside): the open request, not a second one')
+            self.assertIn('still open',asked[1]['note'])
+            self.assertNotEqual(asked[2]['request'],asked[0]['request'],'another question is filed')
+            self.assertEqual(len(list((self.bridge/'req').glob('*.json'))),2)
+            self.assertEqual(len(rt.open_requests(gid)),2)
+        finally:rt.mail.close();rt.store.close()
+
+    def test_a_cli_message_counts_as_the_owner_being_there(self):
+        from caminus.ember.resident import runtime as rtmod
+        # the unit: a message holds for a whole question_timeout, not the panel's 5 minutes of no input
+        ts,wait,cap=1000,900,28800
+        self.assertEqual(approval.wait_left(ts,1400,wait,cap,(0.0+1,1),said=(1100,1100)),(600,False))
+        self.assertEqual(approval.wait_left(ts,2000,wait,cap,None,said=(1100,1100)),(0,False))
+        self.assertEqual(approval.wait_left(ts,2100,wait,cap,(500,500),said=(1100,1100)),(cap+ts-2100,True),
+                         'no message for longer than question_timeout: away again')
+        # `send` stamps it in the agent's home (the bridge's presence.json is the panel's to write)
+        gid=self.cmd('send',['Look at the logs.'])['id']
+        said=approval.presence(self.home,approval.SAID)
+        self.assertIsNotNone(said);self.assertLess(abs(said[0]-time.time()),30)
+        self.assertEqual(said[0],said[1],'the first message is a return')
+        rt=Runtime(self.home)
+        try:
+            self.bridge.mkdir(parents=True,exist_ok=True)
+            t0=time.time()+10
+            # the panel ran once, an hour ago: it says away, so the question would wait the 8 h cap
+            (self.bridge/approval.PRESENCE).write_text(json.dumps(dict(seen=t0-3600,back=t0-7200)))
+            (self.home/approval.SAID).unlink()
+            clock=[t0]
+            q=dict(question='Archive or delete?',choices=['archive','delete'],recommended='archive')
+            def ask(at):
+                clock[0]=at
+                return rt._bridge(dict(name='ask_user',goal=gid,id='a'*32,bridge_id=None),q)
+            with unittest.mock.patch.object(rtmod.time,'time',lambda:clock[0]):
+                self.assertIsNone(ask(t0))
+                self.assertIsNone(ask(t0+3000),'away, no message: it waits on')
+                approval.stamp_said(self.home,900,now=t0+3100)        # the owner steers from the CLI
+                self.assertIsNone(ask(t0+3500),'present: past the panel\'s 5 minutes, still waiting')
+                self.assertIsNone(ask(t0+3999))
+                out=ask(t0+4000)
+                self.assertEqual((out['decision'],out['by']),('answered','timeout'),
+                                 'question_timeout after the steer, not the away cap')
+        finally:rt.mail.close();rt.store.close()
+
+    def test_need_you_says_whether_a_panel_reaches_the_human(self):
+        from caminus.ember.resident import agenda
+        rt=Runtime(self.home)
+        try:
+            gid=rt.store.enqueue('Report.')
+            self.bridge.mkdir(parents=True,exist_ok=True)
+            note=lambda:agenda.report(rt,gid,'need_you','I need the key')['note']
+            self.assertIn('is unknown',note(),'no panel has stamped: unknown, never "notified"')
+            stamp=lambda at:(self.bridge/approval.PRESENCE).write_text(json.dumps(dict(seen=0,back=0,listening={rt.config['name']:at})))
+            stamp(time.time()-20)
+            self.assertIn('your human is notified',note())
+            stamp(time.time()-3600)
+            self.assertIn('no panel has been open on this session for 60 min, so nothing notifies',note())
+            self.assertEqual(agenda.report(rt,gid,'fyi','fine')['note'],'in the digest')
+            self.assertIsNone(approval.presence(self.bridge),'an open panel with no input yet says nothing about presence')
+        finally:rt.mail.close();rt.store.close()
+
     def test_the_per_turn_gate_skips_read_only_commands_and_backs_off_a_slow_gate(self):
         from caminus.ember.resident import runtime as R
         for c in ('ls -la','git status && git diff --stat','grep -rn foo src | head','cat a.txt; wc -l a.txt'):

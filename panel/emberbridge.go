@@ -268,9 +268,14 @@ func grantRecorded(auditPath string, r emberReq, now time.Time) bool {
 // knows whether they are at the screen: a work question waits question_timeout while they are, and while they are
 // away it waits until question_timeout after they come back (resident approval.wait_left; questionLeft mirrors it).
 type presence struct {
-	Seen    float64 `json:"seen"` // the last input (Unix seconds)
-	Back    float64 `json:"back"` // the first input after a gap longer than the away threshold
-	written float64
+	Seen float64 `json:"seen"` // the last input (Unix seconds)
+	Back float64 `json:"back"` // the first input after a gap longer than the away threshold
+	// the sessions a panel shows, by agent, and so notifies need_you reports for: restamped every listenEvery while
+	// one is in view, so the resident's report says whether anything reaches the human (approval.listening)
+	Listening map[string]float64 `json:"listening,omitempty"`
+	written   float64
+	own       float64 // this panel's newest listening stamp, and the one it last wrote
+	heard     float64
 }
 
 // presenceAwayAfter is the away threshold when a request does not carry one (resident approval.AWAY_AFTER).
@@ -278,6 +283,10 @@ const presenceAwayAfter = 300.0
 
 // presenceEvery is how often the stamp is rewritten while the human keeps typing (the threshold is minutes).
 const presenceEvery = 30.0
+
+// listenEvery is how often the listening stamp is rewritten while a session is in view (the resident counts one
+// older than approval.LISTENING_FRESH, 180 s, as no panel).
+const listenEvery = 60.0
 
 func (p *presence) input(now time.Time) {
 	t := float64(now.UnixMilli()) / 1000
@@ -287,22 +296,46 @@ func (p *presence) input(now time.Time) {
 	p.Seen = t
 }
 
-// sync takes a newer stamp from the bridge (another panel's) and writes this one's when it changed: at once when the
-// human came back, else at most every presenceEvery seconds. A write that fails is not retried until the next input
-// (each tries an fsync, and the bridge's sticky folder refuses a stamp another account made).
+// listen stamps that this panel shows agent's session now (notifyResident: it notifies that session's reports).
+func (p *presence) listen(agent string, now time.Time) {
+	if agent == "" {
+		return
+	}
+	if p.Listening == nil {
+		p.Listening = map[string]float64{}
+	}
+	p.own = float64(now.UnixMilli()) / 1000
+	p.Listening[agent] = p.own
+}
+
+// sync takes newer stamps from the bridge (another panel's) and writes this one's when it changed: at once when the
+// human came back, else at most every presenceEvery seconds, and the listening stamp every listenEvery. A write that
+// fails is not retried until the next input (each tries an fsync, and the bridge's sticky folder refuses a stamp
+// another account made).
 func (p *presence) sync(bridge string) {
 	if bridge == "" {
 		return
 	}
 	path := filepath.Join(bridge, "presence.json")
 	var file presence
-	if data, err := os.ReadFile(path); err == nil && json.Unmarshal(data, &file) == nil && file.Seen > p.Seen {
-		p.Seen, p.Back, p.written = file.Seen, file.Back, file.Seen
+	if data, err := os.ReadFile(path); err == nil && json.Unmarshal(data, &file) == nil {
+		if file.Seen > p.Seen {
+			p.Seen, p.Back, p.written = file.Seen, file.Back, file.Seen
+		}
+		for a, t := range file.Listening {
+			if p.Listening == nil {
+				p.Listening = map[string]float64{}
+			}
+			if t > p.Listening[a] {
+				p.Listening[a] = t
+			}
+		}
 	}
-	if p.Seen <= p.written || (p.Back <= p.written && p.Seen-p.written < presenceEvery) {
+	input := p.Seen > p.written && (p.Back > p.written || p.Seen-p.written >= presenceEvery)
+	if !input && p.own-p.heard < listenEvery {
 		return
 	}
 	data, _ := json.Marshal(p)
 	_ = writeBridgeJSON(path, data)
-	p.written = p.Seen
+	p.written, p.heard = p.Seen, p.own
 }

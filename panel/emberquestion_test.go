@@ -409,3 +409,78 @@ func TestPresenceStampReachesTheBridgeAndThePrompt(t *testing.T) {
 		t.Fatal("while you keep typing the stamp is rewritten at most every 30 s")
 	}
 }
+
+func TestAnApprovalQuestionPreselectsNothingAndSaysItsTimeoutIsNo(t *testing.T) {
+	m, bridge := promptFixture(t)
+	now := float64(time.Now().Unix())
+	writeQuestion(t, bridge, "q1", "May I force-push the branch?", []string{"yes, force-push", "no"}, "yes, force-push", now)
+	path := filepath.Join(bridge, "req", "q1.json")
+	var r map[string]any
+	data, _ := os.ReadFile(path)
+	_ = json.Unmarshal(data, &r)
+	r["approval"], r["expires"] = true, now+900 // (the resident writes the flag: a timeout on it is no)
+	if err := os.WriteFile(path, mustJSON(r), 0o660); err != nil {
+		t.Fatal(err)
+	}
+	m.refreshLocal()
+	m.syncQuestion()
+	box := ansi.Strip(m.chatComposer())
+	if strings.Contains(box, "› 1.") || !strings.Contains(box, "› 3. Answer in your own words") || !strings.Contains(box, "left, then no") {
+		t.Fatalf("an approval: nothing preselected, and the countdown says a timeout is no:\n%s", box)
+	}
+	m = press(t, m, kEnter) // one Enter opens your own words; it never answers yes
+	if _, err := os.Stat(filepath.Join(bridge, "res", "q1.json")); err == nil {
+		t.Fatal("one Enter on an approval answered it")
+	}
+	// its record after a timeout says no, whichever of the resident's events comes last
+	m.residentEvents = []residentEvent{
+		{Seq: 1, Goal: "original", Kind: "question", Data: map[string]any{"id": "q9", "text": "May I delete it?", "approval": true, "recommended": "yes"}},
+		{Seq: 2, Goal: "original", Kind: "request_answered", Data: map[string]any{"request": "q9", "decision": "answered", "by": "timeout"}},
+		{Seq: 3, Goal: "original", Kind: "tool_result", Data: map[string]any{"name": "ask_user", "result": map[string]any{
+			"id": "q9", "decision": "answered", "by": "timeout", "answer": "Treat this as NO"}}},
+		{Seq: 4, Goal: "original", Kind: "question", Data: map[string]any{"id": "q8", "text": "Which one?"}},
+		{Seq: 5, Goal: "original", Kind: "request_answered", Data: map[string]any{"request": "q8", "decision": "withdrawn", "by": "owner"}},
+	}
+	out := m.requestOutcomes()
+	if out["q9"] != "timed out (no)" || out["q8"] != "withdrawn" {
+		t.Fatalf("an approval's timeout is no and a settled request is withdrawn: %v", out)
+	}
+}
+
+func TestAPanelShowingASessionStampsThatItListens(t *testing.T) {
+	bridge := t.TempDir()
+	var p presence
+	at := time.Unix(10000, 0)
+	p.listen("resident", at)
+	p.sync(bridge)
+	read := func() presence {
+		var f presence
+		data, _ := os.ReadFile(filepath.Join(bridge, "presence.json"))
+		_ = json.Unmarshal(data, &f)
+		return f
+	}
+	if f := read(); f.Listening["resident"] != 10000 || f.Seen != 0 {
+		t.Fatalf("a session in view is stamped at once, with no input claimed: %+v", f)
+	}
+	p.listen("resident", at.Add(30*time.Second))
+	p.sync(bridge)
+	if f := read(); f.Listening["resident"] != 10000 {
+		t.Fatalf("restamped at most every minute: %+v", f)
+	}
+	other := presence{Listening: map[string]float64{"peer": 10050}} // another panel's session
+	other.own = 10050
+	other.sync(bridge)
+	p.listen("resident", at.Add(61*time.Second))
+	p.sync(bridge)
+	if f := read(); f.Listening["resident"] != 10061 || f.Listening["peer"] != 10050 {
+		t.Fatalf("a minute on it is restamped, keeping the other panel's: %+v", f)
+	}
+	m, b := promptFixture(t)
+	m.notifyResident(nil) // (each resident refresh of the session in view: what notifies its need_you reports)
+	m.refreshLocal()
+	var f presence
+	data, _ := os.ReadFile(filepath.Join(b, "presence.json"))
+	if json.Unmarshal(data, &f) != nil || f.Listening[m.agentName] == 0 || m.agentName == "" {
+		t.Fatalf("the session in view is stamped as listened to: %s", data)
+	}
+}

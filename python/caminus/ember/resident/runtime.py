@@ -272,6 +272,18 @@ QUESTION_AWAY_MAX = 8 * 3600   # a question's longest wait while its human is aw
 SUMMARY_TOKENS = 2048    # a compaction summary's output allowance: the floor (it grows with the window)
 SUMMARY_TOKENS_MAX = 16384
 TRUNCATION_LIMIT = 3     # replies in a row cut off at the output limit before a goal pauses  # consecutive plain-text replies (no tool call) before a goal pauses
+
+
+def withdrawn_note(name, rid, by):
+    """The message a withdrawn request leaves (approval.withdraw with `by`): never an answer, never a yes."""
+    what = {'ask_root': 'root request', 'github_handoff': 'GitHub hand-off'}.get(name, 'question')
+    undone = {'ask_root': ' The command was NOT run.', 'github_handoff': ' Nothing was done on GitHub.'}.get(name, '')
+    if by == 'owner':
+        return (f"[your {what} {rid} is settled by your human's message: it is withdrawn from their queue and no "
+                f"answer will come. A withdrawn request is never a yes.{undone} Follow what their message says.]")
+    return f'[your {what} {rid} is withdrawn: no answer will come.{undone}]'
+
+
 PAUSED = {'completed', 'cancelled', 'waiting_user', 'waiting_root', 'paused', 'error', 'waiting_plan'}
 EXIT = {'completed': 0, 'waiting_user': 20, 'waiting_root': 21, 'paused': 22, 'cancelled': 23, 'error': 1, 'waiting_model': 24,
         'waiting_plan': 25}
@@ -360,6 +372,11 @@ TOOLS = [
          dict(action={'type':'string','enum':['open_pr','comment','approve_ci']}, repo={'type':'string'}, head={'type':'string'},
               base={'type':'string'}, title={'type':'string'}, body={'type':'string'}, number={'type':'integer'},
               run_id={'type':'integer'}, reason={'type':'string'}), ('action','repo','reason')),
+    tool('withdraw', 'Withdraw one of your own pending requests (ask_user, ask_root, github_handoff: request is the '
+         'id its pending result gave) when you no longer need it: your human answered it in a message, or the work '
+         'moved on. It leaves their queue and finish stops waiting for it. One already answered is not withdrawn: '
+         'its answer arrives as usual.',
+         dict(request={'type':'string'}, reason={'type':'string'}), ('request',)),
     tool('define_done', 'State what done looks like as something checkable, at the start of a goal. Nothing else runs until this exists. Optionally give gate: a shell command (run like a terminal command: in your workspace, with the same environment) that exits 0 only when done, e.g. a test suite; finish runs it first. A judge then checks your finish against the evidence.',
          dict(check={'type':'string'}, gate={'type':'string'}), ('check',)),
     tool('verify', 'Record that the done check was run and what it showed. Finish requires one after the last steer.',
@@ -515,7 +532,7 @@ REPEAT_EXEMPT = {'wait', 'todo', 'note', 'remember', 'heartbeat', 'machine', 'ma
 # classifier calls read-only (or polls of a running one).
 # (sandbox too: a box changes nothing of the agent's outside its own folder; with hosts it can still send data to
 # them, which the human sees in its connection log)
-PRE_DONE_ALLOWED = {'read', 'search', 'discover', 'history_search', 'web_search', 'web_fetch', 'machine', 'todo', 'ask_user',
+PRE_DONE_ALLOWED = {'read', 'search', 'discover', 'history_search', 'web_search', 'web_fetch', 'machine', 'todo', 'ask_user', 'withdraw',
                     'advisor', 'peers', 'mail', 'remember', 'note', 'wait', 'sandbox', 'sim'}
 # (sim stays: its tool writes only the event log, like remember writes notes, and the prediction belongs before
 # the change; its only file write, the JSONL export, is the CLI's and is not a tool action at all)
@@ -768,12 +785,15 @@ class Runtime:
             if result is None:
                 continue
             what = {'ask_root': 'root request', 'github_handoff': 'GitHub hand-off'}.get(d['name'], 'question')
-            text = f"[answer to your {what} {d['rid']}] " + json.dumps(result, ensure_ascii=False)[:6000]
+            if result.get('decision') == 'withdrawn':
+                text = withdrawn_note(d['name'], d['rid'], result.get('by'))
+            else:
+                text = f"[answer to your {what} {d['rid']}] " + json.dumps(result, ensure_ascii=False)[:6000]
             # An answer the owner gave is the owner speaking: filed 'harness' it was dropped from the judge's brief
             # and restated after a compaction as "not words your human said", so "dev, not main" never reached
             # either. `by: timeout` is the runtime withdrawing its own request (nobody answered), which stays the
-            # harness's note (#390 review, Opus P2).
-            source = 'harness' if result.get('by') == 'timeout' else HUMAN
+            # harness's note (#390 review, Opus P2), as does a withdrawal: the owner's words are their steer.
+            source = 'harness' if result.get('by') in ('timeout', 'agent', 'owner') else HUMAN
             with self.store.transaction():
                 self.store.db.execute('INSERT INTO inbox(goal,text,kind,source) VALUES(?,?,?,?)',
                                       (gid, text, 'nudge', source))
@@ -785,6 +805,42 @@ class Runtime:
     def open_requests(self, gid):
         return [json.loads(r['data'])['rid'] for r in self.store.db.execute(
             "SELECT data FROM requests WHERE goal=? AND kind='bridge' AND state='new'", (gid,))]
+
+    def _same_question(self, action, args):
+        """The id of this goal's open ask_user request with the same question (whitespace and case set aside), or
+        None. Only a call not yet filed (no bridge id) and only the non-blocking requests (a blocking one parks the
+        goal, so it cannot be asked twice)."""
+        if action['name'] != 'ask_user' or action['bridge_id']:
+            return None
+        norm = lambda q: ' '.join(str(q or '').split()).casefold()
+        want = norm(args.get('question'))
+        for r in self.store.db.execute("SELECT data FROM requests WHERE goal=? AND kind='bridge' AND state='new' "
+                                       'ORDER BY id', (action['goal'],)):
+            d = json.loads(r['data'])
+            if d.get('name') == 'ask_user' and norm((d.get('args') or {}).get('question')) == want:
+                return d['rid']
+        return None
+
+    def _withdraw(self, gid, rid, reason):
+        """The withdraw tool: end one of this goal's pending requests the model no longer needs (answered in a
+        message, or moot). An answer or a running root command that got there first wins and comes back as usual."""
+        rows = [r for r in self.store.db.execute(
+            "SELECT id,data FROM requests WHERE goal=? AND kind='bridge' AND state='new'", (gid,))]
+        row = next((r for r in rows if json.loads(r['data'])['rid'] == rid), None)
+        if row is None:
+            open_ = [json.loads(r['data'])['rid'] for r in rows]
+            raise ValueError(f'no pending request {rid} on this goal'
+                             + (f" (pending: {', '.join(open_)})" if open_ else ' (none is pending)'))
+        why = str(reason or '').strip()[:500] or 'withdrawn by the agent'
+        result = approval.withdraw(Path(self.config['bridge']).expanduser(), rid, gid, by='agent', why=why)
+        if result.get('decision') != 'withdrawn' or result.get('by') != 'agent':
+            return dict(withdrawn=False, request=rid,
+                        note='your human answered it first (or its root command is running): the answer arrives as '
+                             'a message')
+        self.store.settle_request(row['id'], 'done')
+        self.store.event('request_answered', dict(request=rid, decision='withdrawn', by='agent', reason=why), gid)
+        return dict(withdrawn=True, request=rid,
+                    note="it is out of your human's queue and finish no longer waits for it; no answer will come")
 
     def _bridge(self, action, args, park=True):
         root = Path(self.config['bridge']).expanduser()
@@ -824,7 +880,9 @@ class Runtime:
             else:
                 value.update(text=args['question'], choices=args.get('choices', []))
                 if args.get('recommended'):
-                    value['recommended'] = args['recommended']   # preselected in the owner's prompt
+                    value['recommended'] = args['recommended']   # preselected in the owner's prompt, unless an approval
+                if args.get('approval'):
+                    value['approval'] = True   # a timeout is NO (_unanswered): the panel preselects nothing and says so
             parent = req.parent
             parent.mkdir(parents=True, exist_ok=True)
             atomic_json(req, value, mode=0o660, group=parent.stat().st_gid)
@@ -835,6 +893,8 @@ class Runtime:
                 if park:
                     self.store.update(action['goal'],state='waiting_root')
                 return None
+            if result.get('id')==rid and result.get('decision')=='withdrawn' and result.get('by') in ('agent', 'owner'):
+                return result    # settled without an answer (approval.withdraw): the goal goes on
             if result.get('id')==rid and result.get('decision')=='withdrawn':
                 self.store.update(action['goal'],state='cancelled')
                 self.store.end_grants(action['goal'])
@@ -877,7 +937,7 @@ class Runtime:
         if kind == 'question' and not free:
             left, _ = approval.wait_left(asked, now, timeout,
                                          float(self.config.get('question_away_max', QUESTION_AWAY_MAX)),
-                                         approval.presence(root))
+                                         approval.presence(root), said=approval.presence(self.home, approval.SAID))
         if timeout >= 0 and left <= 0:
             try:
                 req.unlink()
@@ -1508,6 +1568,15 @@ class Runtime:
                     result = planning.propose(gid_now, plan)
                 elif name == 'send_message':
                     result = self.mail.send(sender_goal=action['goal'], message_id=action['id'], **args)
+                elif name == 'withdraw':
+                    result = self._withdraw(action['goal'], str(args['request']), args.get('reason'))
+                elif name in ('ask_user', 'ask_root', 'github_handoff') and \
+                        (same := self._same_question(action, args)):
+                    # the same question again while it is still open (same goal, same words once case and spacing
+                    # are set aside): the open request, not a second one (one approval was asked four times)
+                    result = dict(pending=True, request=same, repeat=True,
+                                  note=f'you already asked this (request {same}) and it is still open: its answer '
+                                       'arrives as a message. Do not ask again; withdraw it if you no longer need it.')
                 elif name in ('ask_user', 'ask_root', 'github_handoff'):
                     blocking = not self.config.get('nonblocking_approvals', True) or self.free.is_free(action['goal'])
                     result = self._bridge(action, args, park=blocking)
@@ -1523,13 +1592,15 @@ class Runtime:
                         result = dict(pending=True, request=rid,
                                       note='your human has not answered yet. Work on what does not need the answer; it '
                                            'arrives as a message (wait with until message to sleep until then). Do not '
-                                           'act as if it were answered.')
+                                           'act as if it were answered. If their message answers it or it no longer '
+                                           'matters, withdraw it.')
                 elif name == 'finish':
                     if len(self.store.actions(action['goal']))>1:
                         raise ValueError('finish must follow all other pending actions')
                     if (waiting := self.open_requests(action['goal'])):
                         raise ValueError('a request is still waiting for your human (%s): wait for the answer (wait with '
-                                         'until message) before finishing' % ', '.join(waiting))
+                                         'until message) before finishing, or withdraw it if it no longer matters'
+                                         % ', '.join(waiting))
                     # Step 9: finish only when done passes and the inbox is empty. The runtime cannot judge
                     # the check itself, so it requires the model to have run it since the last steer.
                     graded = self.loop_gates and self.store.goal(action['goal']).get('kind','work') not in FREE_KINDS

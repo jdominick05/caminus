@@ -65,6 +65,8 @@ type emberReq struct {
 	// default 15 minutes from Ts)
 	Recommended string  `json:"recommended"`
 	Expires     float64 `json:"expires"`
+	// a permission question (ask_user approval): a timeout is no, so nothing is preselected
+	Approval bool `json:"approval"`
 	// a work question's away rule, in seconds (resident approval.wait_left; 0: a plain Expires countdown)
 	AwayMax   float64 `json:"away_max"`
 	AwayAfter float64 `json:"away_after"`

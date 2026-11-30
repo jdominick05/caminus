@@ -96,6 +96,10 @@ func (m *emberModel) openPrompt(r emberReq) {
 			m.chat.questionChoice = i // the recommended choice is preselected
 		}
 	}
+	if r.Approval {
+		// a permission question: silence is no, so one Enter must not say yes; it opens your own words instead
+		m.chat.questionChoice = len(opts)
+	}
 	m.chat.questionInput = textarea.New()
 	m.chat.questionInput.Prompt = "› "
 	m.chat.questionInput.ShowLineNumbers = false
@@ -159,18 +163,22 @@ func questionLeft(r emberReq, p presence, now time.Time) (time.Duration, bool) {
 	return time.Duration((end - t) * float64(time.Second)), false
 }
 
-// timeLeft is the prompt's countdown text.
+// timeLeft is the prompt's countdown text; a permission question says what its timeout does (no).
 func timeLeft(r emberReq, p presence, now time.Time) string {
 	left, away := questionLeft(r, p, now)
+	then := ""
+	if r.Approval {
+		then = ", then no"
+	}
 	switch {
 	case left <= 0:
-		return "timing out"
+		return "timing out" + then
 	case away:
-		return "waits while you're away"
+		return "waits while you're away" + then
 	case left >= time.Hour:
-		return fmt.Sprintf("%d:%02d:%02d left", int(left.Hours()), int(left.Minutes())%60, int(left.Seconds())%60)
+		return fmt.Sprintf("%d:%02d:%02d left%s", int(left.Hours()), int(left.Minutes())%60, int(left.Seconds())%60, then)
 	}
-	return fmt.Sprintf("%d:%02d left", int(left.Minutes()), int(left.Seconds())%60)
+	return fmt.Sprintf("%d:%02d left%s", int(left.Minutes()), int(left.Seconds())%60, then)
 }
 
 // questionBox draws the prompt where the composer was, full width under a rule (as Claude Code asks): a chip naming
@@ -457,6 +465,8 @@ func outcomeText(question bool, decision, answer string, rc any, by string) stri
 		return "recommended (timed out)"
 	case by == "timeout":
 		return "timed out (no)"
+	case decision == "withdrawn": // cancelled with its goal, or settled by a steer or the agent: never a yes
+		return "withdrawn"
 	case question && strings.TrimSpace(answer) != "":
 		return answer + " (you)"
 	case question:
@@ -480,6 +490,9 @@ func outcomeText(question bool, decision, answer string, rc any, by string) stri
 func (m *emberModel) requestOutcomes() map[string]string {
 	out := map[string]string{}
 	question := map[string]bool{}
+	approval := map[string]bool{} // a permission question: its timeout is no, never the recommended option
+	// a question whose outcome may name an option: a permission question's timeout does not (it is no)
+	picks := func(id, by string, q bool) bool { return q && !(approval[id] && by == "timeout") }
 	timedOut := map[string]bool{}
 	rec := map[string]string{} // a question's recommended choice: a timeout names it
 	var ids []string
@@ -490,6 +503,7 @@ func (m *emberModel) requestOutcomes() map[string]string {
 			if id := str("id"); id != "" {
 				ids = append(ids, id)
 				question[id] = e.Kind == "question"
+				approval[id] = e.Data["approval"] == true
 				if r := str("recommended"); r != "" {
 					rec[id] = r
 				}
@@ -497,7 +511,7 @@ func (m *emberModel) requestOutcomes() map[string]string {
 		case "request_answered":
 			// a timeout already recorded stays (an approval question's question_unanswered says "no" and comes first)
 			if id := str("request"); id != "" && !timedOut[id] && (out[id] == "" || str("by") == "timeout") {
-				out[id] = outcomeText(question[id], str("decision"), "", nil, str("by"))
+				out[id] = outcomeText(picks(id, str("by"), question[id]), str("decision"), "", nil, str("by"))
 				if str("by") == "timeout" {
 					timedOut[id] = true
 				}
@@ -507,7 +521,8 @@ func (m *emberModel) requestOutcomes() map[string]string {
 				if r := str("recommended"); r != "" {
 					rec[id] = r
 				}
-				out[id] = outcomeText(question[id] && e.Data["approval"] != true, "", "", nil, "timeout")
+				approval[id] = approval[id] || e.Data["approval"] == true
+				out[id] = outcomeText(picks(id, "timeout", question[id]), "", "", nil, "timeout")
 				timedOut[id] = true
 			}
 		case "tool_result":
@@ -526,7 +541,7 @@ func (m *emberModel) requestOutcomes() map[string]string {
 			by, _ := res["by"].(string)
 			answer, _ := res["answer"].(string)
 			decision, _ := res["decision"].(string)
-			if t := outcomeText(name == "ask_user", decision, answer, res["rc"], by); t != "" {
+			if t := outcomeText(picks(id, by, name == "ask_user"), decision, answer, res["rc"], by); t != "" {
 				out[id] = t
 				if by == "timeout" {
 					timedOut[id] = true

@@ -697,7 +697,6 @@ class Store:
             w = g.pop('wake_at', None)
             if w and w > now and g['state'] in ('working', 'queued'):
                 g['parked_until'] = w
-        waiting = [dict(r) for r in self.db.execute("SELECT goal,name,bridge_id FROM actions WHERE state='waiting'")]
         # compactions per goal, counted from the whole history (the panel keeps only its newest events)
         compactions = {g: n for g, n in self.db.execute("SELECT goal,count(*) FROM events WHERE kind='compacted' "
                                                          "AND goal IS NOT NULL GROUP BY goal")}
@@ -709,7 +708,7 @@ class Store:
         for g in goals:
             if g['id'] in places:
                 g['queue'] = places[g['id']]
-        return dict(goals=goals, waiting=waiting, compactions=compactions, aims=aims,
+        return dict(goals=goals, compactions=compactions, aims=aims,
                     last_event=self.db.execute('SELECT coalesce(max(seq),0) FROM events').fetchone()[0])
 
 

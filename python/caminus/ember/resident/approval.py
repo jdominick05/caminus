@@ -84,13 +84,29 @@ def pending_snapshot(bridge,request):
     return current
 
 
-def withdraw(bridge,rid,goal):
+def withdraw(bridge,rid,goal,by='',why='goal cancelled'):
+    """Answer a request with a withdrawal, unless an answer or a running claim got there first (that is returned
+    instead). Without `by` it is the cancel tombstone, and the resident cancels the goal when it reads it. With
+    `by` ('agent': the model's withdraw tool; 'owner': a steer that settles it, `agent send --settle`) only the
+    request ends: the goal goes on, and nothing about a withdrawal is ever a yes."""
     with locked(bridge,rid):
         existing=response(bridge,rid)
         if existing is not None:return existing
-        value=dict(id=rid,decision='withdrawn',goal=goal,rc=125,err='goal cancelled',ts=time.time())
+        value=dict(id=rid,decision='withdrawn',goal=goal,rc=125,err=why,ts=time.time(),**({'by':by} if by else {}))
         write(bridge,rid,value)
         return value
+
+
+def waiting(bridge,agent):
+    """This agent's open requests, read from the bridge itself (a request file without its answer), oldest first:
+    what `agent status` lists as waiting. A non-blocking request's action is done once the request is filed, so the
+    actions table cannot say which are open."""
+    from ..bridge import pending
+    names={'question':'ask_user','root':'ask_root','github':'github_handoff'}
+    keep=('kind','text','choices','recommended','approval','cmd','reason','summary','ts','expires')
+    return [dict(goal=r.get('goal'),name=names.get(r.get('kind') or 'root','ask_root'),bridge_id=r['id'],
+                 **{k:r[k] for k in keep if k in r})
+            for r in sorted(pending(bridge),key=lambda r:r.get('ts') or 0) if r.get('agent')==agent]
 
 
 def answer(bridge,request,decision,actor,**fields):
@@ -136,27 +152,61 @@ def finish(bridge,rid,token,rc,out='',err=''):
 
 PRESENCE='presence.json'
 AWAY_AFTER=300   # seconds without a key or the mouse in the panel before its human counts as away
+SAID='said.json'   # in the agent's home: the owner's last message to it (agent send, the panel's composer too)
 
 
-def presence(bridge):
-    """(seen, back) from the panel's presence stamp, or None when no panel has written one (unknown: a question
-    then waits its plain question_timeout, as before the stamp existed)."""
+def presence(folder,name=PRESENCE):
+    """(seen, back) from a presence stamp, or None when none has been written (unknown: a question then waits its
+    plain question_timeout, as before the stamp existed). The panel's stamp is in the bridge; a panel that is open
+    but has had no input yet writes seen 0, which is unknown too."""
     try:
-        value=json.loads((Path(bridge)/PRESENCE).read_text())
+        value=json.loads((Path(folder)/name).read_text())
         seen=float(value['seen']);back=float(value.get('back') or 0)
     except (OSError,ValueError,TypeError,KeyError):
         return None
-    return seen,back
+    return (seen,back) if seen>0 else None
 
 
-def wait_left(ts,now,wait,away_max,seen_back,away_after=AWAY_AFTER):
+LISTENING_FRESH=180   # seconds: the panel restamps `listening` every minute while it shows a session (emberbridge.go)
+
+
+def listening(bridge,agent,now=None):
+    """Seconds since a panel last showed this agent's session (and so its need_you reports, which it notifies), or
+    None when no panel has said so (none ran since the stamp existed, or one older than it): unknown, not nobody."""
+    try:
+        seen=float(json.loads((Path(bridge)/PRESENCE).read_text())['listening'][agent])
+    except (OSError,ValueError,TypeError,KeyError):
+        return None
+    return max(0.0,(time.time() if now is None else now)-seen)
+
+
+def said_after(wait):
+    """How long a message counts as its owner being there. A message is one input where the panel sees many, so it
+    holds for a whole question_timeout: one steer from the CLI is enough for an open question's present wait."""
+    return max(AWAY_AFTER,wait)
+
+
+def stamp_said(home,wait,now=None):
+    """Stamp the owner's message in the agent's home (the panel's input rule, presence.input in emberbridge.go,
+    with said_after for the gap). The CLI runs as the agent: the bridge's presence.json is the panel's to write."""
+    now=time.time() if now is None else now
+    old=presence(home,SAID)
+    back=now if old is None or now-old[0]>said_after(wait) else old[1]
+    atomic_json(Path(home)/SAID,dict(seen=now,back=back))
+
+
+def wait_left(ts,now,wait,away_max,seen_back,away_after=AWAY_AFTER,said=None):
     """(seconds left, away) for a question asked at ts. While its human is present it waits `wait` from when it was
     asked or from when they came back, whichever is later; while they are away nothing runs out but the cap,
-    `away_max` from ts. Unknown presence (None) waits `wait` from ts."""
+    `away_max` from ts. Unknown presence (None) waits `wait` from ts. `said` is the owner's last message (the SAID
+    stamp): present for said_after(wait) after it, so a CLI steer is presence too. The panel's countdown
+    (questionLeft) knows only the panel's stamp."""
     cap=ts+away_max
-    if seen_back is None:
+    known=[(s,after) for s,after in ((seen_back,away_after),(said,said_after(wait))) if s is not None]
+    if not known:
         return min(ts+wait,cap)-now,False
-    seen,back=seen_back
-    if now-seen>away_after:
+    here=[s for s,after in known if now-s[0]<=after]
+    if not here:
         return cap-now,True
+    back=min(b for _,b in here)
     return min(max(ts,back)+wait,cap)-now,False

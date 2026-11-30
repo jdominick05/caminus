@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 // notifyRun shows one notification; tests replace it.
@@ -78,6 +79,7 @@ func (m *emberModel) notifyRequests() {
 // notifyResident: need_you reports and goals reaching a stop.
 func (m *emberModel) notifyResident(events []residentEvent) {
 	agent := m.agentName
+	m.presence.listen(agent, time.Now()) // (the resident's need_you says whether a panel reaches the human)
 	for _, e := range events {
 		if e.Kind == "report" && e.Data["level"] == "need_you" {
 			text, _ := e.Data["text"].(string)
