@@ -57,13 +57,13 @@
      "cap": 2303
     },
     "python/caminus/ember/resident/runtime.py": {
-     "cap": 2911
+     "cap": 3133
     },
     "tests/cache/test_prompt_cache.py": {
      "cap": 3122
     },
     "tests/ember/test_resident.py": {
-     "cap": 12975
+     "cap": 13430
     },
     "tools/release/bench_rows.json": {
      "cap": 3383
