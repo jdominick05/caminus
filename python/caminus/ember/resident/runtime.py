@@ -894,7 +894,9 @@ class Runtime:
                     self.store.update(action['goal'],state='waiting_root')
                 return None
             if result.get('id')==rid and result.get('decision')=='withdrawn' and result.get('by') in ('agent', 'owner'):
-                return result    # settled without an answer (approval.withdraw): the goal goes on
+                # settled without an answer (approval.withdraw): the goal goes on, and a parked step reads the same
+                # note poll_requests delivers
+                return dict(result, note=withdrawn_note(action['name'], rid, result['by']))
             if result.get('id')==rid and result.get('decision')=='withdrawn':
                 self.store.update(action['goal'],state='cancelled')
                 self.store.end_grants(action['goal'])

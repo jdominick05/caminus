@@ -100,13 +100,20 @@ def withdraw(bridge,rid,goal,by='',why='goal cancelled'):
 def waiting(bridge,agent):
     """This agent's open requests, read from the bridge itself (a request file without its answer), oldest first:
     what `agent status` lists as waiting. A non-blocking request's action is done once the request is filed, so the
-    actions table cannot say which are open."""
-    from ..bridge import pending
+    actions table cannot say which are open. (Only this package's resident/ ships to the agent account: no
+    ember/bridge.py there.)"""
     names={'question':'ask_user','root':'ask_root','github':'github_handoff'}
     keep=('kind','text','choices','recommended','approval','cmd','reason','summary','ts','expires')
-    return [dict(goal=r.get('goal'),name=names.get(r.get('kind') or 'root','ask_root'),bridge_id=r['id'],
-                 **{k:r[k] for k in keep if k in r})
-            for r in sorted(pending(bridge),key=lambda r:r.get('ts') or 0) if r.get('agent')==agent]
+    out=[]
+    for path in sorted((Path(bridge)/'req').glob('*.json')):
+        try:
+            r=snapshot(bridge,path.stem)
+            if r.get('agent')!=agent or response(bridge,path.stem) is not None:continue
+        except (OSError,ValueError):
+            continue    # (an id that is not one, a file gone or half-read: not a request that waits)
+        out.append(dict(goal=r.get('goal'),name=names.get(r.get('kind') or 'root','ask_root'),bridge_id=r['id'],
+                        **{k:r[k] for k in keep if k in r}))
+    return sorted(out,key=lambda w:w.get('ts') or 0)
 
 
 def answer(bridge,request,decision,actor,**fields):
@@ -199,14 +206,12 @@ def wait_left(ts,now,wait,away_max,seen_back,away_after=AWAY_AFTER,said=None):
     """(seconds left, away) for a question asked at ts. While its human is present it waits `wait` from when it was
     asked or from when they came back, whichever is later; while they are away nothing runs out but the cap,
     `away_max` from ts. Unknown presence (None) waits `wait` from ts. `said` is the owner's last message (the SAID
-    stamp): present for said_after(wait) after it, so a CLI steer is presence too. The panel's countdown
-    (questionLeft) knows only the panel's stamp."""
+    stamp): present for said_after(wait) after it, so a CLI steer is presence too; an older one adds nothing (it is
+    not away: the panel's stamp alone says that). The panel's countdown (questionLeft) knows only the panel's stamp."""
     cap=ts+away_max
-    known=[(s,after) for s,after in ((seen_back,away_after),(said,said_after(wait))) if s is not None]
-    if not known:
-        return min(ts+wait,cap)-now,False
-    here=[s for s,after in known if now-s[0]<=after]
-    if not here:
-        return cap-now,True
-    back=min(b for _,b in here)
-    return min(max(ts,back)+wait,cap)-now,False
+    here=[s for s,after in ((seen_back,away_after),(said,said_after(wait))) if s is not None and now-s[0]<=after]
+    if here:
+        return min(max(ts,min(b for _,b in here))+wait,cap)-now,False
+    if seen_back is None:
+        return min(ts+wait,cap)-now,False   # (an old message says nothing: every goal starts with one)
+    return cap-now,True

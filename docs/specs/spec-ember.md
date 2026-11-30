@@ -151,7 +151,8 @@ when the package is installed in that user. Harness side: `caminus ember watch` 
 A work question waits `question_timeout` (15 minutes) while you are at the screen. While `presence.json` says you are
 away it waits on, until `question_timeout` after you come back, at most `question_away_max` (8 hours) from when it was
 asked; with no stamp at all (no panel has run) it waits the plain `question_timeout`. A message you send counts as
-being there for `question_timeout` after it (`said.json`: one message where the panel sees many inputs), so a question
+being there for `question_timeout` after it (`said.json`: one message where the panel sees many inputs; an older one
+adds nothing, and only the panel's stamp says away), so a question
 asked while you steer from the command line waits `question_timeout` from the later of its asking and your return, not
 the away cap. Its request carries the rule
 (`expires` - `ts`, `away_max`, `away_after`, in seconds) so the panel's countdown matches the resident

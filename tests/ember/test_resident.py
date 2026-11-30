@@ -6119,6 +6119,14 @@ for line in sys.stdin:
         parked=self.cmd('once',['--goal','Install jq.'],code=21)
         names={w['bridge_id']:(w['name'],w['goal']) for w in self.cmd('status')['waiting']}
         self.assertIn(('ask_root',parked['id']),names.values())
+        # and a steer settles a parked one too: the tool result is the owner's withdrawal, the command is not run
+        rid=next(k for k,v in names.items() if v==('ask_root',parked['id']))
+        self.assertEqual(self.cmd('send',['--goal-id',parked['id'],'--steer','--settle',rid,'Skip jq.'])['settled'],{rid:'withdrawn'})
+        self.replies(call('finish',dict(summary='Skipped jq.')))
+        self.cmd('once',['--goal-id',parked['id']])
+        res=[e['data']['result'] for e in self.cmd('events') if e['kind']=='tool_result' and e['data']['name']=='ask_root'][-1]
+        self.assertEqual((res['decision'],res['by']),('withdrawn','owner'))
+        self.assertIn('never a yes',res['note']);self.assertIn('NOT run',res['note'])
 
     def test_the_agent_withdraws_its_own_request_and_then_finishes(self):
         self._nonblocking()
@@ -6212,6 +6220,8 @@ for line in sys.stdin:
         self.assertEqual(approval.wait_left(ts,2000,wait,cap,None,said=(1100,1100)),(0,False))
         self.assertEqual(approval.wait_left(ts,2100,wait,cap,(500,500),said=(1100,1100)),(cap+ts-2100,True),
                          'no message for longer than question_timeout: away again')
+        self.assertEqual(approval.wait_left(ts,1900,wait,cap,None,said=(50,50)),(0,False),
+                         'an old message (every goal starts with one) is not away: no panel stamp waits the plain timeout')
         # `send` stamps it in the agent's home (the bridge's presence.json is the panel's to write)
         gid=self.cmd('send',['Look at the logs.'])['id']
         said=approval.presence(self.home,approval.SAID)
