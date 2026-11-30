@@ -167,7 +167,7 @@ goal, so it has to be asked for. Both are filed verbatim in a `steers` table
 with their kind, as well as tagged in the transcript, so a compaction and the
 finish report can quote the human rather than a summary of them. After a compaction it restates, after the summary,
 the goal, then your messages, then its own notes, each part in its own budget, so neither a long goal nor a churning
-gate can crowd your words out:
+gate can crowd your words out (about 22 KB in all at most):
 
 - the goal, up to 8 KB;
 - your messages on the goal (steers, nudges, answers to its questions), word for word, newest first, up to 8 KB. The

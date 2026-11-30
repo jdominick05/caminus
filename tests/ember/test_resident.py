@@ -10864,6 +10864,16 @@ for line in sys.stdin:
             self.assertNotIn('its second line %d.' % (older-1),out)
             for i in range(older):
                 self.assertNotIn('\nits second line %d.' % i,out,'a folded message is not cut mid-text')
+            # a newest message just inside the budget is whole, with its settle note too (only its text is measured)
+            near='near: '+'z'*(RESTATE_OWNER-11)
+            sid=rt.store.add_steer(gid,near)
+            for with_note in (False,True):
+                if with_note:
+                    rt.store.add_steer(gid,'[your question q1 is settled by your human\'s message]','settle','harness')
+                out=rt._restate_goal(gid,[])[-1]['content']
+                self.assertIn('[steer #%d] %s' % (sid,near),out);self.assertNotIn('cut here',out)
+            self.assertIn('[harness note on #%d] [your question q1 is settled' % sid,out)
+            rt.store.db.execute('DELETE FROM steers WHERE id>=?',(sid,))
             # one message past the whole budget is the newest: its head is kept, and the cut is said
             rt.store.add_steer(gid,'paste: '+'y'*(2*RESTATE_OWNER))
             out=rt._restate_goal(gid,[])[-1]['content']

@@ -250,7 +250,8 @@ TODO_NONE = 10          # steps with no todo list at all before the loop state a
 COMPACT_KEEP = 8         # the newest messages a compaction leaves whole (both tiers)
 # What a compaction restates after its summary (`_restate_goal`), in characters. Each part has its own budget: the goal,
 # the owner's steers and the harness's notes shared one 8 KB, newest first, so a long brief and a churning gate (a 3 KB
-# `[gate]` note each time CI moved) left five compactions in a row restating none of the owner's three steers.
+# `[gate]` note each time CI moved) left five compactions in a row restating none of the owner's three steers. At most
+# about 22 KB in all (with the labels), which `_compact` still checks against the window.
 RESTATE_GOAL = 8192      # the goal
 RESTATE_OWNER = 8192     # the owner's messages restated whole, newest first (a longer newest one keeps its head)
 RESTATE_FOLDED = 2048    # the first lines of the owner's older messages that did not fit whole
@@ -1867,7 +1868,7 @@ class Runtime:
             if older or whole and used + len(text) > RESTATE_OWNER:
                 older.append(st)
                 continue
-            if len(text) > RESTATE_OWNER:
+            if len(st['text']) > RESTATE_OWNER:   # (only the newest can be here: an older one this long folds)
                 more = len(st['text']) - RESTATE_OWNER
                 text = (label(st) + st['text'][:RESTATE_OWNER] + '\n[cut here: %d more characters of this message are '
                         'not restated]' % more + brought(st))
