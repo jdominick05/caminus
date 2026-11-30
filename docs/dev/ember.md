@@ -63,7 +63,8 @@ caminus ember relay (systemd --user) ◀── HTTP ───   the brain calls 
 |---|---|
 | `emberui.go` | the program: flags, the model, update routing, the window title |
 | `emberchat.go`, `embergroup.go` | the transcript (compact view, cards), the live reply (in the transcript at 160+ columns, with the reasoning's last lines until its words start; else the thoughts box under it), the side panel (tasks, now), the task / now line |
-| `embercomposer.go`, `embersteer.go`, `emberselect.go` | the composer, steering (interrupt, pullback, rewind), the mouse: select to copy anywhere on the screen, and a click (a release without a drag) |
+| `emberhead.go`, `embermarkdown.go`, `emberthoughts.go` | the header and its expanded goal (`headState`), the Markdown rendering and the cards' drawings (`chatMarkdown`, `wrapCache`), the thought box's chains |
+| `embercomposer.go`, `embersteer.go`, `emberselect.go` | the composer (`composeBox`: the draft, shell mode, recall, the slash and path menus), steering (interrupt, pullback, rewind), the mouse: select to copy anywhere on the screen, and a click (a release without a drag) |
 | `emberquestion.go`, `emberbridge.go`, `emberroot.go` | approval cards and the overlay, questions, the root bridge and grants |
 | `emberresident.go` | talking to the resident (status, stream, actions; panel controls go to the audit log) |
 | `embergoals.go`, `embermodels.go`, `embersessions.go`, `emberstudio.go`, `emberpages.go` | the overlays |

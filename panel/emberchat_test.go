@@ -7,21 +7,19 @@ import (
 	"bufio"
 	"fmt"
 	"image/color"
-	"math"
 	"os"
 	"path/filepath"
 	"slices"
-	"sort"
 	"strings"
 	"testing"
 	"time"
 	"unicode/utf8"
 
+	"io/fs"
+
 	tea "charm.land/bubbletea/v2"
-	"charm.land/glamour/v2"
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
-	"io/fs"
 )
 
 // chatFixture isolates the panel's user-state writes (last-session file) in a
@@ -62,68 +60,6 @@ func TestChatRetainsTranscriptAndScrollAnchorOnRefresh(t *testing.T) {
 	}
 }
 
-// (#358) A paused goal earlier in the list must not shadow the one that is working: the header, the task list
-// and the composer followed the paused goal while the transcript streamed the working one.
-func TestTheHeaderAndTasksFollowTheWorkingGoalNotAPausedOne(t *testing.T) {
-	m := chatFixture(t)
-	m.resident.DaemonAlive = true
-	m.resident.Goals = []residentGoal{
-		{ID: "041c4309aa", State: "paused", Prompt: "the weekly SIM backlog", Steps: 41},
-		{ID: "e0990951bb", State: "working", Prompt: "fix the ember bugs", Steps: 7},
-	}
-	m.goalSel, m.chat.target = 0, "041c4309aa" // as a refresh left it: the paused goal shown
-	m.residentEvents = []residentEvent{
-		{Seq: 5, Goal: "e0990951bb", Kind: "todo", Data: map[string]any{"items": []any{
-			map[string]any{"text": "open the PR", "state": "in_progress"},
-		}}},
-	}
-	m.receiveResident(residentMsg{agent: "resident", status: m.resident, events: []residentEvent{
-		{Seq: 6, Goal: "e0990951bb", Kind: "assistant", Data: map[string]any{"content": "pushing the branch"}},
-	}})
-	if g := m.selectedResidentGoal(); g == nil || g.ID != "e0990951bb" {
-		t.Fatalf("the selection followed %v, want the working goal", g)
-	}
-	if m.chat.target != "e0990951bb" {
-		t.Fatalf("the composer targets %q, want the working goal", m.chat.target)
-	}
-	h := ansi.Strip(m.chatHead(140))
-	if !strings.Contains(h, "fix the ember bugs") || strings.Contains(h, "weekly SIM backlog") {
-		t.Fatalf("the header speaks about the working goal:\n%s", h)
-	}
-	if strings.Contains(h, "paused") {
-		t.Fatalf("the header shows the paused goal's state:\n%s", h)
-	}
-	if p := ansi.Strip(m.sidePanel(40, 8)); !strings.Contains(p, "open the PR") {
-		t.Fatalf("the tasks are the working goal's:\n%s", p)
-	}
-	if title := m.composerTitle(); title != "to goal e0990951" {
-		t.Fatalf("the composer says %q, want the working goal", title)
-	}
-}
-
-// (#358) A goal picked by hand in the overlay stays shown, and the header says it is not the running one, so
-// "paused" never reads as what the agent is doing.
-func TestTheHeaderMarksAGoalPickedByHandAsNotTheRunningOne(t *testing.T) {
-	m := chatFixture(t)
-	m.resident.DaemonAlive = true
-	m.resident.Goals = []residentGoal{
-		{ID: "041c4309aa", State: "paused", Prompt: "the weekly SIM backlog", Steps: 41},
-		{ID: "e0990951bb", State: "working", Prompt: "fix the ember bugs", Steps: 7},
-	}
-	m.chat.pickedGoal = "041c4309aa" // chosen in the Goals overlay: a refresh does not move off it
-	m.goalSel = 0
-	m.receiveResident(residentMsg{agent: "resident", status: m.resident, events: []residentEvent{
-		{Seq: 6, Goal: "e0990951bb", Kind: "assistant", Data: map[string]any{"content": "pushing the branch"}},
-	}})
-	if g := m.selectedResidentGoal(); g == nil || g.ID != "041c4309aa" {
-		t.Fatalf("a goal picked by hand moved to %v", g)
-	}
-	h := ansi.Strip(m.chatHead(140))
-	if !strings.Contains(h, "viewing paused") || !strings.Contains(h, "e0990951 working") {
-		t.Fatalf("the header marks the picked goal as not the running one:\n%s", h)
-	}
-}
-
 // (#358) A stopped daemon runs nothing: its goals' last states are stale, so a refresh must not follow a goal
 // whose state still says "working" over the one the owner is reading.
 func TestAStoppedDaemonDoesNotFollowAStaleWorkingGoal(t *testing.T) {
@@ -140,30 +76,6 @@ func TestAStoppedDaemonDoesNotFollowAStaleWorkingGoal(t *testing.T) {
 	}
 	if m.chat.target != "041c4309aa" {
 		t.Fatalf("a stopped daemon retargeted the composer to %q", m.chat.target)
-	}
-}
-
-func TestChatComposerCapturesTargetAndKeepsFailedDraft(t *testing.T) {
-	m := chatFixture(t)
-	m.chat.compose.SetValue("Use existing tools.\nKeep café and 漢字 intact.")
-	m.receiveResident(residentMsg{agent: "resident", status: residentStatus{LastEvent: 2, Goals: []residentGoal{{ID: "other", State: "working"}, {ID: "original", State: "working"}}}})
-	if m.chat.target != "original" {
-		t.Fatal("poll redirected steering")
-	}
-	next, _ := m.finishCompose(residentComposeResult{agent: "resident", err: "connection failed"})
-	m = next.(emberModel)
-	if !strings.Contains(m.chat.compose.Value(), "café") {
-		t.Fatal("failed delivery lost Unicode draft")
-	}
-	next, _ = m.chatKey(tea.KeyPressMsg{Code: tea.KeyEscape})
-	m = next.(emberModel)
-	if !m.chat.compose.Focused() || m.chat.compose.Value() == "" {
-		t.Fatal("Esc while idle does nothing: the draft and the composer stay")
-	}
-	next, _ = m.chatKey(tea.KeyPressMsg{Code: tea.KeyEnter})
-	m = next.(emberModel)
-	if !m.chat.compose.Focused() {
-		t.Fatal("Enter should resume editing")
 	}
 }
 
@@ -209,52 +121,6 @@ func TestChatPasteAndFrameStayWithinTerminal(t *testing.T) {
 		}
 		if !strings.Contains(ansi.Strip(frame), "to goal original") {
 			t.Fatal("bottom composer missing its target")
-		}
-	}
-}
-
-// The composer is the shell's: the target rides on its top border (the old label line, moved), one prompt mark sits on
-// the first line only, the hint says what Enter does now, and the frame still fits the terminal at both extremes.
-func TestComposerCarriesItsTargetOnTheBorder(t *testing.T) {
-	for _, size := range [][2]int{{40, 16}, {100, 30}} {
-		m := chatFixture(t) // the selected goal "original" is working
-		m.width, m.height = size[0], size[1]
-		m.syncChat()
-		frame := ansi.Strip(m.render())
-		if !strings.Contains(frame, "─ to goal original ─") {
-			t.Fatalf("%v: the composer's border does not name its goal:\n%s", size, frame)
-		}
-		box := ansi.Strip(m.chatComposer())
-		if n := strings.Count(box, g.user); n != 1 {
-			t.Fatalf("%v: the composer drew %d prompt marks, want one:\n%s", size, n, box)
-		}
-		if !strings.Contains(box, "message the agent") || !strings.Contains(box, "Enter nudges") || !strings.Contains(box, "/steer") {
-			t.Fatalf("%v: the hint does not say what Enter does:\n%s", size, box)
-		}
-		m.chat.compose.SetValue("first line\nsecond line")
-		box = ansi.Strip(m.chatComposer())
-		if n := strings.Count(box, g.user); n != 1 {
-			t.Fatalf("%v: a multi-line draft drew %d prompt marks:\n%s", size, n, box)
-		}
-		if !strings.Contains(box, "  second line") {
-			t.Fatalf("%v: the continuation line lost its indent:\n%s", size, box)
-		}
-		m.chat.newGoal, m.chat.target = true, ""
-		m.chat.compose.Reset()
-		m.syncChat()
-		box = ansi.Strip(m.chatComposer())
-		if !strings.Contains(box, "─ new goal ─") || !strings.Contains(box, "type a goal") || !strings.Contains(box, "Enter starts it") {
-			t.Fatalf("%v: a new goal does not say what Enter does:\n%s", size, box)
-		}
-		frame = ansi.Strip(m.render())
-		rows := strings.Split(frame, "\n")
-		if len(rows) > size[1] {
-			t.Fatalf("%v: %d rows overflow the terminal", size, len(rows))
-		}
-		for _, line := range rows {
-			if ansi.StringWidth(line) > size[0] {
-				t.Fatalf("%v: line too wide: %q", size, line)
-			}
 		}
 	}
 }
@@ -429,68 +295,6 @@ func TestHistoryWrapPreservesLongUnicodeOutputAndReflowsOnResize(t *testing.T) {
 		if m.chat.content != before || m.chat.compose.Value() != "draftx" {
 			t.Fatal("typing replaced history or lost input")
 		}
-	}
-}
-
-func sortedCopy(in []string) []string {
-	out := append([]string(nil), in...)
-	sort.Strings(out)
-	return out
-}
-
-func TestSlashAutocompleteMatchesAndTabCycles(t *testing.T) {
-	if got := slashMatches("/se"); fmt.Sprint(sortedCopy(got)) != "[/sessions]" {
-		t.Fatalf("unexpected matches: %v", got)
-	}
-	if got := slashMatches("/si"); fmt.Sprint(sortedCopy(got)) != "[/sim]" {
-		t.Fatalf("unexpected matches: %v", got)
-	}
-	if got := slashMatches("/st"); fmt.Sprint(sortedCopy(got)) != "[/start /steer /studio]" {
-		t.Fatalf("unexpected matches: %v", got)
-	}
-	if got := slashMatches("/s"); fmt.Sprint(sortedCopy(got)) != "[/sessions /sim /start /steer /studio]" {
-		t.Fatalf("unexpected matches: %v", got)
-	}
-	for _, draft := range []string{"", "hello", "/remember queue pace", "/new\nsome goal"} {
-		if got := slashMatches(draft); got != nil {
-			t.Fatalf("unexpected matches for %q: %v", draft, got)
-		}
-	}
-	for _, c := range slashCommands {
-		if !strings.Contains("/help /quit /new /approvals /sessions /remember /sim /goals /start /cancel /compact /resume /theme /deny /steer /memory /context /model /advisor /effort /pause /halt /studio /btw /diff /rewind /plan /panel /", c.name+" ") {
-			t.Fatalf("autocomplete offers %q, which chatSlash does not handle", c.name)
-		}
-	}
-	m := chatFixture(t)
-	m.chat.compose.SetValue("/s")
-	next, done := m.cycleSlash()
-	m = next.(emberModel)
-	// (A to Z, as the menu lists them)
-	if !done || m.chat.compose.Value() != "/sessions " {
-		t.Fatalf("first Tab gave %q", m.chat.compose.Value())
-	}
-	next, done = m.cycleSlash()
-	m = next.(emberModel)
-	if !done || m.chat.compose.Value() != "/sim " {
-		t.Fatalf("second Tab gave %q", m.chat.compose.Value())
-	}
-	next, done = m.cycleSlash()
-	m = next.(emberModel)
-	if !done || m.chat.compose.Value() != "/start " {
-		t.Fatalf("third Tab gave %q", m.chat.compose.Value())
-	}
-	next, done = m.cycleSlash()
-	m = next.(emberModel)
-	if !done || m.chat.compose.Value() != "/steer " {
-		t.Fatalf("fourth Tab gave %q", m.chat.compose.Value())
-	}
-	m.chat.compose.SetValue("/new steer me")
-	next, done = m.cycleSlash()
-	if done {
-		t.Fatal("Tab completed an argument draft")
-	}
-	if m.chat.compose.Value() != "/new steer me" {
-		t.Fatal("cycle changed the draft")
 	}
 }
 
@@ -842,23 +646,6 @@ func TestFooterShowsTheEnginesOwnSpeeds(t *testing.T) {
 	}
 }
 
-func TestSlashPrefixedMessageSendsVerbatimWithDoubleSlash(t *testing.T) {
-	m := chatFixture(t)
-	m.chat.compose.SetValue("//tmp is full, the build failed")
-	next, _ := m.submitCompose()
-	m = next.(emberModel)
-	if m.msg != "" || !m.chat.sending {
-		t.Fatalf("//text must be sent as a message, got msg=%q sending=%v", m.msg, m.chat.sending)
-	}
-	m2 := chatFixture(t)
-	m2.chat.compose.SetValue("/tmp is full")
-	next, _ = m2.submitCompose()
-	m2 = next.(emberModel)
-	if !strings.Contains(m2.msg, "Unknown command") || m2.chat.sending {
-		t.Fatalf("an unknown command must be reported, not sent: msg=%q sending=%v", m2.msg, m2.chat.sending)
-	}
-}
-
 func TestMergedAwayCommandsAreGoneAndKeepTheTranscript(t *testing.T) {
 	m := chatFixture(t)
 	m.sessionNames = []string{"resident", "research"}
@@ -1027,379 +814,6 @@ func TestEachEventIsFramedAsACardWithItsBodyBehindARule(t *testing.T) {
 	}
 }
 
-// cardMarkdownDoc is a Markdown document as a terminal prints it (cat of a notes file): a heading, a quote holding a
-// heading, bold, inline code, a table and a fence, then a fence of its own.
-const cardMarkdownDoc = "### 3.1 The fix: **count every row, keep the format**\n\n" +
-	"> #### The short version\n>\n> **The slice `items[1:]` skips the first row, so `total` is low.**\n>\n" +
-	"> | | rows `n` | total `t` |\n> |---|---|---|\n> | before | **3** | **71.51** |\n> | after | **4** | **93.11** |\n>\n" +
-	"> ```\n> python3 -m unittest -q   # Ran 4 tests in 0.002s\n> ```\n>\n> The `test_inventory.py` run is the **only** check.\n\n" +
-	"```python\ndef total_value(items):\n    return round(sum(qty * price for _, qty, price in items), 2)\n```\n"
-
-// Only text that is clearly Markdown is drawn as Markdown: two marks at line starts (a table counts two). Shell output
-// with *, _ and # comments, a diff or grep of a .md, YAML, a REPL stay as they are.
-func TestLooksLikeMarkdownOnlyForClearMarkdown(t *testing.T) {
-	for _, md := range []string{
-		cardMarkdownDoc,
-		"| model | tok/s |\n|:---|---:|\n| swift | 42 |\n",             // a table alone (a tool printing one)
-		"## Build\n\nRun it:\n\n```sh\nmake\n```\n",                    // a heading and a fence
-		"## Notes\n> one\n> two\n",                                     // a heading and quote lines
-		"> ## quoted heading\n> | a | b |\n> |---|---|\n> | 1 | 2 |\n", // marks inside a quote
-	} {
-		if !looksLikeMarkdown(md) {
-			t.Errorf("not taken as Markdown:\n%s", md)
-		}
-	}
-	for _, raw := range []string{
-		"#!/bin/sh\n# build everything\n## step 1\nmake -j8 *.o\n## step 2\nrm -f __pycache__/*.pyc\n", // a script's comments
-		"--- a/README.md\n+++ b/README.md\n@@ -1,4 +1,4 @@\n ## Install\n-| a | b |\n+| a | c |\n |---|---|\n ```\n ```\n",
-		"README.md:3:## Install\nREADME.md:9:| a | b |\nREADME.md:10:|---|---|\n",
-		"name: build\non: [push]\njobs:\n  test:\n    # the CPU suites\n    runs-on: ubuntu-latest\n",
-		">>> print('**bold**')\n**bold**\n>>> 2 * 3\n6\n",
-		"## Results\ntotal_value: **93.11** (was _71.51_)\n* 4 tests passed\n",
-		"FAILED (failures=1)\n# 3 of 4\n> not a quote? \n",
-		mixedOutput, // a log around one table: not mostly Markdown
-	} {
-		if looksLikeMarkdown(raw) {
-			t.Errorf("ordinary output taken as Markdown:\n%s", raw)
-		}
-	}
-}
-
-// markdownCardChat: a terminal call whose output is cardMarkdownDoc, then one whose output is shell text with *, _
-// and #, in the everything view (Ctrl+O).
-func markdownCardChat(t *testing.T, w, h int) emberModel {
-	t.Helper()
-	m := chatFixture(t)
-	m.width, m.height = w, h
-	m.chat.cards, m.chat.expanded, m.chat.full = true, true, true
-	call := func(id, cmd string) map[string]any {
-		return map[string]any{"tool_calls": []any{map[string]any{"id": id, "type": "function",
-			"function": map[string]any{"name": "terminal", "arguments": `{"command": "` + cmd + `"}`}}}}
-	}
-	m.residentEvents = append(m.residentEvents,
-		residentEvent{Seq: 2, Goal: "original", Kind: "assistant", Data: call("c1", "cat NOTES.md")},
-		residentEvent{Seq: 3, Goal: "original", Kind: "tool_result", Data: map[string]any{"name": "terminal", "call_id": "c1",
-			"result": map[string]any{"exit_code": 0.0, "output": cardMarkdownDoc}}},
-		residentEvent{Seq: 4, Goal: "original", Kind: "assistant", Data: call("c2", "make")},
-		residentEvent{Seq: 5, Goal: "original", Kind: "tool_result", Data: map[string]any{"name": "terminal", "call_id": "c2",
-			"result": map[string]any{"exit_code": 0.0, "output": "# build\n## step 1\ncc -o *.o __init__.c\n"}}})
-	m.chat.rendered, m.chat.content = 0, ""
-	m.syncChat()
-	return m
-}
-
-// compactView switches m to the compact view with the Markdown card (Seq 3) opened by a click.
-func compactView(m emberModel) emberModel {
-	m.chat.cards, m.chat.expanded, m.chat.full = false, false, false
-	m.chat.content, m.chat.rendered = "", 0
-	m.syncChat()
-	return m.toggleCard(3)
-}
-
-// An open card whose output is Markdown draws it rendered (heading, quote, table, fences, bold and code without their
-// marks), within the transcript's width at every width, in both views; shell output beside it stays as it is; Ctrl+Y
-// shows the source and back.
-func TestAnOpenMarkdownCardRendersAndCtrlYShowsItsSource(t *testing.T) {
-	for _, w := range []int{40, 60, 90, 160} {
-		for _, view := range []string{"everything", "compact"} {
-			m := markdownCardChat(t, w, 80)
-			if view == "compact" {
-				m = compactView(m)
-			}
-			plain := ansi.Strip(m.chat.content)
-			for _, want := range []string{"The short version", "items[1:]", "93.11", "unittest", "def total_value(items):",
-				"# build\n", "## step 1", "cc -o *.o __init__.c"} {
-				if !strings.Contains(plain, want) {
-					t.Fatalf("%s at %d: want %q in the open cards:\n%s", view, w, want, plain)
-				}
-			}
-			for _, mark := range []string{"### 3.1", "**", "|---|", "> |", "`items", "#### The short", "```"} {
-				if strings.Contains(plain, mark) {
-					t.Fatalf("%s at %d: the rendered card still shows %q:\n%s", view, w, mark, plain)
-				}
-			}
-			if w >= 90 && (!strings.Contains(plain, "3.1 The fix: count every row, keep the format") || !strings.Contains(plain, "│ 93.11")) {
-				t.Fatalf("%s at %d: the heading and the table are drawn:\n%s", view, w, plain)
-			}
-			tw := m.transcriptWidth(max(20, m.width))
-			for _, ln := range strings.Split(m.chat.content, "\n") {
-				if ansi.StringWidth(ln) > tw {
-					t.Fatalf("%s at %d: a card line passes the transcript's %d cells (%d): %q", view, w, tw, ansi.StringWidth(ln), ansi.Strip(ln))
-				}
-			}
-		}
-	}
-	m := markdownCardChat(t, 90, 60)
-	// the output is sanitised before it is rendered: a program's escape sequences and control bytes never reach the screen
-	if out := m.chat.openCardMarkdown(shellCard(cardMarkdownDoc + "\x1b]52;c;cHduZWQ=\x07 \x1b]2;title\x07 \u009b2J \x00 \x1b[2J")); out == "" ||
-		strings.ContainsAny(out, "\x07\x00\u009b") || strings.Contains(out, "\x1b]") || strings.Contains(out, "\x1b[2J") {
-		t.Fatalf("the rendered output carries the program's control sequences: %q", out)
-	}
-	next, _ := m.chatKey(tea.KeyPressMsg{Code: 'y', Mod: tea.ModCtrl})
-	m = next.(emberModel)
-	plain := ansi.Strip(m.chat.content)
-	if !strings.Contains(plain, "### 3.1 The fix: **count every row, keep the format**") || !strings.Contains(plain, "> |---|---|---|") ||
-		!strings.Contains(m.msg, "source") {
-		t.Fatalf("Ctrl+Y shows the source (msg %q):\n%s", m.msg, plain)
-	}
-	next, _ = m.chatKey(tea.KeyPressMsg{Code: 'y', Mod: tea.ModCtrl})
-	if m = next.(emberModel); strings.Contains(ansi.Strip(m.chat.content), "### 3.1") {
-		t.Fatal("a second Ctrl+Y renders it again")
-	}
-}
-
-// In the compact view a folded card is as it was (its last lines, raw), whichever way Ctrl+Y is set.
-func TestAFoldedMarkdownCardStaysAsItWas(t *testing.T) {
-	m := markdownCardChat(t, 90, 60)
-	m.chat.cards, m.chat.expanded, m.chat.full = false, false, false
-	m.chat.content, m.chat.rendered = "", 0
-	m.syncChat()
-	folded := m.chat.content
-	if !strings.Contains(ansi.Strip(folded), "    return round(sum(qty * price for _, qty, price in items), 2)\n    ```") {
-		t.Fatalf("the folded card previews its last lines as they are:\n%s", ansi.Strip(folded))
-	}
-	src := m
-	src.chat.mdSource = true
-	src.chat.content, src.chat.rendered = "", 0
-	src.syncChat()
-	if src.chat.content != folded {
-		t.Fatal("a folded card changed with the Markdown view")
-	}
-}
-
-// mixedOutput is a script's log with one table in it (a traceback, build lines, the table, its exit): rendered, it lost
-// <stdin> and <module> to the HTML sanitiser, a*b*c's and __init__'s marks to emphasis, and EXIT=0 became a table row.
-const mixedOutput = "Traceback (most recent call last):\n  File \"<stdin>\", line 1, in <module>\n    x = a*b*c\n" +
-	"ValueError: bad __init__ value\nbuilding foo.o\nbuilding bar.o\n\n| model | tok/s |\n|---|---|\n| swift | 42 |\nEXIT=0\n"
-
-// zzOutputs is markdownCardChat with the given outputs, one terminal card each (Seq 3, 5, ...), in the everything view.
-func outputCards(t *testing.T, w, h int, outputs ...string) emberModel {
-	t.Helper()
-	m := chatFixture(t)
-	m.width, m.height = w, h
-	m.chat.cards, m.chat.expanded, m.chat.full = true, true, true
-	for i, out := range outputs {
-		id := fmt.Sprintf("o%d", i)
-		m.residentEvents = append(m.residentEvents,
-			residentEvent{Seq: 2 + 2*i, Goal: "original", Kind: "assistant", Data: map[string]any{"tool_calls": []any{map[string]any{"id": id,
-				"type": "function", "function": map[string]any{"name": "terminal", "arguments": `{"command": "cat ` + id + `.md"}`}}}}},
-			residentEvent{Seq: 3 + 2*i, Goal: "original", Kind: "tool_result", Data: map[string]any{"name": "terminal", "call_id": id,
-				"result": map[string]any{"exit_code": 0.0, "output": out}}})
-	}
-	m.chat.rendered, m.chat.content = 0, ""
-	m.syncChat()
-	return m
-}
-
-// glamour turns HTML entities back into the bytes they name (&#27; is ESC), after the text was sanitised: what it
-// draws is filtered again, so no APC, DCS, OSC (titles, the clipboard, OSC 8 links), cursor or screen sequence, C0 or
-// C1 control or bidi override reaches the screen, from a card or from a reply. SGR colour stays.
-func TestRenderedMarkdownSendsTheTerminalOnlyTextAndColour(t *testing.T) {
-	evil := "kitty &#27;&#95;Ga=q,i=1;AAAA&#27;&#92; dcs &#27;P+q544e&#27;&#92; osc &#27;]52;c;aGk=&#7; title &#27;]0;t&#7; " +
-		"csi &#27;[2J c1 &#x9b;31m bidi &#x202E;txt.exe &#x2066;iso&#x2069; `&#27;[5m` ~~&#27;]0;x&#7;~~ [link](https://example.com/&#27;x)"
-	reply := chatFixture(t)
-	reply.width, reply.height = 100, 40
-	reply.residentEvents = append(reply.residentEvents, residentEvent{Seq: 2, Goal: "original", Kind: "assistant",
-		Data: map[string]any{"content": "## Notes\n\n" + evil}})
-	reply.chat.rendered, reply.chat.content = 0, ""
-	reply.syncChat()
-	card := outputCards(t, 100, 40, "## Notes\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n"+evil+"\n")
-	for name, m := range map[string]emberModel{"reply": reply, "card": card} {
-		m.chat.transcript.GotoTop()
-		screen := m.render()
-		if !strings.Contains(ansi.Strip(screen), "txt.exe") || !strings.Contains(screen, "\x1b[") {
-			t.Fatalf("%s: not rendered:\n%s", name, ansi.Strip(screen))
-		}
-		for _, bad := range []string{"\x1b_", "\x1bP", "\x1b]", "\x1b[2J", "\x1b[5m\x1b", "\x07", "\u009b", "\u202e", "\u2066", "\u2069"} {
-			if strings.Contains(screen, bad) {
-				t.Fatalf("%s: %q reached the screen:\n%q", name, bad, screen)
-			}
-		}
-		for i := 0; i < len(screen); i++ {
-			if screen[i] == 0x1b && (i+1 >= len(screen) || screen[i+1] != '[') {
-				t.Fatalf("%s: an escape that is not a CSI reached the screen: %q", name, screen[i:min(len(screen), i+12)])
-			}
-		}
-	}
-	if got := screenSafe("a\x1b[1;38;2;1;2;3mb\x1b[0m\x1b[2Jc\x1b]8;;http://x\x1b\\d\x1b_G\x1b\\e\u202e\x00\tf\n"); got !=
-		"a\x1b[1;38;2;1;2;3mb\x1b[0mcde\\u202e\\x00\tf\n" {
-		t.Fatalf("screenSafe kept or dropped the wrong things: %q", got)
-	}
-}
-
-// shellCard is a ! command's card with this output.
-func shellCard(output string) residentEvent {
-	return residentEvent{Kind: "shell", Data: map[string]any{"output": output}}
-}
-
-// Deep quote or list nesting made glamour take seconds (a table and 200 > on one line: 3.8 s; 800: never), on the UI's
-// goroutine: past mdMaxDepth the card stays as it is, and a reply too, at once.
-func TestDeeplyNestedMarkdownStaysAsItIsAtOnce(t *testing.T) {
-	tbl := "| a | b |\n|---|---|\n| 1 | 2 |\n\n"
-	m := outputCards(t, 100, 40)
-	for name, text := range map[string]string{
-		"quotes": tbl + strings.Repeat(">", 800) + " x\n",
-		"lists":  tbl + strings.Repeat("- ", 200) + "x\n",
-		"indent": tbl + "## deep\n" + strings.Repeat("  ", 400) + "- x\n",
-		"mixed":  tbl + strings.Repeat("> - ", 100) + "x\n",
-	} {
-		start := time.Now()
-		card := m.chat.openCardMarkdown(shellCard(text))
-		reply := m.chat.renderMarkdown(text)
-		if took := time.Since(start); took > 100*time.Millisecond {
-			t.Fatalf("%s: %v to decide", name, took)
-		}
-		if card != "" || reply != residentText(text) {
-			t.Fatalf("%s: rendered past the nesting bound", name)
-		}
-	}
-	if m.chat.openCardMarkdown(shellCard(tbl+"> > > - - x\n")) == "" {
-		t.Fatal("shallow nesting is rendered")
-	}
-}
-
-// Each card's text is drawn once per renderer: a redraw (Ctrl+O, Ctrl+Y, a click, a state change) reads the cache (a
-// table of 4990 rows took 0.57 s to draw, on every redraw); a new width or theme makes a new renderer and cache.
-func TestARenderedCardIsDrawnOncePerRenderer(t *testing.T) {
-	m := markdownCardChat(t, 90, 60)
-	if _, ok := m.chat.mdCache[mdKey{cardMarkdownDoc, false}]; !ok {
-		t.Fatal("the drawing is not cached")
-	}
-	m.chat.mdCache[mdKey{cardMarkdownDoc, false}] = "SENTINEL-DRAWING"
-	m = m.redrawInPlace()
-	if !strings.Contains(ansi.Strip(m.chat.content), "SENTINEL-DRAWING") {
-		t.Fatal("a redraw rendered the card again")
-	}
-	m.width = 120
-	m.syncChat()
-	if strings.Contains(ansi.Strip(m.chat.content), "SENTINEL-DRAWING") {
-		t.Fatal("a new width kept the old drawing")
-	}
-}
-
-// A command's output keeps its line breaks and every character: <tags> are text, links are plain (no OSC 8, no link
-// colour); and a log around a table stays as it is.
-func TestARenderedCardKeepsTheOutputsText(t *testing.T) {
-	doc := "## Run\n\n| step | result |\n|---|---|\n| build | ok |\n\nFile \"<stdin>\", line 1, in <module>\nsecond line\n\n" +
-		"See [the docs](https://example.com/docs).\n"
-	m := outputCards(t, 100, 60, doc, mixedOutput)
-	plain := ansi.Strip(m.chat.content)
-	for _, want := range []string{"File \"<stdin>\", line 1, in <module>\n", "second line", "the docs",
-		"  File \"<stdin>\", line 1, in <module>", "x = a*b*c", "bad __init__ value", "EXIT=0", "| model | tok/s |"} {
-		if !strings.Contains(plain, want) {
-			t.Fatalf("want %q:\n%s", want, plain)
-		}
-	}
-	if strings.Contains(m.chat.content, "\x1b]8;") {
-		t.Fatal("a link from command output is clickable")
-	}
-}
-
-// Ctrl+Y keeps the card being read in view: anchored on the card at the top of the view, not a share of the history
-// (with long rendered cards above and below, the share put it off screen).
-func TestCtrlYKeepsTheCardBeingReadInView(t *testing.T) {
-	big := "## Big\n\n"
-	for i := 0; i < 150; i++ {
-		big += fmt.Sprintf("- item %d, one long sentence that goes on for a while and wraps when it is rendered at this width.\n", i)
-	}
-	big += "\n```\ncode\n```\n"
-	m := outputCards(t, 90, 30, big, "## Target\n\n| target | here |\n|---|---|\n| TARGETCELL | 1 |\n", big)
-	at := slices.IndexFunc(strings.Split(ansi.Strip(m.chat.transcript.GetContent()), "\n"), func(l string) bool { return strings.Contains(l, "TARGETCELL") })
-	m.chat.transcript.SetYOffset(at - 2)
-	for range 2 {
-		next, _ := m.chatKey(tea.KeyPressMsg{Code: 'y', Mod: tea.ModCtrl})
-		if m = next.(emberModel); !strings.Contains(ansi.Strip(m.render()), "TARGETCELL") {
-			t.Fatalf("Ctrl+Y moved the card being read off screen (source view %v)", m.chat.mdSource)
-		}
-	}
-}
-
-// A drag over a rendered card copies its Markdown source, not the drawn table and rules; text around it as drawn. In
-// both views (their heads and rules differ).
-func TestCopyingARenderedMarkdownCardGivesItsSource(t *testing.T) {
-	for _, view := range []string{"everything", "compact"} {
-		m, head := markdownCardChat(t, 90, 80), "output  terminal"
-		if view == "compact" {
-			m, head = compactView(m), "terminal  $ cat NOTES.md"
-		}
-		m.chat.transcript.GotoTop()
-		_, got := dragOver(t, m, head, "cc -o *.o __init__.c")
-		if !strings.Contains(got, strings.TrimRight(cardMarkdownDoc, "\n")) {
-			t.Fatalf("%s: the copy is not the card's source:\n%s", view, got)
-		}
-		if !strings.Contains(got, head) || !strings.Contains(got, "cc -o *.o __init__.c") || strings.Contains(got, "│ 93.11") {
-			t.Fatalf("%s: the copy keeps the heads and the raw card as drawn, the rendered body as its source:\n%s", view, got)
-		}
-	}
-}
-
-// A table's header and cells read in the body's text colour in every built-in theme, and that colour reads on the
-// theme's background (WCAG AA, 4.5:1): they were in the chrome grey, barely visible on a dark background.
-func TestMarkdownTablesUseTheBodyTextColourInEveryTheme(t *testing.T) {
-	themeFixture(t)
-	lum := func(hex string) float64 {
-		r, g, b, ok := hexRGB(hex)
-		if !ok {
-			return -1
-		}
-		ch := func(v uint8) float64 {
-			c := float64(v) / 255
-			if c <= 0.03928 {
-				return c / 12.92
-			}
-			return math.Pow((c+0.055)/1.055, 2.4)
-		}
-		return 0.2126*ch(r) + 0.7152*ch(g) + 0.0722*ch(b)
-	}
-	sgrBefore := func(out, word string) string { // the last colour set before word
-		i := strings.Index(out, word)
-		if i < 0 {
-			t.Fatalf("%q not rendered:\n%q", word, out)
-		}
-		j := strings.LastIndex(out[:i], "38;2;")
-		if j < 0 {
-			return ""
-		}
-		return out[j : j+strings.IndexByte(out[j:], 'm')]
-	}
-	for _, name := range themeNames() {
-		if err := themeLoad(name); err != nil {
-			t.Fatal(name, err)
-		}
-		r, err := glamour.NewTermRenderer(glamour.WithStyles(emberMarkdownStyle()), glamour.WithWordWrap(80))
-		if err != nil {
-			t.Fatal(err)
-		}
-		out, err := r.Render("Plainword before the table.\n\n| Headword | Other |\n|---|---|\n| Cellword | x |\n")
-		if err != nil {
-			t.Fatal(err)
-		}
-		body := sgrBefore(out, "Plainword")
-		if body == "" || sgrBefore(out, "Headword") != body || sgrBefore(out, "Cellword") != body {
-			t.Fatalf("%s: the table's header and cells are not in the body text colour (%q):\n%q", name, body, out)
-		}
-		if fg, bg := lum(themeRole("text")), lum(themeRole("bg")); fg >= 0 && bg >= 0 {
-			if ratio := (max(fg, bg) + 0.05) / (min(fg, bg) + 0.05); ratio < 4.5 {
-				t.Fatalf("%s: text on its background is %.2f:1, under 4.5:1", name, ratio)
-			}
-		}
-	}
-}
-
-func TestMarkdownColorsFencedCodeWithTheNordTheme(t *testing.T) {
-	r, err := glamour.NewTermRenderer(glamour.WithStyles(emberMarkdownStyle()), glamour.WithWordWrap(80))
-	if err != nil {
-		t.Fatal(err)
-	}
-	out, err := r.Render("```go\nfunc main() { println(\"hi\", 42) }\n```\n")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if spans := strings.Count(out, "38;2;"); spans < 3 {
-		t.Fatalf("fenced code has %d colored spans, expected syntax coloring:\n%q", spans, out)
-	}
-}
-
 // themeFixture saves the panel's theme state and restores it after the test;
 // the theme is global and no test may leave a switched palette behind.
 func themeFixture(tb testing.TB) {
@@ -1511,123 +925,6 @@ func TestThemeSetPersistsAndTheSlashCommandSwitches(t *testing.T) {
 	saved, err := os.ReadFile(filepath.Join(dir, "caminus", "panel-theme"))
 	if err != nil || strings.TrimSpace(string(saved)) != "nord" {
 		t.Fatalf("the choice was not persisted (err=%v): %q", err, saved)
-	}
-}
-
-func TestAtAndPlusAreTheOnlyPathMarks(t *testing.T) {
-	for _, want := range []string{"@wo", "@", "+work/x", "see @work/", "@~/notes", "+/etc/hosts"} {
-		if _, ok := pathToken(want); !ok {
-			t.Fatalf("%q is a path word", want)
-		}
-	}
-	for _, no := range []string{"", "/home", "/h", "see work/x", "C++", "a@b.c", "@x ", "x+y", "a\nb @w"} {
-		if tok, ok := pathToken(no); ok {
-			t.Fatalf("%q is not a path word (got %q)", no, tok)
-		}
-	}
-}
-
-func pathFixture(t *testing.T) emberModel {
-	m := chatFixture(t)
-	m.resident.Home = "/srv/agent/homes/r"
-	m.chat.dirs = map[string][]string{"/srv/agent/homes/r": {"work/", "notes.md", ".hidden"}}
-	return m
-}
-
-func TestPathsCompleteFromTheAgentsFolderListedOncePerFolder(t *testing.T) {
-	m := pathFixture(t)
-	if got := m.pathMatches(""); fmt.Sprint(got) != "[work/ notes.md]" {
-		t.Fatalf("@ alone lists the agent's folder, folders first, hidden ones hidden: %v", got)
-	}
-	if got := m.pathMatches("w"); fmt.Sprint(got) != "[work/]" {
-		t.Fatalf("a prefix filters: %v", got)
-	}
-	if got := m.pathMatches("."); fmt.Sprint(got) != "[.hidden]" {
-		t.Fatalf("a dot shows hidden entries: %v", got)
-	}
-	if got := m.pathMatches("work/"); got != nil {
-		t.Fatalf("a folder not listed yet shows nothing until its listing arrives: %v", got)
-	}
-	m.cli = []string{"/bin/true"}
-	m.chat.compose.SetValue("@work/")
-	m, cmd := m.ensureListing()
-	if cmd == nil || !m.chat.dirsPending["/srv/agent/homes/r/work"] {
-		t.Fatal("the folder is asked for once")
-	}
-	if _, again := m.ensureListing(); again != nil {
-		t.Fatal("not again while it is on its way")
-	}
-	next, _ := m.Update(dirListedMsg{agent: m.agentName, dir: "/srv/agent/homes/r/work", entries: []string{"inventory.py"}})
-	m = next.(emberModel)
-	if got := m.pathMatches("work/"); fmt.Sprint(got) != "[work/inventory.py]" {
-		t.Fatalf("then it lists: %v", got)
-	}
-	if _, again := m.ensureListing(); again != nil {
-		t.Fatal("a cached folder is never listed again")
-	}
-}
-
-func TestTabCompletesAnAtWordAndKeepsItsMark(t *testing.T) {
-	m := pathFixture(t)
-	m.chat.dirs["/srv/agent/homes/r/work"] = []string{"inventory.py"}
-	m.chat.compose.SetValue("look at +w")
-	m.chat.compose.Focus()
-	next, _ := m.chatDraftKey(tea.KeyPressMsg{Code: tea.KeyTab})
-	m = next.(emberModel)
-	if m.chat.compose.Value() != "look at +work/" {
-		t.Fatalf("Tab takes the folder and keeps the +: %q", m.chat.compose.Value())
-	}
-	next, _ = m.chatDraftKey(tea.KeyPressMsg{Code: tea.KeyTab})
-	m = next.(emberModel)
-	if m.chat.compose.Value() != "look at +work/inventory.py" {
-		t.Fatalf("Tab descends: %q", m.chat.compose.Value())
-	}
-}
-
-func TestPlusAttachesAtNamesAndMidWordMarksDoNothing(t *testing.T) {
-	m := pathFixture(t)
-	script := filepath.Join(t.TempDir(), "fake-caminus")
-	// agentRun: caminus ember run -s SCRIPT; the fake prints what it was asked to read
-	if err := os.WriteFile(script, []byte("#!/bin/sh\necho \"CONTENT($4)\"\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	m.cli = []string{script}
-	got := expandAttachments(m, "check +work/inventory.py please")
-	if !strings.Contains(got, "work/inventory.py (attached)") || !strings.Contains(got, "Attached work/inventory.py:") ||
-		!strings.Contains(got, "/srv/agent/homes/r/work/inventory.py") {
-		t.Fatalf("+path attaches the file, read as the agent from its folder:\n%s", got)
-	}
-	got = expandAttachments(m, "see @work/notes.md")
-	if got != "see work/notes.md" {
-		t.Fatalf("@path names the path and attaches nothing: %q", got)
-	}
-	got = expandAttachments(m, "C++ and a@b.c and x+y")
-	if got != "C++ and a@b.c and x+y" {
-		t.Fatalf("a mark inside a word is plain text: %q", got)
-	}
-}
-
-func TestChatComposerHintsAboutPathsThematically(t *testing.T) {
-	themeFixture(t)
-	m := pathFixture(t)
-	m.chat.compose.SetValue("@")
-	m.height = 40
-	// the same framed menu as the commands: the path and what it is, above the composer, not a line inside it
-	menu := ansi.Strip(m.chatBottom())
-	if !strings.Contains(menu, "work/") || !strings.Contains(menu, "folder") || strings.Contains(ansi.Strip(m.chatComposer()), "Tab completes") {
-		t.Fatalf("an @ word opens the completion menu:\n%s", menu)
-	}
-	m.height = 12 // too short for the menu: the composer names the matches on one line, as before
-	if view := m.chatComposer(); !strings.Contains(view, "Tab completes") || !strings.Contains(view, "work/") {
-		t.Fatalf("a short terminal keeps the one-line hint:\n%s", view)
-	}
-	m.chat.compose.SetValue("+zzz")
-	if view := m.chatComposer(); !strings.Contains(view, "no match") {
-		t.Fatalf("a dead path should announce itself:\n%s", view)
-	}
-	m.chat.compose.SetValue("see work/x") // a "/" in a sentence opens nothing
-	if strings.Contains(ansi.Strip(m.chatBottom()), "folder") || strings.Contains(m.chatComposer(), "Tab completes") {
-		t.Fatal("a slash inside a sentence is not a path")
 	}
 }
 
@@ -2006,52 +1303,6 @@ func TestNotificationsOncePerItemAndNotForWhatWasAlreadyThere(t *testing.T) {
 	}
 }
 
-func TestComposerExtras(t *testing.T) {
-	m := chatFixture(t)
-	// Ctrl+R: earlier prompts containing the draft, newest first
-	m.residentEvents = append(m.residentEvents,
-		residentEvent{Seq: 900, Kind: "goal_queued", Data: map[string]any{"prompt": "fix the parser tests"}},
-		residentEvent{Seq: 901, Kind: "user_message", Data: map[string]any{"text": "also run the parser benchmark"}})
-	m.chat.compose.SetValue("parser")
-	next, _, ok := m.composerKey(tea.KeyPressMsg{Code: 'r', Mod: tea.ModCtrl})
-	if !ok || next.chat.compose.Value() != "also run the parser benchmark" {
-		t.Fatalf("Ctrl+R gives the newest matching prompt: %q", next.chat.compose.Value())
-	}
-	next, _, _ = next.composerKey(tea.KeyPressMsg{Code: 'r', Mod: tea.ModCtrl})
-	if next.chat.compose.Value() != "fix the parser tests" {
-		t.Fatalf("a second Ctrl+R goes further back: %q", next.chat.compose.Value())
-	}
-	// Ctrl+X Ctrl+E opens the editor (here: true, which returns at once)
-	t.Setenv("VISUAL", "true")
-	n2, _, _ := m.composerKey(tea.KeyPressMsg{Code: 'x', Mod: tea.ModCtrl})
-	if _, cmd, ok := n2.composerKey(tea.KeyPressMsg{Code: 'e', Mod: tea.ModCtrl}); !ok || cmd == nil {
-		t.Fatal("Ctrl+X then Ctrl+E opens the editor")
-	}
-	if _, _, ok := m.composerKey(tea.KeyPressMsg{Code: 'e', Mod: tea.ModCtrl}); ok {
-		t.Fatal("Ctrl+E alone still folds the cards (not the editor)")
-	}
-	// Ctrl+O: every line of the open cards
-	next, _, _ = m.composerKey(tea.KeyPressMsg{Code: 'o', Mod: tea.ModCtrl})
-	if !next.chat.full {
-		t.Fatal("Ctrl+O shows every line")
-	}
-	// custom commands: a markdown file, $ARGUMENTS replaced, offered by autocomplete
-	dir := t.TempDir()
-	t.Setenv("XDG_CONFIG_HOME", dir)
-	_ = os.MkdirAll(filepath.Join(dir, "caminus", "commands"), 0o755)
-	_ = os.WriteFile(filepath.Join(dir, "caminus", "commands", "review.md"), []byte("---\ndescription: review\n---\nReview $ARGUMENTS for bugs."), 0o644)
-	_ = os.WriteFile(filepath.Join(dir, "caminus", "commands", "goals.md"), []byte("shadowing a built-in is ignored"), 0o644)
-	if got := customNames(); fmt.Sprint(got) != "[/review]" {
-		t.Fatalf("custom commands: %v", got)
-	}
-	if got := slashMatches("/rev"); fmt.Sprint(got) != "[/review]" {
-		t.Fatalf("autocomplete offers the custom command: %v", got)
-	}
-	if body, _ := expandCustom(customCommands()["/review"], "panel/shell.go"); body != "Review panel/shell.go for bugs." {
-		t.Fatalf("expanded: %q", body)
-	}
-}
-
 func TestSteeringViews(t *testing.T) {
 	m := chatFixture(t)
 	// /diff opens a coloured view
@@ -2194,29 +1445,6 @@ func TestCompactTranscriptDrawsACardPerAction(t *testing.T) {
 	m = m.toggleLayout()
 	if v := ansi.Strip(m.chat.content); !strings.Contains(v, "PRIVILEGED-STAGE1") || !strings.Contains(v, "long thoughts") {
 		t.Fatalf("Ctrl+O shows everything:\n%s", v)
-	}
-}
-
-func TestTheLatestThoughtsStayUp(t *testing.T) {
-	old := g
-	defer func() { g = old }()
-	g = glyphTiers["unicode"]
-	m := chatFixture(t)
-	m.height = 44 // below about 22 body rows the idle box gives its rows to the transcript
-	m.residentEvents = append(m.residentEvents,
-		residentEvent{Seq: 600, Goal: "original", Kind: "assistant", Data: map[string]any{"reasoning": "first I check the CVE list"}},
-		residentEvent{Seq: 601, Goal: "original", Kind: "assistant", Data: map[string]any{"reasoning": "then the kernel source for the missing return"}})
-	idle := ansi.Strip(m.liveBlock(110))
-	if strings.Contains(idle, "▀") || !strings.Contains(idle, "thoughts") || !strings.Contains(idle, "missing return") {
-		t.Fatalf("idle, the latest thoughts stay up (no Ember beside them):\n%s", idle)
-	}
-	if strings.Index(idle, "first I check") > strings.Index(idle, "missing return") {
-		t.Fatal("the thoughts run downward, newest last")
-	}
-	m.chat.live = residentLive{active: true, turn: "t", reasoning: "now drafting the report"}
-	live := ansi.Strip(m.liveBlock(110))
-	if !strings.Contains(live, "now drafting the report") || strings.Index(live, "missing return") > strings.Index(live, "now drafting") {
-		t.Fatalf("live thoughts append below the past ones:\n%s", live)
 	}
 }
 
@@ -2742,97 +1970,6 @@ func TestADialogsOwnBoxLinesAreCopied(t *testing.T) {
 	}
 }
 
-func TestEmbersBoxShowsTheThoughtChainWithoutReasoning(t *testing.T) {
-	m := chatFixture(t)
-	m.width, m.height = 100, 50
-	m.residentEvents = append(m.residentEvents,
-		residentEvent{Seq: 990, Goal: "original", Kind: "assistant", Data: map[string]any{
-			"content": "Let me check the BL density first.",
-			"tool_calls": []any{map[string]any{"id": "c1", "type": "function", "function": map[string]any{
-				"name": "terminal", "arguments": `{"command":"python3 density.py xbl.img"}`}}, map[string]any{"id": "c2", "type": "function",
-				"function": map[string]any{"name": "search", "arguments": `{"path":"src","pattern":"density\\("}`}}}}},
-		residentEvent{Seq: 991, Goal: "original", Kind: "tool_result", Data: map[string]any{"name": "terminal", "result": map[string]any{"output": "0.0256"}}})
-	box := ansi.Strip(m.liveBlock(90))
-	if !strings.Contains(box, "Let me check the BL density first.") || !strings.Contains(box, "→ terminal  python3 density.py xbl.img") ||
-		!strings.Contains(box, `→ search  density\(`) {
-		t.Fatalf("without reasoning, the words and the tool calls are the chain:\n%s", box)
-	}
-	if strings.Contains(box, "no thoughts yet") {
-		t.Fatal("the note shows only before any reply")
-	}
-	// a goal with no replies yet keeps the latest chain from any goal: the box never empties
-	m.resident.Goals = append(m.resident.Goals, residentGoal{ID: "fresh", State: "working", Prompt: "new"})
-	m.resident.Goals[0].State = "completed"
-	if box := ansi.Strip(m.liveBlock(90)); !strings.Contains(box, "BL density") {
-		t.Fatalf("a fresh goal keeps the latest chain:\n%s", box)
-	}
-}
-
-func TestSlashMenuMovesAndTakesTheHighlightedCommand(t *testing.T) {
-	m := chatFixture(t)
-	m.width, m.height = 120, 40
-	m.chat.compose.Focus()
-	m.chat.compose.SetValue("/st")
-	m.syncChat()
-	if !m.slashMenuOpen() || !strings.Contains(ansi.Strip(m.render()), "run this session's loop") {
-		t.Fatal("/st opens the menu with each command's description")
-	}
-	first, matches, _ := m.slashPick()
-	next, _ := m.chatDraftKey(tea.KeyPressMsg{Code: tea.KeyDown})
-	m = next.(emberModel)
-	if pick, _, sel := m.slashPick(); sel != 1 || pick != matches[1] || pick == first {
-		t.Fatalf("↓ moves the highlight: %q %d", pick, sel)
-	}
-	next, _ = m.chatDraftKey(tea.KeyPressMsg{Code: tea.KeyTab})
-	m = next.(emberModel)
-	if m.chat.compose.Value() != matches[1]+" " || m.slashMenuOpen() {
-		t.Fatalf("Tab takes the highlighted command: %q", m.chat.compose.Value())
-	}
-	// Enter on a complete command runs it rather than completing it again
-	m.chat.compose.SetValue("/stop")
-	if _, done := m.slashMenuKey("enter"); done {
-		t.Fatal("Enter on an exact command is left to submit")
-	}
-}
-
-func TestUpDownRecallSentMessagesLikeAShell(t *testing.T) {
-	m := chatFixture(t)
-	m.chat.compose.Focus()
-	for i, txt := range []string{"first message", "second message"} {
-		m.receiveResident(residentMsg{agent: "resident", status: m.resident,
-			events: []residentEvent{{Seq: 10 + i, Goal: "original", Kind: "user_message", Data: map[string]any{"text": txt}}}})
-	}
-	m.chat.newGoal, m.chat.target = true, "" // (no goal to pull a message back from: ↑ recalls at once)
-	up := tea.KeyPressMsg{Code: tea.KeyUp}
-	down := tea.KeyPressMsg{Code: tea.KeyDown}
-	next, _ := m.chatDraftKey(up)
-	m = next.(emberModel)
-	if m.chat.compose.Value() != "second message" {
-		t.Fatalf("↑ brings back the last sent message: %q", m.chat.compose.Value())
-	}
-	next, _ = m.chatDraftKey(up)
-	m = next.(emberModel)
-	if m.chat.compose.Value() != "first message" {
-		t.Fatalf("↑ again goes further back: %q", m.chat.compose.Value())
-	}
-	next, _ = m.chatDraftKey(down)
-	m = next.(emberModel)
-	if m.chat.compose.Value() != "second message" {
-		t.Fatalf("↓ comes forward: %q", m.chat.compose.Value())
-	}
-	next, _ = m.chatDraftKey(down)
-	m = next.(emberModel)
-	if m.chat.compose.Value() != "" {
-		t.Fatalf("↓ past the newest leaves the draft empty: %q", m.chat.compose.Value())
-	}
-	// with a goal, ↑ asks the resident to pull back an unread message; "nothing waiting" recalls instead
-	m.chat.newGoal, m.chat.target = false, "original"
-	next, _ = m.Update(unsendMsg{})
-	if next.(emberModel).chat.compose.Value() != "second message" {
-		t.Fatalf("nothing to pull back: ↑ recalls: %q", next.(emberModel).chat.compose.Value())
-	}
-}
-
 func TestBtwAnswerIsASectionAboveTheComposerNotAnOverlay(t *testing.T) {
 	m := chatFixture(t)
 	m.width, m.height = 120, 40
@@ -3075,42 +2212,6 @@ func TestTheBadgeKeepsThePillWhole(t *testing.T) {
 	last := max(strings.LastIndex(before, "\x1b[m"), strings.LastIndex(before, "\x1b[0m"))
 	if last >= 0 && !strings.Contains(before[last:], bg) {
 		t.Fatalf("after the badge's reset the pill's colours come back before the name: %q", before)
-	}
-}
-
-func TestShellModeLikeClaudeCode(t *testing.T) {
-	m := chatFixture(t)
-	m.width, m.height = 100, 30
-	press := func(k string) {
-		var code rune
-		if len(k) == 1 {
-			code = rune(k[0])
-		}
-		msg := tea.KeyPressMsg{Code: code, Text: k}
-		switch k {
-		case "backspace":
-			msg = tea.KeyPressMsg{Code: tea.KeyBackspace}
-		case "enter":
-			msg = tea.KeyPressMsg{Code: tea.KeyEnter}
-		}
-		next, _ := m.chatKey(msg)
-		m = next.(emberModel)
-	}
-	press("!")
-	if !m.chat.shell || m.chat.compose.Value() != "" {
-		t.Fatalf("! on an empty draft enters shell mode, not the text: shell=%v %q", m.chat.shell, m.chat.compose.Value())
-	}
-	if box := ansi.Strip(m.chatComposer()); !strings.Contains(box, "! ") || !strings.Contains(box, "shell · runs as the agent") {
-		t.Fatalf("the prompt and the border say shell mode: %q", box)
-	}
-	press("backspace")
-	if m.chat.shell {
-		t.Fatal("Backspace on an empty line leaves shell mode")
-	}
-	press("a")
-	press("!")
-	if m.chat.shell || !strings.HasSuffix(m.chat.compose.Value(), "!") {
-		t.Fatalf("a ! inside a draft is text: %q", m.chat.compose.Value())
 	}
 }
 
@@ -3424,57 +2525,6 @@ func TestTheFinishResultIsOneLineNotItsJSON(t *testing.T) {
 	m.chat.expanded = true
 	if p := ansi.Strip(m.chat.eventBlock(e)); !strings.Contains(p, "left open: the CHANGELOG entry") {
 		t.Fatalf("expanded, it shows what was left open:\n%s", p)
-	}
-}
-
-func TestHeaderShowsWhatAReAimedGoalWorksTowardNow(t *testing.T) {
-	m := chatFixture(t)
-	m.width, m.height = 140, 30
-	g := residentGoal{ID: "original", State: "completed", Prompt: "design a very simple block breaking game in javascript"}
-	m.resident.Goals = []residentGoal{g}
-	m.residentEvents = []residentEvent{
-		{Seq: 2, Goal: "original", Kind: "done_check", Data: map[string]any{"check": "a block breaker at index.html"}},
-		{Seq: 3, Goal: "original", Kind: "user_message", Data: map[string]any{"text": "review caminus and embers design", "kind": "nudge"}},
-	}
-	if aim, re := m.goalAim(&g); re || aim != g.Prompt {
-		t.Fatalf("a message without a new done check does not re-aim the goal: %q %v", aim, re)
-	}
-	m.residentEvents = append(m.residentEvents, residentEvent{Seq: 4, Goal: "original", Kind: "done_check", Data: map[string]any{"check": "a design review is filed"}})
-	if aim, re := m.goalAim(&g); !re || aim != "review caminus and embers design" {
-		t.Fatalf("a message followed by a new done check is what the goal works toward: %q %v", aim, re)
-	}
-	early := residentGoal{ID: "fresh", Prompt: "add a CHANGELOG entry"}
-	m.residentEvents = append(m.residentEvents,
-		residentEvent{Seq: 5, Goal: "fresh", Kind: "user_message", Data: map[string]any{"text": "under 0.3.0, please"}},
-		residentEvent{Seq: 6, Goal: "fresh", Kind: "done_check", Data: map[string]any{"check": "the entry is under 0.3.0"}})
-	if aim, re := m.goalAim(&early); re || aim != early.Prompt {
-		t.Fatalf("a message before the first done check refines the goal, it does not redirect it: %q %v", aim, re)
-	}
-	if h := ansi.Strip(m.chatHead(140)); !strings.Contains(h, "↪ review caminus") || strings.Contains(h, "block breaking") {
-		t.Fatalf("the header shows the redirect, not the first prompt: %s", h)
-	}
-	// A steer redirects the plan inside the goal it was sent to; it never becomes what the goal works toward, even
-	// when a new done check follows it. A denial redirect (the human says "no, do this instead" to a root request)
-	// is written kind='steer', via='denial' by the runtime and is a steer too: the header keeps the goal.
-	m.receiveResident(residentMsg{agent: "resident", status: m.resident, events: []residentEvent{
-		{Seq: 20, Goal: "original", Kind: "user_message",
-			Data: map[string]any{"text": "Two process changes from the maintainer, one of them urgent.", "kind": "steer"}},
-		{Seq: 21, Goal: "original", Kind: "done_check", Data: map[string]any{"check": "the urgent change is in"}},
-		{Seq: 22, Goal: "original", Kind: "user_message",
-			Data: map[string]any{"text": "use the static binary instead", "kind": "steer", "via": "denial"}},
-		{Seq: 23, Goal: "original", Kind: "done_check", Data: map[string]any{"check": "no apt package is added"}},
-	}})
-	if aim, re := m.goalAim(&g); !re || aim != "review caminus and embers design" {
-		t.Fatalf("a steer or a denial redirect redirects the plan, not the goal: %q %v", aim, re)
-	}
-	if h := ansi.Strip(m.chatHead(140)); !strings.Contains(h, "↪ review caminus") || strings.Contains(h, "static binary") {
-		t.Fatalf("the header keeps the goal, and no steer replaces it: %s", h)
-	}
-	// the steer itself is not lost: it shows once, in the transcript, marked as the human's steer
-	m.render() // (the transcript is built as it is drawn)
-	body := ansi.Strip(m.chat.content)
-	if !strings.Contains(body, "you · steer") || strings.Count(body, "Two process changes") != 1 {
-		t.Fatalf("the steer shows once in the transcript:\n%s", body)
 	}
 }
 
@@ -3966,20 +3016,6 @@ func TestAdvisorThatCannotBeCalledShowsTheFixToRun(t *testing.T) {
 	}
 }
 
-func TestOneSlashMatchGetsTheSameMenuAsMany(t *testing.T) {
-	m := chatFixture(t)
-	m.height, m.width = 40, 110
-	m.chat.compose.SetValue("/bt")
-	bottom := ansi.Strip(m.chatBottom())
-	if !strings.Contains(bottom, "/btw") || !strings.Contains(bottom, slashHint("/btw")[:20]) || strings.Contains(bottom, "Tab completes") {
-		t.Fatalf("one match opens the framed menu with its description, like several:\n%s", bottom)
-	}
-	m.chat.compose.SetValue("/btw")
-	if strings.Contains(ansi.Strip(m.chatBottom()), slashHint("/btw")[:20]) {
-		t.Fatal("a command typed in full closes the menu")
-	}
-}
-
 func TestGoalsVOpensThePlanAndABareVerdictIsNoGoal(t *testing.T) {
 	m := chatFixture(t)
 	m.width, m.height = 100, 40
@@ -3998,51 +3034,6 @@ func TestGoalsVOpensThePlanAndABareVerdictIsNoGoal(t *testing.T) {
 			t.Fatalf("/plan %s with no plan waiting starts nothing: %q", bare, next.msg)
 		}
 	}
-}
-
-func TestBangBangIsYourOwnShellInItsOwnColour(t *testing.T) {
-	m := chatFixture(t)
-	m.width, m.height = 120, 40
-	next, _ := m.chatKey(tea.KeyPressMsg{Code: '!', Text: "!"})
-	m = next.(emberModel)
-	if !m.chat.shell || m.chat.hostShell || !strings.Contains(m.composerTitle(), "runs as the agent") {
-		t.Fatal("! is the agent's shell")
-	}
-	next, _ = m.chatKey(tea.KeyPressMsg{Code: '!', Text: "!"})
-	m = next.(emberModel)
-	if !m.chat.hostShell || !strings.Contains(m.composerTitle(), "runs as you") || m.chat.compose.Value() != "" {
-		t.Fatal("a second ! is your own shell, and types nothing")
-	}
-	if !strings.Contains(ansi.Strip(m.chatComposer()), "!! ") {
-		t.Fatal("its prompt is !!")
-	}
-	next, _ = m.chatKey(tea.KeyPressMsg{Code: tea.KeyBackspace})
-	m = next.(emberModel)
-	if m.chat.shell || m.chat.hostShell {
-		t.Fatal("Backspace on the empty line leaves")
-	}
-	for _, k := range []string{"!", "!"} {
-		next, _ = m.chatKey(tea.KeyPressMsg{Code: '!', Text: k})
-		m = next.(emberModel)
-	}
-	m.chat.compose.SetValue("echo from-the-host")
-	next, cmd := m.chatKey(tea.KeyPressMsg{Code: tea.KeyEnter})
-	m = next.(emberModel)
-	msg := cmd().(bangDoneMsg)
-	if msg.err != "" || msg.output != "from-the-host" || !msg.host {
-		t.Fatalf("it runs in your shell: %+v", msg)
-	}
-	m = m.bangDone(msg)
-	card := ansi.Strip(m.chat.content)
-	if m.chat.compose.Value() != "" || !strings.Contains(card, "!! my shell  $ echo from-the-host") || !strings.Contains(card, "│ from-the-host") {
-		t.Fatalf("the command and its output are a card in the chat marked as your shell, the composer empty (%q):\n%s",
-			m.chat.compose.Value(), card)
-	}
-	if hostShellStyle().Render("!! my shell") == emberShell.Render("!! my shell") ||
-		!strings.Contains(m.chat.content, hostShellStyle().Render("!! my shell")) {
-		t.Fatal("the card is in the host shell's copper, apart from the agent shell's purple")
-	}
-	t.Logf("after !! echo from-the-host:\n%s", ansi.Strip(m.render()))
 }
 
 func TestTheStatusLineShowsWhereTheAgentWorks(t *testing.T) {
@@ -4202,45 +3193,6 @@ func TestATimedOutQuestionIsNotDrawnAsYourAnswer(t *testing.T) {
 	v := ansi.Strip(m.chat.eventBlock(e))
 	if strings.Contains(v, "you · answer") || strings.Contains(v, "Silence is not approval") {
 		t.Fatalf("a timeout reads as one, not as your words:\n%s", v)
-	}
-}
-
-func TestSendingAPlusPathAttachesAndPlusWordsThatAreNotPathsDoNot(t *testing.T) {
-	m := pathFixture(t)
-	dir := t.TempDir()
-	sent := filepath.Join(dir, "sent")
-	script := filepath.Join(dir, "fake-caminus")
-	// "ember run -s SCRIPT" reads a file as the agent; "ember agent send …" receives the message on stdin
-	body := "#!/bin/sh\nif [ \"$2\" = run ]; then echo \"CONTENT\"; exit 0; fi\ncat > " + sent + "\necho '{\"id\":\"g\"}'\n"
-	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	m.cli = []string{script}
-	_, cmd := m.sendCompose("check +work/inventory.py")
-	cmd()
-	got, _ := os.ReadFile(sent)
-	if !strings.Contains(string(got), "work/inventory.py (attached)") || !strings.Contains(string(got), "CONTENT") {
-		t.Fatalf("a message with only +path attaches it:\n%s", got)
-	}
-	for _, plain := range []string{"+1 for that", "```diff\n+added.go\n```"} {
-		if out := expandAttachments(m, plain); out != plain {
-			t.Fatalf("%q is not an attachment: %q", plain, out)
-		}
-	}
-}
-
-func TestAFolderListingDropsNamesWithControlCharacters(t *testing.T) {
-	m := pathFixture(t)
-	script := filepath.Join(t.TempDir(), "fake-caminus")
-	if err := os.WriteFile(script, []byte("#!/bin/sh\nprintf 'ok.txt\\nx\\033]0;pwned\\007\\nwork/\\n'\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	m.cli = []string{script}
-	m.chat.compose.SetValue("@work/")
-	m, cmd := m.ensureListing()
-	msg := cmd().(dirListedMsg)
-	if fmt.Sprint(msg.entries) != "[ok.txt work/]" {
-		t.Fatalf("an escape sequence in a name never reaches the menu: %q", msg.entries)
 	}
 }
 

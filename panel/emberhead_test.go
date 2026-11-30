@@ -853,3 +853,116 @@ func TestWrapRawKeepsTheLineBreaksAndBreaksWhatIsWider(t *testing.T) {
 		t.Fatalf("a width under 1 changed the text instead of leaving it: %q", got)
 	}
 }
+
+// (#358) A paused goal earlier in the list must not shadow the one that is working: the header, the task list
+// and the composer followed the paused goal while the transcript streamed the working one.
+func TestTheHeaderAndTasksFollowTheWorkingGoalNotAPausedOne(t *testing.T) {
+	m := chatFixture(t)
+	m.resident.DaemonAlive = true
+	m.resident.Goals = []residentGoal{
+		{ID: "041c4309aa", State: "paused", Prompt: "the weekly SIM backlog", Steps: 41},
+		{ID: "e0990951bb", State: "working", Prompt: "fix the ember bugs", Steps: 7},
+	}
+	m.goalSel, m.chat.target = 0, "041c4309aa" // as a refresh left it: the paused goal shown
+	m.residentEvents = []residentEvent{
+		{Seq: 5, Goal: "e0990951bb", Kind: "todo", Data: map[string]any{"items": []any{
+			map[string]any{"text": "open the PR", "state": "in_progress"},
+		}}},
+	}
+	m.receiveResident(residentMsg{agent: "resident", status: m.resident, events: []residentEvent{
+		{Seq: 6, Goal: "e0990951bb", Kind: "assistant", Data: map[string]any{"content": "pushing the branch"}},
+	}})
+	if g := m.selectedResidentGoal(); g == nil || g.ID != "e0990951bb" {
+		t.Fatalf("the selection followed %v, want the working goal", g)
+	}
+	if m.chat.target != "e0990951bb" {
+		t.Fatalf("the composer targets %q, want the working goal", m.chat.target)
+	}
+	h := ansi.Strip(m.chatHead(140))
+	if !strings.Contains(h, "fix the ember bugs") || strings.Contains(h, "weekly SIM backlog") {
+		t.Fatalf("the header speaks about the working goal:\n%s", h)
+	}
+	if strings.Contains(h, "paused") {
+		t.Fatalf("the header shows the paused goal's state:\n%s", h)
+	}
+	if p := ansi.Strip(m.sidePanel(40, 8)); !strings.Contains(p, "open the PR") {
+		t.Fatalf("the tasks are the working goal's:\n%s", p)
+	}
+	if title := m.composerTitle(); title != "to goal e0990951" {
+		t.Fatalf("the composer says %q, want the working goal", title)
+	}
+}
+
+// (#358) A goal picked by hand in the overlay stays shown, and the header says it is not the running one, so
+// "paused" never reads as what the agent is doing.
+func TestTheHeaderMarksAGoalPickedByHandAsNotTheRunningOne(t *testing.T) {
+	m := chatFixture(t)
+	m.resident.DaemonAlive = true
+	m.resident.Goals = []residentGoal{
+		{ID: "041c4309aa", State: "paused", Prompt: "the weekly SIM backlog", Steps: 41},
+		{ID: "e0990951bb", State: "working", Prompt: "fix the ember bugs", Steps: 7},
+	}
+	m.chat.pickedGoal = "041c4309aa" // chosen in the Goals overlay: a refresh does not move off it
+	m.goalSel = 0
+	m.receiveResident(residentMsg{agent: "resident", status: m.resident, events: []residentEvent{
+		{Seq: 6, Goal: "e0990951bb", Kind: "assistant", Data: map[string]any{"content": "pushing the branch"}},
+	}})
+	if g := m.selectedResidentGoal(); g == nil || g.ID != "041c4309aa" {
+		t.Fatalf("a goal picked by hand moved to %v", g)
+	}
+	h := ansi.Strip(m.chatHead(140))
+	if !strings.Contains(h, "viewing paused") || !strings.Contains(h, "e0990951 working") {
+		t.Fatalf("the header marks the picked goal as not the running one:\n%s", h)
+	}
+}
+
+func TestHeaderShowsWhatAReAimedGoalWorksTowardNow(t *testing.T) {
+	m := chatFixture(t)
+	m.width, m.height = 140, 30
+	g := residentGoal{ID: "original", State: "completed", Prompt: "design a very simple block breaking game in javascript"}
+	m.resident.Goals = []residentGoal{g}
+	m.residentEvents = []residentEvent{
+		{Seq: 2, Goal: "original", Kind: "done_check", Data: map[string]any{"check": "a block breaker at index.html"}},
+		{Seq: 3, Goal: "original", Kind: "user_message", Data: map[string]any{"text": "review caminus and embers design", "kind": "nudge"}},
+	}
+	if aim, re := m.goalAim(&g); re || aim != g.Prompt {
+		t.Fatalf("a message without a new done check does not re-aim the goal: %q %v", aim, re)
+	}
+	m.residentEvents = append(m.residentEvents, residentEvent{Seq: 4, Goal: "original", Kind: "done_check", Data: map[string]any{"check": "a design review is filed"}})
+	if aim, re := m.goalAim(&g); !re || aim != "review caminus and embers design" {
+		t.Fatalf("a message followed by a new done check is what the goal works toward: %q %v", aim, re)
+	}
+	early := residentGoal{ID: "fresh", Prompt: "add a CHANGELOG entry"}
+	m.residentEvents = append(m.residentEvents,
+		residentEvent{Seq: 5, Goal: "fresh", Kind: "user_message", Data: map[string]any{"text": "under 0.3.0, please"}},
+		residentEvent{Seq: 6, Goal: "fresh", Kind: "done_check", Data: map[string]any{"check": "the entry is under 0.3.0"}})
+	if aim, re := m.goalAim(&early); re || aim != early.Prompt {
+		t.Fatalf("a message before the first done check refines the goal, it does not redirect it: %q %v", aim, re)
+	}
+	if h := ansi.Strip(m.chatHead(140)); !strings.Contains(h, "↪ review caminus") || strings.Contains(h, "block breaking") {
+		t.Fatalf("the header shows the redirect, not the first prompt: %s", h)
+	}
+	// A steer redirects the plan inside the goal it was sent to; it never becomes what the goal works toward, even
+	// when a new done check follows it. A denial redirect (the human says "no, do this instead" to a root request)
+	// is written kind='steer', via='denial' by the runtime and is a steer too: the header keeps the goal.
+	m.receiveResident(residentMsg{agent: "resident", status: m.resident, events: []residentEvent{
+		{Seq: 20, Goal: "original", Kind: "user_message",
+			Data: map[string]any{"text": "Two process changes from the maintainer, one of them urgent.", "kind": "steer"}},
+		{Seq: 21, Goal: "original", Kind: "done_check", Data: map[string]any{"check": "the urgent change is in"}},
+		{Seq: 22, Goal: "original", Kind: "user_message",
+			Data: map[string]any{"text": "use the static binary instead", "kind": "steer", "via": "denial"}},
+		{Seq: 23, Goal: "original", Kind: "done_check", Data: map[string]any{"check": "no apt package is added"}},
+	}})
+	if aim, re := m.goalAim(&g); !re || aim != "review caminus and embers design" {
+		t.Fatalf("a steer or a denial redirect redirects the plan, not the goal: %q %v", aim, re)
+	}
+	if h := ansi.Strip(m.chatHead(140)); !strings.Contains(h, "↪ review caminus") || strings.Contains(h, "static binary") {
+		t.Fatalf("the header keeps the goal, and no steer replaces it: %s", h)
+	}
+	// the steer itself is not lost: it shows once, in the transcript, marked as the human's steer
+	m.render() // (the transcript is built as it is drawn)
+	body := ansi.Strip(m.chat.content)
+	if !strings.Contains(body, "you · steer") || strings.Count(body, "Two process changes") != 1 {
+		t.Fatalf("the steer shows once in the transcript:\n%s", body)
+	}
+}

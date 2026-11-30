@@ -26,10 +26,37 @@ import (
 	"syscall"
 	"time"
 
+	"charm.land/bubbles/v2/textarea"
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
 )
+
+// composeBox is the compose box: the draft, shell mode and its queued outputs, history recall and search, and the
+// slash and path menus over the draft.
+type composeBox struct {
+	shell                 bool // shell mode: "!" on an empty draft; Enter runs the line as the agent
+	compose               textarea.Model
+	hostShell             bool          // shell mode runs in your own shell on this machine (!!), not the agent's
+	shellQueue            []queuedShell // the ! / !! outputs that go with your next message, in order (bangDone)
+	clearedDraft          string        // the draft Ctrl+C / Ctrl+U cleared: the next Up brings it back first
+	menuClosed            string        // the draft Esc closed the / or path menu on (it stays shut until it changes)
+	chordAt               time.Time     // Ctrl+X pressed: Ctrl+E within 2 s opens $EDITOR
+	histQuery             string        // Ctrl+R: the draft it searches for
+	histIdx               int           // Ctrl+R: how far back it is
+	slashIdx              int
+	slashSel              int    // the slash menu's highlighted row
+	recallIdx             int    // Up/Down history: 1 = your newest sent message; 0 = not recalling
+	recallText            string // what the recall put in the draft (an edit ends the recall)
+	slashFor              string // the draft slashSel belongs to (a new draft starts at the top)
+	slashToken, slashText string
+	pathIdx               int
+	dirs                  map[string][]string // the agent's folders listed for @ / + completion
+	dirsPending           map[string]bool
+	pathPrefix, pathPick  string
+	pathSel               int    // the path suggestions' highlighted row (arrows)
+	pathSelFor            string // the token pathSel belongs to (a new token starts at its pick)
+}
 
 type editorDoneMsg struct {
 	text string
@@ -661,4 +688,837 @@ func isDraft(agent, text string) bool {
 		}
 	}
 	return false
+}
+
+type residentComposeResult struct {
+	agent, id, err string
+	note           string // the resident's remark on delivery (a stopped agent: it starts the goal at /start)
+	epoch          uint64
+	shells         []int // the queued shell outputs that went with the message, by id (delivered: they leave the queue)
+}
+
+// promptMark is the composer's prompt: the glyph on the first line, nothing on the lines under it (the editor pads
+// them to the same width, so the text stays in one column).
+func promptMark(info textarea.PromptInfo) string {
+	if info.LineNumber == 0 {
+		return g.user + " "
+	}
+	return ""
+}
+
+// shellMark is the prompt in shell mode.
+func shellMark(info textarea.PromptInfo) string {
+	if info.LineNumber == 0 {
+		return "! "
+	}
+	return ""
+}
+
+// hostShellMark is the host shell's prompt: "!!", run as you on this machine.
+func hostShellMark(info textarea.PromptInfo) string {
+	if info.LineNumber == 0 {
+		return "!! "
+	}
+	return ""
+}
+
+// setShell switches shell mode: the prompt, its colour and the placeholder say which mode the draft is in.
+func (m *emberModel) setShell(on bool) {
+	m.chat.shell = on
+	if !on {
+		m.chat.hostShell = false
+	}
+	if on && m.chat.hostShell {
+		m.chat.compose.SetPromptFunc(3, hostShellMark)
+	} else if on {
+		m.chat.compose.SetPromptFunc(2, shellMark)
+	} else {
+		m.chat.compose.SetPromptFunc(2, promptMark)
+	}
+	m.chatStyles()
+	m.chat.compose.Placeholder = m.composerHint()
+}
+
+// chatComposer is where the human types: the shell's composer box (shell.go), its top border saying which goal the
+// draft goes to, the editor's one prompt mark on the first line, and a dim hint that says what Enter does now. The
+// Tab completion hint rides above the draft, inside the same box.
+func (m emberModel) chatComposer() string {
+	if m.chat.question != nil && m.chat.questionArmed {
+		return m.questionBox()
+	}
+	input := m.chat.compose.View()
+	if (m.mode == "" || m.mode == "normal") && !m.chat.sending {
+		value := strings.TrimRight(m.chat.compose.Value(), " ")
+		if m.slashMenuOpen() {
+			// the slash menu is its own box above the composer (slashMenu); a terminal too short for it gets the
+			// names on one line inside the composer instead
+			if m.slashMenu(max(18, m.width-2)) == "" {
+				lines := slashMatches(value)
+				if len(lines) > 4 {
+					lines = lines[:4]
+				}
+				input = emberDim.Render(emberClip("Tab completes · "+strings.Join(lines, "  "), max(18, m.width-6))) + "\n" + input
+			}
+		} else if token, ok := pathToken(value); ok && m.pathMenu(max(18, m.width-2)) == "" {
+			// The path so far is rendered in the inline-code role, then what Tab
+			// can offer: directories in the navigation accent, files resting, and
+			// the absence of any match in the failure color so a typo shows itself.
+			hint := emberDim.Render("Tab completes · ") + emberCode.Render(token) // (it overwrote the draft, so it drew twice)
+			if matches := m.pathMatches(token); len(matches) > 0 {
+				lines := matches
+				if len(lines) > 4 {
+					lines = lines[:4]
+				}
+				for i, l := range lines {
+					style := emberDim
+					if strings.HasSuffix(l, "/") {
+						style = emberTitle
+					}
+					if l == m.chat.pathPick && m.chat.pathIdx > 1 {
+						style = emberSel
+					}
+					lines[i] = style.Render(l)
+				}
+				hint += emberDim.Render(" · " + strings.Join(lines, "  "))
+			} else if _, abs, _ := m.pathDir(token); m.chat.dirs[abs] == nil && m.chat.dirsPending[abs] {
+				hint += emberDim.Render(" listing the agent's folder…")
+			} else {
+				hint += emberCtxHot.Render(" no match")
+			}
+			input = emberClip(hint, max(18, m.width-6)) + "\n" + input
+		}
+	}
+	box := composerBox(input, m.composerTitle(), max(18, m.width-2))
+	if m.chat.shell {
+		edge, st := cPurple, emberShell
+		if m.chat.hostShell { // your own shell, not the agent's: its own colour, so the two never look alike
+			edge, st = cOrange, hostShellStyle()
+		}
+		box = borderTitle(emberBorder.BorderForeground(edge).Padding(0, 1).Width(max(18, m.width-2)).Render(input),
+			m.composerTitle(), st)
+	}
+	// a message (delivered, queued, an error) sits on the frame for a few seconds instead of a line of its own under
+	// the status line, which appeared and went with every message
+	if m.noticeShown() == "" || m.noticeLong() {
+		return box // expired, or too long for the frame: it is drawn whole above the composer (chatBottom)
+	}
+	return borderNote(box, terminalText(m.msg, false), emberDim)
+}
+
+// composerTitle is what the composer's top border says: which goal a message goes to, or that it starts a new one.
+// The old label's other facts (sending, a waiting question, browsing) keep their place there, shortened to a title.
+func (m emberModel) composerTitle() string {
+	title := "new goal"
+	switch {
+	case m.chat.hostShell:
+		title = "host shell · runs as you, on this machine"
+	case m.chat.shell:
+		title = "shell · runs as the agent"
+	case m.chat.sending:
+		title = "sending…"
+	case m.chat.question != nil:
+		title = "question waiting · F2 answers"
+	case !m.chat.newGoal:
+		title = "to goal " + shortGoal(m.chat.target)
+		if g := m.selectedResidentGoal(); g != nil && g.ID == m.chat.target && g.State == "completed" {
+			title = "continue goal " + shortGoal(m.chat.target)
+		}
+	}
+	if n := len(m.chat.shellQueue); n > 0 && !m.chat.shell { // (/steer goes without them: residentAction, not sendCompose)
+		title += " · +" + plural(n, "shell output", "shell outputs") + " attached to your next message (not /steer)"
+	}
+	return title
+}
+
+// composerHint is the composer's placeholder: what Enter does with the draft now.
+func (m emberModel) composerHint() string {
+	if m.chat.hostShell {
+		return "a command, run as you in your own shell · Enter runs it · Backspace leaves"
+	}
+	if m.chat.shell {
+		return "a command, run in the agent's account · ! again: your own shell · Enter runs it · Backspace leaves"
+	}
+	if m.chat.newGoal {
+		return "type a goal · Enter starts it · ! for shell mode · /help"
+	}
+	return "message the agent · Enter nudges · /steer redirects · ! for shell mode"
+}
+
+// recall is the shell's Up / Down history over what you sent (pastPrompts, newest first): Up on an empty draft brings
+// back your last message, Up again goes further back, Down comes forward and past the newest leaves the draft empty.
+// An edited draft is yours: the arrows then move the cursor. The first Up on an empty draft still pulls back a newest
+// message the agent has not read yet (unsendLast); with none waiting it recalls.
+func (m emberModel) recall(k string) (emberModel, bool) { return m.recallStep(k, false) }
+
+// recallStep is recall; asked says the resident already answered that nothing is waiting to pull back.
+func (m emberModel) recallStep(k string, asked bool) (emberModel, bool) {
+	value := m.chat.compose.Value()
+	recalling := m.chat.recallIdx > 0 && value == m.chat.recallText
+	if !recalling && k == "up" && strings.TrimSpace(value) == "" && m.chat.clearedDraft != "" {
+		// a draft Ctrl+C or Ctrl+U just cleared comes back first: Up went to the resident and pulled back (withdrew) a
+		// sent message instead, and the draft was gone
+		m.chat.compose.SetValue(m.chat.clearedDraft)
+		m.chat.clearedDraft = ""
+		m.msg = "your draft is back"
+		return m, true
+	}
+	if !recalling {
+		m.chat.recallIdx = 0
+		if k == "down" || strings.TrimSpace(value) != "" {
+			return m, false
+		}
+		if k == "up" && !asked && !m.chat.newGoal && m.chat.target != "" {
+			// the resident knows whether your newest message is still unread: ask it to pull that back first; with
+			// nothing waiting its answer recalls instead (unsendMsg)
+			return m, false
+		}
+	}
+	past := m.pastPrompts()
+	i := m.chat.recallIdx
+	if k == "up" {
+		i++
+	} else {
+		i--
+	}
+	switch {
+	case i < 1:
+		m.chat.compose.SetValue("")
+		m.chat.recallIdx, m.chat.recallText = 0, ""
+		m.msg = ""
+	case i > len(past):
+		if len(past) == 0 {
+			m.msg = "nothing sent yet"
+		}
+		return m, true
+	default:
+		m.chat.compose.SetValue(past[i-1])
+		m.chat.compose.CursorEnd()
+		m.chat.recallIdx, m.chat.recallText = i, past[i-1]
+		what := "sent message"
+		if isDraft(m.agentName, past[i-1]) { // a draft Ctrl+C or Ctrl+U cleared was never sent
+			what = "your draft"
+		}
+		m.msg = fmt.Sprintf("%s %d of %d · ↑ older · ↓ newer · edit or Enter to send", what, i, len(past))
+	}
+	m.syncChat()
+	return m, true
+}
+
+// slashMenuRows is how many commands the slash menu shows at once.
+const slashMenuRows = 10
+
+// slashMenuOpen: the draft is a command still being typed (a "/" token with more than one way to go on).
+func (m emberModel) slashMenuOpen() bool {
+	if !(m.mode == "" || m.mode == "normal") || m.chat.sending || !m.chat.compose.Focused() || m.chat.picker || m.menuDismissed() {
+		return false
+	}
+	value := strings.TrimRight(m.chat.compose.Value(), " ")
+	matches := slashMatches(value)
+	return len(matches) > 0 && !(len(matches) == 1 && matches[0] == value)
+}
+
+// slashPick is the highlighted command for the current draft.
+func (m emberModel) slashPick() (string, []string, int) {
+	value := strings.TrimRight(m.chat.compose.Value(), " ")
+	matches := slashMatches(value)
+	if len(matches) == 0 {
+		return "", nil, 0
+	}
+	sel := 0
+	if m.chat.slashFor == value {
+		sel = ((m.chat.slashSel % len(matches)) + len(matches)) % len(matches)
+	}
+	return matches[sel], matches, sel
+}
+
+// slashHint is a command's one-line description.
+func slashHint(name string) string {
+	for _, c := range slashCommands {
+		if c.name == name {
+			return c.hint
+		}
+	}
+	return "custom command"
+}
+
+// slashMenu: the commands the draft can become, as a framed list above the composer: the name bold in a fixed
+// column, what it does dim beside it, the highlighted row in the accent, a scrollbar when the list is longer than
+// the box. Up / Down move, Tab or Enter takes the highlighted one.
+func (m emberModel) slashMenu(w int) string {
+	if !m.slashMenuOpen() {
+		return ""
+	}
+	_, matches, sel := m.slashPick()
+	return m.completionMenu(matches, slashHint, sel, w)
+}
+
+// pathMenu: the @path completions in the same framed list as the commands, folders marked as such; the highlight
+// follows Tab's cycle.
+func (m emberModel) pathMenu(w int) string {
+	if !(m.mode == "" || m.mode == "normal") || m.chat.sending || !m.chat.compose.Focused() || m.chat.picker || m.slashMenuOpen() ||
+		m.menuDismissed() {
+		return ""
+	}
+	token, ok := pathToken(strings.TrimRight(m.chat.compose.Value(), " "))
+	if !ok {
+		return ""
+	}
+	matches := m.pathMatches(token)
+	if len(matches) == 0 {
+		return ""
+	}
+	sel := m.pathSelected(token, matches)
+	hint := func(p string) string {
+		if strings.HasSuffix(p, "/") {
+			return "folder"
+		}
+		return "file"
+	}
+	return m.completionMenu(matches, hint, sel, w)
+}
+
+// completionMenu draws the list both completions share: one match or many, the same box.
+func (m emberModel) completionMenu(matches []string, hintOf func(string) string, sel, w int) string {
+	// the box takes at most a third of the terminal; on a terminal too small for two rows it stays shut (Tab still
+	// cycles the names, and the composer names them on one line)
+	if max(0, (m.height-12)/2) < 2 || len(matches) == 0 {
+		return ""
+	}
+	rows := min(slashMenuRows, len(matches), (m.height-12)/2) // (three rows at 80x24 while five above stayed empty)
+	top := 0
+	if sel >= rows {
+		top = sel - rows + 1
+	}
+	nameW := 0
+	for _, n := range matches {
+		nameW = max(nameW, ansi.StringWidth(n))
+	}
+	nameW = min(nameW+4, 26)
+	inner := w - 4 // the border, and one space each side of the text
+	scroll := len(matches) > rows
+	textW := inner
+	if scroll {
+		textW = inner - 2
+	}
+	thumbAt, thumbLen := 0, rows
+	if scroll {
+		thumbLen = max(1, rows*rows/len(matches))
+		thumbAt = (rows - thumbLen) * top / max(1, len(matches)-rows)
+	}
+	var lines []string
+	for i := 0; i < rows; i++ {
+		n := matches[top+i]
+		name := lipgloss.NewStyle().Foreground(cText).Bold(true)
+		desc := emberDim
+		if top+i == sel {
+			name = lipgloss.NewStyle().Foreground(cAccent).Bold(true)
+			desc = lipgloss.NewStyle().Foreground(cText)
+		}
+		line := name.Render(n) + strings.Repeat(" ", max(1, nameW-ansi.StringWidth(n))) +
+			desc.Render(emberClip(hintOf(n), max(1, textW-nameW)))
+		line = emberClip(line, textW)
+		line += strings.Repeat(" ", max(0, textW-ansi.StringWidth(line)))
+		if scroll {
+			bar := emberDim.Render("│")
+			if i >= thumbAt && i < thumbAt+thumbLen {
+				bar = lipgloss.NewStyle().Foreground(cAccent).Render("┃")
+			}
+			line += " " + bar
+		}
+		lines = append(lines, " "+line+" ")
+	}
+	return emberBorder.Render(strings.Join(lines, "\n"))
+}
+
+// slashMenuKey moves the menu's highlight or takes the highlighted command; false when the key is not the menu's.
+func (m emberModel) slashMenuKey(k string) (emberModel, bool) {
+	if !m.slashMenuOpen() {
+		return m, false
+	}
+	value := strings.TrimRight(m.chat.compose.Value(), " ")
+	pick, matches, sel := m.slashPick()
+	switch k {
+	case "up", "down":
+		d := 1
+		if k == "up" {
+			d = -1
+		}
+		m.chat.slashFor, m.chat.slashSel = value, (sel+d+len(matches))%len(matches)
+		return m, true
+	case "tab", "enter":
+		if k == "enter" && slices.Contains(matches, value) && pick == value {
+			return m, false // a complete command runs
+		}
+		m.chat.compose.SetValue(pick + " ")
+		m.chat.compose.CursorEnd()
+		m.chat.slashFor, m.chat.slashSel = "", 0
+		return m, true
+	}
+	return m, false
+}
+
+func (m emberModel) chatDraftKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
+	if next, cmd, ok := m.composerKey(msg); ok {
+		return next, cmd
+	}
+	k := msg.String()
+	switch k {
+	case "ctrl+c":
+		// an unsent draft is not thrown away with the window: the first Ctrl+C clears it (Up brings it back), the
+		// second quits
+		if d := m.chat.compose.Value(); strings.TrimSpace(d) != "" && time.Since(m.chat.quitArmed) > 2*time.Second {
+			saveTyped(m.agentName, d)
+			markDraft(m.agentName, d)
+			m.chat.clearedDraft = d
+			m.chat.compose.Reset()
+			m.chat.quitArmed = time.Now()
+			m.msg = "draft cleared (Up brings it back) · Ctrl+C again quits"
+			return m, nil
+		}
+		return m, tea.Quit
+	case "ctrl+p":
+		m.chat.picker, m.chat.pickerSel, m.chat.pickerRestore = true, 0, false
+		m.chat.compose.Blur()
+		return m, residentSessions(m)
+	case "ctrl+g":
+		m.chat.goals, m.chat.goalsSel, m.chat.goalsDetail = true, 0, false
+		m.chat.compose.Blur()
+		return m, nil
+	case "tab", "shift+tab":
+		if next, done := m.slashMenuKey("tab"); done && k == "tab" {
+			next.syncChat()
+			return next, nil
+		}
+		if next, done := m.cycleSlash(); done {
+			return next, nil
+		}
+		if next, done := m.cyclePath(); done {
+			return next, nil
+		}
+		if k == "tab" { // no completion under way: a waiting request comes back where you type (the draft is kept)
+			if next, ok := m.reopenPrompt(); ok {
+				return next, nil
+			}
+		}
+		if k == "shift+tab" { // no completion under way: Shift+Tab opens the session switcher (Ctrl+P does too)
+			m.chat.picker, m.chat.pickerSel, m.chat.pickerRestore = true, 0, false
+			m.chat.compose.Blur()
+			return m, residentSessions(m)
+		}
+		return m, nil // the chat is the only screen: Tab completes and does nothing else
+	case "pgup":
+		// an expanded goal taller than its half of the screen scrolls first; one that fits does not take the key
+		if m.headShown() && m.scrollHead(-m.headRows()) {
+			return m, nil
+		}
+		if m.liveBoxShown() {
+			m.scrollLive(-m.liveHeight())
+			return m, nil
+		}
+		m.chat.transcript.PageUp()
+		return m, nil
+	case "pgdown":
+		if m.headShown() && m.scrollHead(m.headRows()) {
+			return m, nil
+		}
+		if m.liveBoxShown() {
+			m.scrollLive(m.liveHeight())
+			return m, nil
+		}
+		m.chat.transcript.PageDown()
+		return m, nil
+	case "ctrl+u":
+		// the whole draft (the editor's Ctrl+U cleared one line of a many-line draft: a command's output stayed, and
+		// the next !cmd was sent with it as a message)
+		if strings.Contains(m.chat.compose.Value(), "\n") {
+			saveTyped(m.agentName, m.chat.compose.Value())
+			markDraft(m.agentName, m.chat.compose.Value())
+			m.chat.clearedDraft = m.chat.compose.Value()
+			m.chat.compose.Reset()
+			m.msg = "draft cleared (Up brings it back)"
+			return m, nil
+		}
+	case "home", "end":
+		if m.chat.compose.Value() != "" {
+			break // (in a draft, Home and End move the cursor)
+		}
+		if k == "home" {
+			m.chat.transcript.GotoTop()
+		} else {
+			m.chat.transcript.GotoBottom()
+			m.chat.live.hold = false
+		}
+		return m, nil
+	case "ctrl+l", "ctrl+end":
+		m.chat.transcript.GotoBottom()
+		m.chat.live.hold = false // follow the live tail again too
+		return m, nil
+	case "ctrl+t":
+		// Hold the live window where it is while the reply keeps arriving.
+		m.chat.live.hold = !m.chat.live.hold && m.liveBoxShown() // (a wide terminal has no box to hold)
+		if !m.chat.live.hold {
+			m.chat.live.top = 0 // following recomputes the tail from the body length
+		}
+		return m, nil
+	case "alt+up":
+		m.scrollLive(-3)
+		return m, nil
+	case "alt+down":
+		m.scrollLive(3)
+		return m, nil
+	case "alt+g":
+		return m.toggleHead()
+	case "esc":
+		if m.headShown() { // the goal opened under the title closes first: it was the last thing opened
+			m.collapseHead()
+			return m, nil
+		}
+		if m.chat.shell && m.chat.compose.Value() == "" { // out of shell mode
+			m.setShell(false)
+			return m, nil
+		}
+		if !m.menuDismissed() && (m.slashMenuOpen() || m.pathMenu(m.width) != "") {
+			m.chat.menuClosed = m.chat.compose.Value() // the menu closes; the text stays (typing opens it again)
+			return m, nil
+		}
+		// Esc while the agent waits on a reply interrupts that turn only; the next message steers. Not only once text
+		// streams: a long prompt read or a paid model's thinking shows nothing for a while, and the call (and the
+		// server's work on it) is just as live then. The resident queues it only while a call is out. Leaving
+		// "new goal" mode comes first: the call is now live for its whole length, and that Esc means "back".
+		if m.chat.forceNew && m.chat.prevTarget != "" { // out of "new goal", back to the goal you were talking to
+			m.chat.target, m.chat.newGoal, m.chat.forceNew = m.chat.prevTarget, false, false
+			m.chat.prevTarget = ""
+			m.msg = "back to goal " + shortGoal(m.chat.target)
+			return m, nil
+		}
+		if goal := m.interruptibleGoal(); goal != "" {
+			m.msg = "interrupting the turn…" // (Esc is the stop key: the ! outputs waiting stay, for the message after it)
+			return m, interruptTurn(m, goal)
+		}
+		// with nothing running, Esc on an empty composer drops the ! outputs waiting to go with your next message; not
+		// while a message is on its way (it carries them: "dropped" would be untrue)
+		if len(m.chat.shellQueue) > 0 && strings.TrimSpace(m.chat.compose.Value()) == "" && !m.chat.sending {
+			m.msg = plural(len(m.chat.shellQueue), "shell output", "shell outputs") +
+				" dropped: not sent with your next message (the cards stay; while the agent works, Esc interrupts first)"
+			m.chat.shellQueue = nil
+			return m, nil
+		}
+		return m, nil // (idle, Esc does nothing else: PgUp/PgDn and the wheel scroll)
+	case "up", "down":
+		if next, done := m.slashMenuKey(k); done {
+			return next, nil
+		}
+		if next, done := m.pathMenuKey(k); done {
+			return next, nil
+		}
+		if next, done := m.recall(k); done {
+			return next, nil
+		}
+		if k == "down" {
+			break
+		}
+		if strings.TrimSpace(m.chat.compose.Value()) == "" && !m.chat.newGoal && m.chat.target != "" {
+			// ↑ on an empty composer pulls back your newest message the agent has not read yet
+			return m, unsendLast(m, m.chat.target)
+		}
+	case "ctrl+n":
+		if !m.chat.sending {
+			// the draft stays (it becomes the new goal's text); Esc goes back to the goal you were talking to
+			if m.chat.target != "" {
+				m.chat.prevTarget = m.chat.target
+			}
+			m.chat.newGoal = true
+			m.chat.forceNew = true
+			m.chat.target = ""
+			m.msg = "new goal · Esc goes back"
+			return m, m.chat.compose.Focus()
+		}
+		return m, nil
+	}
+	if !m.chat.compose.Focused() {
+		// (no browse mode any more: a composer left unfocused takes the key back to typing)
+		return m, m.chat.compose.Focus()
+	}
+	if m.chat.sending {
+		return m, nil
+	}
+	// Shell mode, as in Claude Code: "!" on an empty draft switches the composer to commands run in the agent's
+	// account (its files, its rights: what it sees), shown by a "!" prompt; Backspace on an empty line or Esc leaves.
+	if k == "!" && m.chat.compose.Value() == "" && !m.chat.shell {
+		m.setShell(true)
+		return m, nil
+	}
+	// "!" again on the empty agent shell: the host shell, your own account on this machine (!! as in a terminal)
+	if k == "!" && m.chat.compose.Value() == "" && m.chat.shell && !m.chat.hostShell {
+		m.chat.hostShell = true
+		m.setShell(true)
+		return m, nil
+	}
+	if m.chat.shell && m.chat.compose.Value() == "" && (k == "backspace" || k == "esc") {
+		m.setShell(false)
+		return m, nil
+	}
+	if m.chat.shell && k == "enter" {
+		cmd := strings.TrimSpace(m.chat.compose.Value())
+		if cmd == "" {
+			return m, nil
+		}
+		host := m.chat.hostShell
+		saveTyped(m.agentName, map[bool]string{true: "!!", false: "!"}[host]+cmd) // (Up brings the command back)
+		m.chat.compose.Reset()
+		m.setShell(false)
+		if host {
+			m.msg = "running in your shell…"
+			return m, runHostBang(m, cmd)
+		}
+		m.msg = "running in the agent's account…"
+		return m, runBang(m, cmd)
+	}
+	switch k {
+	case "enter":
+		if next, done := m.slashMenuKey("enter"); done {
+			next.syncChat()
+			return next, nil
+		}
+		if next, done := m.pathMenuKey("enter"); done {
+			return next, nil
+		}
+		return m.submitCompose()
+	case "alt+enter", "shift+enter":
+		m.chat.compose.InsertString("\n")
+		return m, nil
+	}
+	return m.chatUpdate(msg)
+}
+
+func (m emberModel) submitCompose() (tea.Model, tea.Cmd) {
+	text := m.chat.compose.Value()
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" || m.chat.sending {
+		return m, nil
+	}
+	// A leading // sends the rest as a message, so a goal about /etc or /tmp is not taken for a command.
+	if strings.HasPrefix(trimmed, "//") {
+		saveTyped(m.agentName, trimmed) // (history gives back what you typed, // included)
+		unmarkDraft(m.agentName, trimmed)
+		m.chat.clearedDraft = ""
+		return m.sendCompose(strings.TrimPrefix(trimmed, "/"))
+	}
+	if strings.HasPrefix(trimmed, "/") {
+		return m.chatSlash(trimmed)
+	}
+	if strings.HasPrefix(trimmed, "!!") && len(strings.TrimSpace(trimmed[2:])) > 0 {
+		// your own shell, as typed in !! mode (a recalled !!cmd ran in the agent's account with a stray !)
+		saveTyped(m.agentName, trimmed)
+		m.chat.compose.Reset() // (the command and its output go to the chat: bangDone)
+		m.msg = "running in your shell…"
+		return m, runHostBang(m, strings.TrimSpace(trimmed[2:]))
+	}
+	if strings.HasPrefix(trimmed, "!") && len(trimmed) > 1 {
+		saveTyped(m.agentName, trimmed)
+		m.chat.compose.Reset()
+		m.msg = "running in the agent's account…"
+		return m, runBang(m, strings.TrimSpace(trimmed[1:]))
+	}
+	saveTyped(m.agentName, text)
+	unmarkDraft(m.agentName, text) // (a cleared draft sent later is a sent message)
+	m.chat.clearedDraft = ""       // (Up after a send is the history again, newest first: an old cleared draft came first)
+	return m.sendCompose(text)
+}
+
+func (m emberModel) sendCompose(text string) (tea.Model, tea.Cmd) {
+	args := []string{"send", m.agentName, "--stdin", "--json"}
+	if !m.chat.newGoal {
+		args = append(args, "--goal-id", m.chat.target, "--continue")
+	}
+	name, epoch := m.agentName, m.residentEpoch
+	shells := slices.Clone(m.chat.shellQueue) // the ! outputs since the last message go with this one, after your words
+	m.chat.sending = true
+	return m, func() tea.Msg {
+		if strings.ContainsAny(text, "@+") { // (it checked only "@": a message with only +path attached nothing)
+			var problems []string
+			text, problems = expandAttachmentsChecked(m, text) // +path: the file, read as the agent, goes with the message
+			if len(problems) > 0 {                             // nothing is sent; the draft stays to fix
+				return residentComposeResult{agent: name, epoch: epoch, err: "not sent: " + strings.Join(problems, " · ")}
+			}
+		}
+		if len(shells) > 0 { // (after the +path expansion: a path in a command's output is not attached)
+			text = strings.TrimRight(text, "\n")
+			for _, q := range shells {
+				text += "\n\n" + q.text
+			}
+		}
+		out, err := runResident(residentCommand(m, args, text))
+		if err != nil {
+			return residentComposeResult{agent: name, epoch: epoch, err: strings.TrimSpace(string(out)) + ": " + err.Error()}
+		}
+		var reply struct {
+			ID   string `json:"id"`
+			Note string `json:"note"`
+		}
+		if err = json.Unmarshal(out, &reply); err != nil || reply.ID == "" {
+			return residentComposeResult{agent: name, epoch: epoch, err: "Unrecognized delivery response; draft retained. Inspect /goals before retrying."}
+		}
+		var ids []int
+		for _, q := range shells {
+			ids = append(ids, q.id)
+		}
+		return residentComposeResult{agent: name, epoch: epoch, id: reply.ID, note: reply.Note, shells: ids}
+	}
+}
+
+func (m emberModel) finishCompose(msg residentComposeResult) (tea.Model, tea.Cmd) {
+	if msg.agent != m.agentName || msg.epoch != m.residentEpoch {
+		return m, nil
+	}
+	m.chat.sending = false
+	if msg.err != "" {
+		m.msg = msg.err
+		return m, nil
+	}
+	m.chat.compose.Reset()
+	m.chat.shellQueue = slices.DeleteFunc(m.chat.shellQueue, func(q queuedShell) bool { // (a run while it was sent waits)
+		return slices.Contains(msg.shells, q.id)
+	})
+	m.chat.forceNew = false
+	m.chat.target, m.chat.selectID, m.chat.newGoal = msg.id, msg.id, false
+	m.msg = "Delivered to goal " + shortGoal(msg.id)
+	if msg.note != "" {
+		m.msg += " · " + residentText(msg.note)
+	}
+	m.chat.transcript.GotoBottom()
+	return m, residentRefresh(m)
+}
+
+// slashMatches returns the commands whose name the draft token still prefixes.
+// An exact command stays listed so repeated Tab can cycle across the longer
+// names sharing its prefix; arguments or a multiline draft get nothing.
+func slashMatches(draft string) []string {
+	if draft == "" || !strings.HasPrefix(draft, "/") {
+		return nil
+	}
+	if strings.ContainsAny(draft, " \n") {
+		return nil
+	}
+	var out []string
+	for _, c := range slashCommands {
+		if strings.HasPrefix(c.name, draft) {
+			out = append(out, c.name)
+		}
+	}
+	for _, n := range customNames() {
+		if strings.HasPrefix(n, draft) {
+			out = append(out, n)
+		}
+	}
+	slices.Sort(out) // the menu reads A to Z
+	return slices.Compact(out)
+}
+
+// cyclePath completes the trailing path token on Tab. The first Tab takes the
+// best match; later Tabs cycle the rest of that list; taking a directory puts
+// its separator on the draft, so the next Tab walks into it. A token that
+// already names exactly one thing leaves Tab free. picks state (pathPrefix,
+// pathPick, pathIdx) survives only while the token is untouched.
+func (m emberModel) cyclePath() (tea.Model, bool) {
+	value := m.chat.compose.Value()
+	token, ok := pathToken(value)
+	if !ok {
+		return m, false
+	}
+	prefix, idx := token, 0
+	switch {
+	case token == m.chat.pathPick && strings.HasSuffix(token, "/"):
+		prefix, idx = token, 0
+		m.chat.pathIdx = 0
+	case token == m.chat.pathPrefix || token == m.chat.pathPick:
+		// pathIdx already points at the next pick of the running cycle.
+		prefix, idx = m.chat.pathPrefix, m.chat.pathIdx
+	}
+	matches := m.pathMatches(prefix)
+	if len(matches) == 0 {
+		return m, false
+	}
+	if len(matches) == 1 && matches[0] == token {
+		return m, false
+	}
+	pick := matches[idx%len(matches)]
+	m.chat.pathIdx = idx + 1
+	m.chat.pathPrefix = prefix
+	m.chat.pathPick = pick
+	m.chat.compose.SetValue(value[:len(value)-len(token)] + pick)
+	return m, true
+}
+
+// cycleSlash completes the draft to the next matching command on Tab without
+// altering what the user has typed beyond the command token. Tab cycles across
+// every command sharing the originally typed prefix (so /s can reach /start and
+// /stop); an exact, unique token leaves Tab free for the page navigation.
+func (m emberModel) cycleSlash() (tea.Model, bool) {
+	value := m.chat.compose.Value()
+	trimmed := strings.TrimRight(value, " ")
+	token := trimmed
+	if trimmed == m.chat.slashText || trimmed == m.chat.slashToken {
+		token = m.chat.slashToken // continue an in-progress cycle over the original prefix
+	} else {
+		m.chat.slashIdx = 0
+	}
+	matches := slashMatches(token)
+	if len(matches) == 0 {
+		return m, false
+	}
+	pick := matches[m.chat.slashIdx%len(matches)]
+	m.chat.slashIdx++
+	m.chat.slashToken = token
+	m.chat.slashText = pick
+	if pick == trimmed {
+		return m, false
+	}
+	m.chat.compose.SetValue(pick + " ")
+	return m, true
+}
+
+// menuDismissed: Esc closed the completion menu on this very draft.
+func (m emberModel) menuDismissed() bool {
+	return m.chat.menuClosed != "" && m.chat.menuClosed == m.chat.compose.Value()
+}
+
+// pathSelected is the path suggestions' highlighted row: the arrows' choice for this token, else Tab's pick.
+func (m emberModel) pathSelected(token string, matches []string) int {
+	if m.chat.pathSelFor == token && len(matches) > 0 {
+		return ((m.chat.pathSel % len(matches)) + len(matches)) % len(matches)
+	}
+	return max(0, slices.Index(matches, m.chat.pathPick))
+}
+
+// pathMenuKey: while the path suggestions show, Up and Down move their highlight (the draft is untouched) and Enter
+// takes the highlighted path into the draft (a folder then shows what it holds). Only Tab worked before.
+func (m emberModel) pathMenuKey(k string) (emberModel, bool) {
+	if m.pathMenu(max(18, m.width-2)) == "" {
+		return m, false
+	}
+	value := strings.TrimRight(m.chat.compose.Value(), " ")
+	token, _ := pathToken(value)
+	matches := m.pathMatches(token)
+	sel := m.pathSelected(token, matches)
+	switch k {
+	case "up", "down":
+		d := 1
+		if k == "up" {
+			d = -1
+		}
+		m.chat.pathSelFor, m.chat.pathSel = token, (sel+d+len(matches))%len(matches)
+		return m, true
+	case "enter":
+		pick := matches[sel]
+		if pick == token {
+			return m, false // already complete: Enter sends
+		}
+		m.chat.compose.SetValue(value[:len(value)-len(token)] + pick)
+		m.chat.compose.CursorEnd()
+		m.chat.pathPrefix, m.chat.pathPick, m.chat.pathIdx = pick, pick, 0
+		m.chat.pathSelFor = ""
+		return m, true
+	}
+	return m, false
 }

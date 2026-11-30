@@ -1,0 +1,24 @@
+EMBER · resident ● working                                               3 steps
+  The stock total in inventory.py is too low. Find out why, fix it, and run   
+  the tests. Keep the change small: one line if it can be one, and say in the 
+  summary which row was dropped and why the tests did not catch it before.    
+  Then check the other totals in the same file for the same slice, and list   
+  them. If one of them has it too, fix it the same way, add a test that has a 
+  non-zero first row for each, run the whole suite again, and say what each of
+  the changed totals reads now against what it read before the change, so the 
+  owner can check them by hand against the stock sheet for this month.        
+────────────────────────────────────────────────────────────────────────────────
+       total += qty * price                                                     
+◆ thinking ⠋  live · Ctrl+T hold · Alt+↑/↓ scroll ─────────────────────────────
+ Running the tests again to check.
+ ▸ $ terminal …
+
+ · Smouldering… thinking  (1h 00m · ↓ 113 tokens · 2 actions)  · esc interrup…
+ Task 4 of 4 ●●●◐  run the tests
+ Now   calling terminal
+╭─ to goal g1 ───────────────────────────────────────────────────────────────╮
+│ › Good. Now check total_cost for the same slice.                           │
+│                                                                            │
+│                                                                            │
+╰────────────────────────────────────────────────────────────────────────────╯
+◈ swift-1.5 · 9K/32K ▓▓░░░░░░ · ⇢ write 42 tok/s            ⇧Tab sessions  /help

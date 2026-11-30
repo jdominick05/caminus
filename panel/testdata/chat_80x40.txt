@@ -1,0 +1,40 @@
+EMBER · resident ● working                                               3 steps
+  The stock total in inventory.py is too low. Find out why, fix it, and run
+  the tests. Keep the change small: one line if it can be one, and say in the
+  summary which row was dropped and why the tests did not catch it before.
+  … (5 more lines, Alt+G expands)
+────────────────────────────────────────────────────────────────────────────────
+                                                                                
+● read  inventory.py  ·  lines 14-18                                            
+                                                                                
+▾ ± edit  inventory.py  ·  +1 −1                                                
+   │   16 -     for name, qty, price in items[1:]:                              
+   │   16 +     for name, qty, price in items:                                  
+                                                                                
+● The first row never counted:                                                  
+                                                                                
+  • total_value started at items[1:]                                            
+  • the tests only checked a list whose first row was zero                      
+                                                                                
+   python                                                                       
+   for name, qty, price in items:                                               
+       total += qty * price                                                     
+◆ thinking ⠋  live · Ctrl+T hold · Alt+↑/↓ scroll ─────────────────────────────
+ ```python
+ for name, qty, price in items:
+     total += qty * price
+ ```
+ 
+ The slice dropped the first row; with it back the total should be 93.11.
+ Running the tests again to check.
+ ▸ $ terminal …
+
+ · Smouldering… thinking  (1h 00m · ↓ 113 tokens · 2 actions)  · esc interrup…
+ Task 4 of 4 ●●●◐  run the tests
+ Now   calling terminal
+╭─ to goal g1 ───────────────────────────────────────────────────────────────╮
+│ › Good. Now check total_cost for the same slice.                           │
+│                                                                            │
+│                                                                            │
+╰────────────────────────────────────────────────────────────────────────────╯
+◈ swift-1.5 · 9K/32K ▓▓░░░░░░ · ⇢ write 42 tok/s            ⇧Tab sessions  /help
