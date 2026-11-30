@@ -9,6 +9,8 @@ failure); nothing touches a GPU (HIP_VISIBLE_DEVICES is emptied for every child)
   vocab   $CODER names a GGUF with the Coder's metadata: the tokenizer and the chat template (tests/serve). The weights are not
           needed: CI writes a vocab-only GGUF from the first 11 MiB of shard 1 (tools/release/gguf_vocab_only.py)
   coder   $CODER names the Coder's real shard 1 (its tensors; shard 2 beside it): the prefill launchers' CPU refusals
+The suite `entropy` also needs `go` on PATH (tools/entropy.py's `fields` check; CI installs the panel's) and fails
+without it, never skips: a ratchet that is skipped gates nothing.
 DIR (required, never under /tmp; it must not exist or be empty) gets one subdirectory and one log per suite. Exit 1 when any
 suite that ran failed; for each failure its failure reports (FAIL / ERROR lines, tracebacks) and its log's tail are printed.
 Suites run with PYTHONUNBUFFERED=1, so a report sits in the log where it happened.
