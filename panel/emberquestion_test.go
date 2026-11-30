@@ -425,8 +425,11 @@ func TestAnApprovalQuestionPreselectsNothingAndSaysItsTimeoutIsNo(t *testing.T) 
 	m.refreshLocal()
 	m.syncQuestion()
 	box := ansi.Strip(m.chatComposer())
-	if strings.Contains(box, "› 1.") || !strings.Contains(box, "› 3. Answer in your own words") || !strings.Contains(box, "left, then no") {
+	if strings.Contains(box, "› 1.") || !strings.Contains(box, "› 3. Answer in your own words") || !regexp.MustCompile(`times out as NO in 1[45]:\d\d`).MatchString(box) {
 		t.Fatalf("an approval: nothing preselected, and the countdown says a timeout is no:\n%s", box)
+	}
+	if got := timeLeft(emberReq{Kind: "question", Ts: 1000, Expires: 1900, Approval: true}, presence{}, time.Unix(1150, 0)); got != "times out as NO in 12:30" {
+		t.Fatalf("an approval's countdown: %q", got)
 	}
 	m = press(t, m, kEnter) // one Enter opens your own words; it never answers yes
 	if _, err := os.Stat(filepath.Join(bridge, "res", "q1.json")); err == nil {

@@ -110,7 +110,7 @@ A waiting request asks where you type: the composer becomes a prompt with the co
 "1 of N" when more wait, and the time left. A root command or a GitHub hand-off offers Yes / No / "Tell it something
 else", with No preselected; a question offers its choices (the recommended one marked and preselected) and "Answer in your own words";
 a permission question (`ask_user` with `approval`) preselects nothing (Enter opens your own words) and its countdown says
-"then no". The
+"times out as NO in 12:30". The
 arrows and Enter, or a digit, pick; the last option opens a line for your text (for a root command: a denial that
 tells the agent what to do instead, filed as a steer). Esc leaves it waiting: a line above the composer says so, and
 Tab, or the next request, brings it back. Yes runs the command under your sudo; the resident never runs root. The

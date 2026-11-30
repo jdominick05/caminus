@@ -163,22 +163,27 @@ func questionLeft(r emberReq, p presence, now time.Time) (time.Duration, bool) {
 	return time.Duration((end - t) * float64(time.Second)), false
 }
 
-// timeLeft is the prompt's countdown text; a permission question says what its timeout does (no).
+// timeLeft is the prompt's countdown text; a permission question says what its timeout does: "times out as NO in
+// 12:30".
 func timeLeft(r emberReq, p presence, now time.Time) string {
 	left, away := questionLeft(r, p, now)
-	then := ""
-	if r.Approval {
-		then = ", then no"
+	clock := fmt.Sprintf("%d:%02d", int(left.Minutes()), int(left.Seconds())%60)
+	if left >= time.Hour {
+		clock = fmt.Sprintf("%d:%02d:%02d", int(left.Hours()), int(left.Minutes())%60, int(left.Seconds())%60)
 	}
 	switch {
+	case left <= 0 && r.Approval:
+		return "timing out as NO"
 	case left <= 0:
-		return "timing out" + then
+		return "timing out"
+	case away && r.Approval:
+		return "waits while you're away, then times out as NO"
 	case away:
-		return "waits while you're away" + then
-	case left >= time.Hour:
-		return fmt.Sprintf("%d:%02d:%02d left%s", int(left.Hours()), int(left.Minutes())%60, int(left.Seconds())%60, then)
+		return "waits while you're away"
+	case r.Approval:
+		return "times out as NO in " + clock
 	}
-	return fmt.Sprintf("%d:%02d left%s", int(left.Minutes()), int(left.Seconds())%60, then)
+	return clock + " left"
 }
 
 // questionBox draws the prompt where the composer was, full width under a rule (as Claude Code asks): a chip naming
