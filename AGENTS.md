@@ -250,6 +250,8 @@ CLAUDE.md imports this file.
 - `ember/`: Ember, the agent environment (`caminus ember`; `caminus env` is kept as an alias; docs/specs/spec-ember.md): agent work as a second user on this machine over SSH, root only through a human-approved bridge; its system prompt is share/harness/ember/ROBOTS.md; stdlib only, no GPU, CPU tests only.
   `ember/resident/sandbox.py`: the resident's `sandbox` tool (untrusted code in a bubblewrap box; docs/dev/ember.md).
   `ember/resident/browser.py`: the resident's `browser` tool (Chrome in a sandbox box over the DevTools pipe; docs/dev/ember.md).
+  `ember/resident/delegate.py`: the resident's `delegate` tool (a bounded read-only child goal on its own brain, with
+  a dollar, step and time cap, one level deep; `delegate.sweep` pauses a child a dead run left runnable).
 - `panel/openrgb.go`: optional agent-state lighting over backwards-compatible SDK v3. Active per-LED modes need no
   mode change; `openrgb.switch_modes` opts into temporary Direct/Custom/Static mode changes. Restore the first-seen
   colors and complete mode payload on exit, using freshly discovered identities and matching layouts after reconnects.

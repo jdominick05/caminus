@@ -300,6 +300,13 @@ def review(rt, gid, result):
     g = rt.store.goal(gid)
     gate = g.get('gate')
     if gate:
+        from . import delegate
+        if delegate.is_child(rt.store, gid):
+            # a child has no host shell at all (#382 review, fourth round): a gate runs in one, and even a
+            # "read-only" gate cannot be told from a writing one by a filter. One stored before this refusal
+            # must not run either.
+            return dict(error='a delegate child is read-only: it has no gate, because a gate runs in a shell on '
+                               'this machine. Report what you checked in sandbox and what you could not')
         ok, out = run_gate(rt.home, gate, stop=getattr(rt, 'stopping', None))
         if not ok and getattr(rt, 'stopping', lambda: False)():
             return dict(error='your runtime was stopped while the gate ran, so nothing was decided: finish again')
@@ -332,12 +339,16 @@ def review(rt, gid, result):
                 log_failure(getattr(rt, 'home', None), dict(goal=gid, who='judge', place='advisor',
                                                             error_type=type(e).__name__, error=str(e)[:300]))
         msgs = brief(bool((getattr(rt.model, 'config', None) or {}).get('vision'))) + extra
+        before = getattr(rt.model, 'last_usage', None)   # a call that reports nothing must not re-charge the last one
         reply = rt.model.complete(msgs, tools=None, max_tokens=600)
         try:
             rt.brains.account(gid)
         except Exception as e:
             log_failure(getattr(rt, 'home', None), dict(goal=gid, who='spend', place='judge', error_type=type(e).__name__,
                                                         error=str(e)[:300]))
+        # a graded finish is a turn of the child's brain too: it counts against the child's dollar cap (#382 review)
+        from . import delegate
+        delegate.note_aux(rt, gid, since=before)          # (records its own failure: see its docstring)
         cfg = getattr(rt.model, 'config', None) or {}
         from . import effort
         # the id sent (a short call runs with thinking off: the -nothink variant), not the base name
@@ -400,6 +411,7 @@ def review(rt, gid, result):
                 # no advisor (or past its limits): the agent's own model in a fresh context, with the evidence but
                 # not the agent's reasoning, the way the judge itself runs
                 try:
+                    before = getattr(rt.model, 'last_usage', None)   # (a call that reported nothing charges nothing twice)
                     reply = rt.model.complete([dict(role='system', content=FRESH_EYES), dict(
                         role='user', content=evidence(rt, gid, result.get('summary', ''), result.get('open', '')) +
                         '\n\n' + question)], tools=None, max_tokens=1500)
@@ -409,6 +421,8 @@ def review(rt, gid, result):
                     except Exception as e3:     # (not `e`: that name is the advisor's error, read above)
                         log_failure(getattr(rt, 'home', None), dict(goal=gid, who='spend', place='fresh eyes',
                                                                     error_type=type(e3).__name__, error=str(e3)[:300]))
+                    from . import delegate
+                    delegate.note_aux(rt, gid, since=before)   # (a child's second opinion counts against its cap too)
                     if text.strip():
                         got = dict(advice=text, model='own model, fresh context')
                 except Exception as e2:

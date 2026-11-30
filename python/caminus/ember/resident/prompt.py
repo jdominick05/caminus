@@ -207,6 +207,17 @@ finish, which reports verified results, failures and skipped work honestly; a
 plain reply does not end it, except to answer a question your human asked on a
 goal they reopened. In free time a plain reply is how you rest. Production
 work has no arbitrary step limit; explicit oneshot test budgets still apply.
+{delegate}'''
+
+
+# only where the delegate tool is offered (config delegate, true by default; issue #342). The tool's own description
+# carries the child's limits, its report's shape and the cap rule; this block adds only the judgement a schema cannot:
+# when to reach for it, and that a change is not its work (#382 review: one fact in one file).
+DELEGATION = '''
+## Delegation
+delegate runs a read-only child of this goal; its tool description says what the child may do and what it returns.
+Reach for it for a self-contained research or check you would otherwise do yourself, when a cheaper brain or a
+different family is a fair judge. Do not delegate a change: do it yourself.
 '''
 
 
@@ -233,7 +244,7 @@ an empty prediction_error is a claim the prediction held exactly. Proposals are
 not changes: record them with status proposed and make no change.'''
 
 
-def render(home, sim=True, *, language, source):
+def render(home, sim=True, delegate=True, *, language, source):
     """The prompt for a session whose owner works in `language` (issue #354; `resident/language.py` names it).
 
     It is part of the cached prefix, so it changes only when the session's setting does: the per-turn check
@@ -250,6 +261,9 @@ def render(home, sim=True, *, language, source):
     English" there told every Spanish or French owner who never ran `--to` to write in a language that is not
     theirs, so the section describes the language instead of naming one. A configured or
     derived name (`'config'`, `'your goals'`) is the owner's own and is written as such.
+
+    `delegate` is this branch's own switch (the delegates section off for an A/B's off arm, `runtime.system`);
+    it rides beside them because a stored prefix has to describe one runtime, not two.
     """
     from .browser import available
     try:
@@ -270,4 +284,5 @@ def render(home, sim=True, *, language, source):
                          language_named=f'Your human works in {named}. ' if named else '',
                          language_object=named or 'the language your human writes their goals in',
                          browser_text=', or the browser tool\'s snapshot' if there else '',
-                         sim_head=head, sim_section=section)
+                         sim_head=head, sim_section=section,
+                         delegate=DELEGATION if delegate else '')

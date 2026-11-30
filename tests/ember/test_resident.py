@@ -84,6 +84,7 @@ def newest_history(body):
 
 
 def call(name,args):
+    """An assistant turn that calls one tool (test_delegate.py imports this from here)."""
     return dict(role='assistant',content='',tool_calls=[dict(id='call-'+uuid.uuid4().hex,type='function',function=dict(name=name,arguments=json.dumps(args)))])
 
 
@@ -243,7 +244,6 @@ class Resident(unittest.TestCase):
             time.sleep(.03)
         self.fail('condition did not become true')
 
-
     def gates_on(self, extra=()):
         """Rewrite this fixture's config with the loop gates on (setUp initialises a legacy fixture)."""
         self.cmd('init', extra=['--model','fixture',
@@ -371,7 +371,6 @@ class Resident(unittest.TestCase):
         self.assertIn('restated verbatim after compaction',body)
         self.assertIn(words,body)
 
-
     def test_a_plain_message_is_a_nudge_that_keeps_the_plan(self):
         self.gates_on()
         words='also check the exit code while you are in there'
@@ -386,7 +385,6 @@ class Resident(unittest.TestCase):
         self.assertIn('keeps your plan',body)
         self.assertNotIn('Drop your current plan',body)
         self.assertEqual([(x['text'],x['kind']) for x in self.steers(goal['id'])],[(words,'nudge')])
-
 
     def test_a_plain_text_reply_does_not_finish_the_goal(self):
         self.gates_on()
@@ -602,7 +600,6 @@ class Resident(unittest.TestCase):
         bodies=[b for k,b in Endpoint.seen if k==self.key]
         self.assertTrue(any('Carry on with the goal' in json.dumps(b) for b in bodies),
                         'the answer is still told to carry on, not counted')
-
 
     def test_the_same_call_failing_twice_is_refused(self):
         self.gates_on()
@@ -1304,10 +1301,11 @@ class Resident(unittest.TestCase):
 
     def test_first_looks_are_read_only_and_a_refusal_before_the_done_check_does_not_trip_the_watchdog(self):
         from caminus.ember.resident.runtime import read_only_command as ro
-        for c in ('cd /ctf && ls -la && unzip -l handout.zip','strings a.out | grep flag','xxd f | head','tar -tf x.tar',
+        for c in ('cd /ctf && ls -la && unzip -l handout.zip','strings a.out | grep flag','xxd f | head',
                   '7z l x.7z','readelf -h bin','sha256sum f','sort a | uniq -c'):
             self.assertTrue(ro(c),c)
-        for c in ('unzip handout.zip','tar -xf x.tar','7z x x.7z','unzip -l x.zip -d out','cd /ctf && rm f','sort a > b'):
+        for c in ('unzip handout.zip','tar -xf x.tar',   # tar is not a read now (its decompressor and option surface: #382 review)
+                  'tar -tf x.tar','7z x x.7z','unzip -l x.zip -d out','cd /ctf && rm f','sort a > b'):
             self.assertFalse(ro(c),c)
         self.gates_on()
         self.verdicts(dict(verdict='met',reason='x exists'))
@@ -1802,11 +1800,12 @@ if name == 'weasyprint': (site / 'weasyprint.py').write_text(os.environ['FAKE_WE
     def test_post_merge_review_fixes(self):
         # the second look at the merged review fixes: flag clusters, '-' as an operand, value flags, the advice's window
         from caminus.ember.resident import runtime as R
-        for cmd in ('sort -ro out.txt in.txt','sort -uo out in','sort -oout.txt in','sort -o/tmp/x in','sort -uo./x in','sort -S1ofile in','sort -k2,2o in','sort --out=/x/f in','sort --o=f in','sort --compress-p=sh in',
+        for cmd in ('sort -ro out.txt in.txt','sort -uo out in','sort -oout.txt in','sort -o/tmp/x in','sort -uo./x in','sort --out=/x/f in','sort --o=f in','sort --compress-p=sh in',
                     'sort --compress-program=sh in','sort in | uniq - out.txt',
                     'xxd - out.bin','xxd -rp dump bin'):
             self.assertFalse(R.read_only_command(cmd),cmd)
-        for cmd in ('xxd -l 64 f','xxd -s 16 -c 8 f','uniq -f 1 f','sort -rn in','sort -k2,2 -t, in','sort --reverse in','sort --numeric-sort in'):
+        for cmd in ('xxd -l 64 f','xxd -s 16 -c 8 f','uniq -f 1 f','sort -rn in','sort -k2,2 -t, in','sort --reverse in',
+                    'sort --numeric-sort in','sort -S1ofile in','sort -k2,2o in'):   # -S/-k take the next letters as their value
             self.assertTrue(R.read_only_command(cmd),cmd)
         rt=Runtime(self.home)
         try:
@@ -9772,7 +9771,8 @@ for line in sys.stdin:
         # overflowed the window (the goal paused on a context error, and resuming repeated it).
         from caminus.ember.resident.model import ModelContextError
         class BoundedModel:
-            def context_size(self):return 16384
+            size=16384
+            def context_size(self):return self.size
             def tokens(self,messages,tools):return len(json.dumps([messages,tools]))//4
             def complete(self,messages,tools=None,max_tokens=None,on_delta=None):
                 if self.tokens(messages,tools or [])+256>self.context_size():
@@ -9780,19 +9780,19 @@ for line in sys.stdin:
                 if tools:return call('finish',dict(summary='Compacted and continued.'))
                 return dict(role='assistant',content='Prior work verified; continue.')
         (self.home/'MEMORY.md').write_text('# memory\n'+'remembered fact. '*1700)
-        rt=Runtime(self.home,model=BoundedModel())
+        rt=Runtime(self.home,model=(model:=BoundedModel()))
         try:
             gid=rt.store.enqueue('Continue the long task.')
             rt.store.event('startup_discovery',dict(topic='skipped in this test'),gid)   # keeps the kept tail small
-            # The filler is sized from the measured request without it, so the precondition below (the history
-            # alone fits with the reply budget, only the trailing context overflows) holds as tools are added.
+            ok=lambda s:s-min(rt._reply_limit(),s//4)-768-rt.model.tokens([rt.system(gid),rt.store.goal(gid)['messages'][0],rt.context_message(gid)],TOOLS)>=max(2048,min(16384,s//64))
+            while not ok(size:=model.size):model.size*=2   # sized from the measured head: a fixed 16K window left the summary 174 tokens, and delegate's prompt section (#342) made compaction a refusal
+            reserve=min(rt._reply_limit(),size//4)
             base=rt.store.goal(gid)['messages']+[dict(role='assistant',content='observation '*20) for _ in range(10)]
-            room=16384-4096-rt.model.tokens([rt.system(gid),*base],TOOLS)-600
+            room=size-reserve-rt.model.tokens([rt.system(gid),*base],TOOLS)-600
             messages=rt.store.goal(gid)['messages']+[dict(role='assistant',content='x'*(room*4))]+base[len(rt.store.goal(gid)['messages']):]
             rt.store.update(gid,messages=messages)
             history=rt.model.tokens([rt.system(gid),*messages],TOOLS)
-            # The history alone leaves room for the reply budget too, so only the trailing context overflows.
-            self.assertLess(history+4096,16384,'the history alone fits with the reply budget')
+            self.assertLess(history+reserve,size,'the history alone fits with the reply budget')
             result=rt.run(target=gid)
             self.assertEqual(result['state'],'completed',[(e['kind'],str(e['data'])[:160]) for e in rt.store.events()])
             self.assertTrue(any(e['kind']=='compacted' for e in rt.store.events()))
@@ -12130,7 +12130,6 @@ for line in sys.stdin:
             self.assertIn('allowance is spent before the retry',skipped[0]['data']['reason'])
         finally:rt.mail.close();rt.store.close()
 
-
     def test_the_brief_says_which_of_its_counters_span_every_episode(self):
         # #383 review P2: every block of the brief is bounded by _episode_start except the counts sentence, and that
         # sentence drew its steers from store.steers, which is keyed by goal: a goal steered twice in each of two
@@ -12713,7 +12712,6 @@ def sse(*blocks,stop='end_turn',stop_details=None,complete=True):
         ev.append(dict(type='message_delta',delta=dict(stop_reason=stop,**(dict(stop_details=stop_details) if stop_details else {})),usage=dict(output_tokens=40)))
         ev.append(dict(type='message_stop'))
     return ev
-
 
 class AnthropicTransport(unittest.TestCase):
     """The Messages API path, against recorded wire shapes. No network and no key: a fake opener answers."""
@@ -13425,6 +13423,7 @@ class WorkerEnv(unittest.TestCase):
         self.assertIn('yield_ms',desc);self.assertIn('only its session id',desc)
 
 
-result=unittest.main(argv=[sys.argv[0]]+[x for pat in A.k for x in ('-k',pat)],exit=False).result
-print('RESULT','PASS' if result.wasSuccessful() else 'FAIL')
-raise SystemExit(not result.wasSuccessful())
+if __name__=='__main__':
+    result=unittest.main(argv=[sys.argv[0]]+[x for pat in A.k for x in ('-k',pat)],exit=False).result
+    print('RESULT','PASS' if result.wasSuccessful() else 'FAIL')
+    raise SystemExit(not result.wasSuccessful())

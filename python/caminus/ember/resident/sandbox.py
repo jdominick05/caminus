@@ -800,13 +800,18 @@ def end(home, gid, store=None):
 
 def sweep(rt):
     """Boxes of goals that ended wherever they ended (finished, cancelled from the command line, or gone): a paused
-    goal keeps its box, since it can resume."""
+    goal keeps its box, since it can resume.
+
+    A delegate child's box goes even when its goal reads paused: a child never resumes (its brain and caps lived in
+    the process that ran it), and its row is closed with an outcome other than `completed`, which is the fact that
+    says so. The close is where that box is normally removed; a close whose removal failed (or a process killed
+    between the two) left it here, and this pass is the only thing that revisits it (#382 review, rev-muse P2)."""
     root = Path(rt.home) / 'boxes'
     if not root.is_dir():
         return
     for d in root.iterdir():
         row = rt.store.db.execute('SELECT state FROM goals WHERE id=?', (d.name,)).fetchone()
-        if row is None or row[0] in ('completed', 'cancelled'):
+        if row is None or row[0] in ('completed', 'cancelled') or _delegate_box_gone(rt, d.name):
             try:
                 end(rt.home, d.name, rt.store)
             except Exception as e:           # one box that will not go never stops the loop (it runs every pass)
@@ -814,3 +819,13 @@ def sweep(rt):
                 if d.name not in failed:
                     failed.add(d.name)
                     rt.store.event('box_not_removed', dict(box=str(d), error=f'{type(e).__name__}: {e}'[:300]))
+
+
+def _delegate_box_gone(rt, gid):
+    """True when gid is a delegate child whose row is closed as anything but `completed`: its box is garbage.
+
+    A completed child is never ended by this clause: its goal's own state decides, exactly as for any other goal,
+    and `sweep`'s first test has already answered it. One whose row is still open is running (or was swept into its
+    close a moment ago), so it keeps its box here. A missing row is not a child at all."""
+    row = rt.store.db.execute("SELECT outcome FROM delegates WHERE child=?", (gid,)).fetchone()
+    return bool(row is not None and row[0] and row[0] != 'completed')

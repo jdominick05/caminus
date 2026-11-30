@@ -52,6 +52,8 @@ SUITES = [
     ('context_note', ['tests/harness/test_context_note.py', '--scratch', '{scratch}'], set()),
     ('env', ['tests/ember/test_env.py', '--scratch', '{scratch}'], set()),
     ('resident', ['tests/ember/test_resident.py', '--scratch', '{scratch}'], set()),
+    ('delegate', ['tests/ember/test_delegate.py', '--scratch', '{scratch}'], set()),
+    ('allowlist', ['tests/ember/test_allowlist.py', '--scratch', '{scratch}'], set()),
     ('resident_discovery', ['tests/ember/test_discovery.py'], set()),
     # creates a Unix account with sudo: runs only with passwordless sudo and CAMINUS_E2E_ROOT=1 (CI), else SKIP in-suite
     ('env_setup_e2e', ['tests/ember/test_setup_e2e.py', '--scratch', '{scratch}'], set()),
