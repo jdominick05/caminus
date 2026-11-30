@@ -14,7 +14,8 @@ import sys
 import uuid
 
 from .model import Model, ModelError, ModelTruncated, ModelContextError, Cancelled, remember_prices, price, price_row
-from .store import log_failure, todo_mark, Store, atomic_json, from_human, HUMAN, HUMAN_ROWS, PEER_PREFIX
+from .store import (log_failure, todo_mark, Store, atomic_json, from_human, owner_acted, HUMAN, DECIDED,
+                    OWNER_ACTED_ROWS, PEER_PREFIX)
 from .terminal import Terminal
 from .mail import Mail
 from . import approval, discovery
@@ -259,6 +260,9 @@ RESTATE_FOLDED = 2048    # the first lines of the owner's messages that did not 
 RESTATE_LINE = 160       # one folded message's first line
 RESTATE_NOTES = 4096     # the harness's notes and peers' mail, after the owner's words, plus the owner's unused room
 RESTATE_PEERS = 1024     # of that, kept for peers' mail when there is any (gate notes cannot starve it)
+RESTATE_SETTLES = 1024   # the settle notes one message brings along; past it they are counted. What a newest message's
+                         # label and notes add past the owner's budget comes out of the notes' share, and this keeps it
+                         # inside that share, so the parts never pass RESTATE_MAX
 RESTATE_MAX = RESTATE_GOAL + RESTATE_OWNER + RESTATE_FOLDED + RESTATE_NOTES + 1024   # in all: + headings, counts, stamp
 # A window the full restatement does not fit, or that it would leave past the compaction trigger (a small model, a
 # free-time context cap), gets it smaller step by step before a compaction gives up (`_compact`): (goal copy, scale of
@@ -304,6 +308,23 @@ QUESTION_AWAY_MAX = 8 * 3600   # a question's longest wait while its human is aw
 SUMMARY_TOKENS = 2048    # a compaction summary's output allowance: the floor (it grows with the window)
 SUMMARY_TOKENS_MAX = 16384
 TRUNCATION_LIMIT = 3     # replies in a row cut off at the output limit before a goal pauses  # consecutive plain-text replies (no tool call) before a goal pauses
+
+
+def decided_fields(name, args, result):
+    """What a root request's or a hand-off's `request_answered` event names for the finish judge (judge.evidence):
+    the command as it ran (the edited one when edited) or the hand-off's line, its exit code and its output's end.
+    Each flattened to one line: output the agent controls (a `cat` of a file it wrote) must not print a line of its
+    own into the judge's list of the human's decisions."""
+    if name not in ('ask_root', 'github_handoff'):
+        return {}
+    from . import github
+    args, flat = args or {}, lambda s: ' '.join(str(s or '').split())
+    try:
+        what = (result.get('cmd') or args.get('command')) if name == 'ask_root' else github.describe(args)
+    except ValueError:
+        what = args.get('action', '')
+    return dict(name=name, what=flat(what)[:300], rc=result.get('rc'),
+                tail=flat(result.get('out') or result.get('url') or result.get('err') or result.get('reason'))[-300:])
 
 
 def withdrawn_note(name, rid, by):
@@ -829,8 +850,14 @@ class Runtime:
             # output): filed as the owner's, one approved `journalctl` of 6 KB filled the owner's restated words after
             # a compaction and folded a real steer. What the owner said there (a denial's "do this instead") is
             # filed as their own steer by `_bridge`.
-            source = ('harness' if result.get('by') in ('timeout', 'agent', 'owner')
-                      or d['name'] in ('ask_root', 'github_handoff') else HUMAN)
+            # One the owner decided (approved, edited, denied) is filed `DECIDED`: still the harness's report, but the
+            # owner acting, which resets the plain-reply streak and lifts an interrupt hold (`owner_acted`); a grant
+            # (the owner did not see this run), a timeout or a withdraw is not.
+            if d['name'] in ('ask_root', 'github_handoff'):
+                source = (DECIDED if result.get('decision') in ('approved', 'edited', 'denied')
+                          and result.get('by') not in ('timeout', 'agent', 'owner', 'grant') else 'harness')
+            else:
+                source = 'harness' if result.get('by') in ('timeout', 'agent', 'owner') else HUMAN
             # A settle by the owner's message is filed as kind `settle`, and the event names that message's inbox row
             # (approval.settle `message`): a compaction restates the note with it (`_restate_goal`), not among the
             # harness's other notes, which can crowd it out. The transcript tags it like a nudge; `_loop_state` does
@@ -843,22 +870,11 @@ class Runtime:
                 # by: 'timeout' when nobody answered (the owner's record says "timed out", not a human's no)
                 # A root command's or a hand-off's outcome is named here for the finish judge (judge.evidence): its
                 # note is the harness's, which the judge's HUMAN STEERS leave out, so the owner's approval went unseen.
-                decided = {}
-                if d['name'] in ('ask_root', 'github_handoff'):
-                    from . import github
-                    args = d.get('args') or {}
-                    try:
-                        what = ((result.get('cmd') or args.get('command')) if d['name'] == 'ask_root'   # (as run: edited)
-                                else github.describe(args))
-                    except ValueError:
-                        what = args.get('action', '')
-                    decided = dict(name=d['name'], what=str(what or '')[:300], rc=result.get('rc'),
-                                   tail=str(result.get('out') or result.get('url') or result.get('err')
-                                            or result.get('reason') or '')[-300:])
                 self.store.event('request_answered', dict(request=d['rid'], decision=result.get('decision'),
                                                           by=result.get('by', ''),
                                                           **(dict(note=note, message=result.get('message'))
-                                                             if settled else {}), **decided), gid)
+                                                             if settled else {}),
+                                                          **decided_fields(d['name'], d.get('args'), result)), gid)
 
     def open_requests(self, gid):
         return [json.loads(r['data'])['rid'] for r in self.store.db.execute(
@@ -1663,6 +1679,13 @@ class Runtime:
                 elif name in ('ask_user', 'ask_root', 'github_handoff'):
                     blocking = not self.config.get('nonblocking_approvals', True) or self.free.is_free(action['goal'])
                     result = self._bridge(action, args, park=blocking)
+                    if result is not None and name in ('ask_root', 'github_handoff'):
+                        # answered at once or after a parked wait: the judge reads its decision here too
+                        rid = self.store.db.execute('SELECT bridge_id FROM actions WHERE id=?',
+                                                    (action['id'],)).fetchone()['bridge_id'] or action['id'][:16]
+                        self.store.event('request_answered', dict(request=rid,
+                                                                  decision=result.get('decision'), by=result.get('by', ''),
+                                                                  **decided_fields(name, args, result)), action['goal'])
                     if result is None:
                         if blocking:return False
                         # Non-blocking: only this step waits. The agent gets a pending result now and works on;
@@ -1902,7 +1925,8 @@ class Runtime:
         notes = kept_notes
         used = 0
         if owner:
-            text, used, own = self._restate_owner(owner, budget(RESTATE_OWNER), budget(RESTATE_FOLDED))
+            text, used, own = self._restate_owner(owner, budget(RESTATE_OWNER), budget(RESTATE_FOLDED),
+                                                  budget(RESTATE_SETTLES))
             parts.append(OWNER_HEADING + '\n' + text)
             report.update(own)
         # The notes and peers' mail share their budget plus what the owner's part left unused, newest first in each;
@@ -1940,18 +1964,25 @@ class Runtime:
         return lines, used, len(lines)
 
     @staticmethod
-    def _restate_owner(owner, room, fold_room):
+    def _restate_owner(owner, room, fold_room, settle_room=RESTATE_SETTLES):
         """The owner's part of a restatement, as (text, characters, report): their messages whole, newest first, each
         with the settle notes it brought, as many as fit `room` (one that does not fit is folded and the older ones
         still go in whole if they fit); the folded ones by their first lines, newest first, within `fold_room`, and
         then how many more. Never cut mid-text: only a newest message whose own text is longer than `room` keeps its
-        head, and it says by how much (its label and notes may pass `room`; the notes' share gives that back)."""
+        head, and it says by how much (its label and notes may pass `room`; the notes' share gives that back, and
+        `settle_room` keeps them inside that share)."""
         def label(st):
             return '[%s #%s] ' % (st.get('kind') or 'steer', st['id'])
 
         def brought(st, shown=str):
-            """the settle notes the message brought, each as `shown` gives it"""
-            return ''.join('\n[harness note on #%s] %s' % (st['id'], shown(n['text'])) for n in st['settles'])
+            """the settle notes the message brought, each as `shown` gives it, up to `settle_room`, then counted"""
+            out = ''
+            for k, n in enumerate(st['settles']):
+                line = '\n[harness note on #%s] %s' % (st['id'], shown(n['text']))
+                if len(out) + len(line) > settle_room - 64:
+                    return out + '\n[and %d more harness notes on #%s, not restated]' % (len(st['settles']) - k, st['id'])
+                out += line
+            return out
 
         def first(text):
             line = text.strip().split('\n', 1)[0]
@@ -2050,7 +2081,8 @@ class Runtime:
                     self.store.update(gid, messages=trimmed)
                     self.store.stamped.pop(gid, None)   # the stubs may hold its last stamp: the next result is stamped
                     # restated on this tier too: nothing is restated (no summary replaced anything), and the owner's
-                    # messages must all still be in the history as they were; owner_removed counts any that are not.
+                    # messages must all still be in the history as they were; user_removed counts any user message
+                    # (the goal, the owner's, the harness's notes alike) that is not: a tripwire, always 0.
                     users = collections.Counter(m.get('content') if isinstance(m.get('content'), str) else
                                                 json.dumps(m.get('content')) for m in trimmed if m.get('role') == 'user')
                     removed_users = 0
@@ -2064,7 +2096,7 @@ class Runtime:
                     self.store.event('compacted', dict(tier='trim', trimmed=count, chars=removed, before=len(messages),
                                      after=len(trimmed), before_tokens=before_tokens, after_tokens=after,
                                      trigger_tokens=trigger_tokens, target_tokens=target_tokens,
-                                     restated=dict(tier='trim', owner_removed=removed_users)), gid)
+                                     restated=dict(tier='trim', user_removed=removed_users)), gid)
                     self.context_note(gid, after, size)
                     return trimmed, True
                 messages = trimmed
@@ -2720,8 +2752,9 @@ class Runtime:
         if gid in self._held:
             # only the human's message lifts it, not a harness note (a gate result, an answer, a cut-off notice,
             # the language nudge: all `source='harness'`) and not a peer's mail (`source='peer'`, data, not
-            # approval): same rule as unsend, one predicate (`HUMAN_ROWS`) so the two cannot drift apart.
-            waiting = self.store.db.execute("SELECT 1 FROM inbox WHERE goal=? AND consumed=0 AND " + HUMAN_ROWS +
+            # approval): same rule as unsend, one predicate (`HUMAN_ROWS`) so the two cannot drift apart. A root
+            # command or hand-off the owner decided lifts it too: that is the owner acting (`OWNER_ACTED_ROWS`).
+            waiting = self.store.db.execute("SELECT 1 FROM inbox WHERE goal=? AND consumed=0 AND " + OWNER_ACTED_ROWS +
                                             " LIMIT 1", (gid, len(PEER_PREFIX), PEER_PREFIX)).fetchone()
             if not waiting and time.time() - self._held[gid] < INTERRUPT_HOLD:
                 return False
@@ -2763,7 +2796,7 @@ class Runtime:
                     # plain-text pause
                     self.store.event('steers_applied', dict(ids=[r['id'] for r in rows],
                                                             redirect=any((r['kind'] or 'nudge') == 'steer' for r in rows),
-                                                            human=any(from_human(r['source']) for r in rows)), gid)
+                                                            human=any(owner_acted(r['source']) for r in rows)), gid)
                 if not g['steps'] and not self.store.db.execute(
                         "SELECT 1 FROM events WHERE goal=? AND kind='startup_discovery' LIMIT 1",(gid,)).fetchone():
                     snapshot=discovery.discover(self.home)
