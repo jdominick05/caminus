@@ -224,11 +224,14 @@ def wait_left(ts,now,wait,away_max,seen_back,away_after=AWAY_AFTER,said=None):
     asked or from when they came back, whichever is later; while they are away nothing runs out but the cap,
     `away_max` from ts. Unknown presence (None) waits `wait` from ts. `said` is the owner's last message (the SAID
     stamp): present for said_after(wait) after it, so a CLI steer is presence too; an older one adds nothing (it is
-    not away: the panel's stamp alone says that). The panel's countdown (questionLeft) knows only the panel's stamp."""
+    not away: the panel's stamp alone says that). With both fresh the later return counts: a panel return after a
+    message restarts the wait as the panel's countdown (questionLeft, which knows only its own stamp) shows it, and
+    a message after it only lengthens it. The one case that ends sooner than the panel shows: its stamp says away
+    (no countdown) while a message is fresh."""
     cap=ts+away_max
     here=[s for s,after in ((seen_back,away_after),(said,said_after(wait))) if s is not None and now-s[0]<=after]
     if here:
-        return min(max(ts,min(b for _,b in here))+wait,cap)-now,False
+        return min(max(ts,max(b for _,b in here))+wait,cap)-now,False
     if seen_back is None:
         return min(ts+wait,cap)-now,False   # (an old message says nothing: every goal starts with one)
     return cap-now,True

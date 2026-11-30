@@ -157,8 +157,9 @@ adds nothing, and only the panel's stamp says away), so a question
 asked while you steer from the command line waits `question_timeout` from the later of its asking and your return, not
 the away cap. Its request carries the rule
 (`expires` - `ts`, `away_max`, `away_after`, in seconds) so the panel's countdown matches the resident
-(`approval.wait_left`); the countdown knows only the panel's own stamp, so after a command-line message a question can
-end sooner than the panel shows.
+(`approval.wait_left`). The countdown knows only the panel's own stamp; with both fresh the later return counts, so a
+command-line message only lengthens what it shows. A question can end sooner than the panel shows in one case: the
+panel's stamp says away (no countdown) while a command-line message is still fresh.
 Root requests and GitHub hand-offs always time out after `question_timeout`: silence never grants root.
 
 Steering runs the other way through the resident's own channel: a message, `/steer` or `caminus ember agent send

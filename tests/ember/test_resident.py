@@ -6211,6 +6211,24 @@ for line in sys.stdin:
             (self.bridge/'req'/(b+'.json')).unlink()
             self.assertEqual(approval.settle(self.bridge,b,gid2,'owner','x'),dict(id=b,decision='gone'))
             self.assertIsNone(approval.response(self.bridge,b))
+            # a goal the watchdog paused: a settling steer is a steer like any other there, filed and settled, and it
+            # says the goal needs `resume` (plain `send --goal-id` resumes nothing either); after it, the note arrives
+            gid3=rt.store.enqueue('Clean the cache.')
+            self.replies(call('ask_user',dict(question='Drop the old cache?',choices=['yes','no'])),
+                         call('wait',dict(until='time',target='0',timeout=1)))
+            c=self._run(rt,gid3,'wait')('ask_user')[-1]['request']
+            rt.store.update(gid3,state='paused',error='no progress for too long')
+            out=self.cmd('send',['--goal-id',gid3,'--steer','--settle',c,'Yes, drop it.'])
+            self.assertEqual((out['settled'],out['resume_required']),({c:'settled'},True))
+            self.assertEqual(rt.store.goal(gid3)['state'],'paused','a steer does not resume, settling or not')
+            self.replies(call('finish',dict(summary='Dropped the old cache.')))
+            self.cmd('resume',[gid3])
+            for _ in range(6):
+                if rt.store.goal(gid3)['state']=='completed':break
+                rt.tick(gid3)
+            self.assertEqual(rt.store.goal(gid3)['state'],'completed','resumed: the note arrived, finish went through')
+            self.assertTrue(any(c in r['text'] and 'never a yes' in r['text']
+                                for r in rt.store.db.execute('SELECT text FROM inbox WHERE goal=?',(gid3,))))
         finally:rt.mail.close();rt.store.close()
 
     def test_a_repeat_question_returns_the_open_request(self):
@@ -6250,6 +6268,11 @@ for line in sys.stdin:
                          'no message for longer than question_timeout: away again')
         self.assertEqual(approval.wait_left(ts,1900,wait,cap,None,said=(50,50)),(0,False),
                          'an old message (every goal starts with one) is not away: no panel stamp waits the plain timeout')
+        # both fresh: the later return counts. Message at 600, asked at 1000, the panel's human back at 1100: it ends
+        # at 2000 as the panel's countdown shows, not at 1900 from the message
+        self.assertEqual(approval.wait_left(ts,1450,wait,cap,(1400,1100),said=(600,600)),(550,False))
+        self.assertEqual(approval.wait_left(ts,1950,wait,cap,(1900,1100),said=(600,600)),(50,False),
+                         'the message gone stale changes nothing: the same end')
         # `send` stamps it in the agent's home (the bridge's presence.json is the panel's to write)
         first=self.cmd('send',['First.'])['id'];(self.home/approval.SAID).unlink()
         refused=subprocess.run(self.argv('send',['--goal-id',first,'--settle','0123456789abcdef','x']),
