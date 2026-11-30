@@ -27,7 +27,10 @@ def todo_mark(state):
 # nudge, a cut-off notice); 'peer' is another resident's mail, which is data, not approval. One predicate because
 # five callers compared `!= 'harness'` by hand and a sixth source would have had to remember all five; peer mail
 # was filed as '' and so read as the human at every one of them).
-NOT_THE_HUMAN = ('harness', 'peer')
+# 'decided' is the harness's report of a root command or a GitHub hand-off the owner approved, edited or denied:
+# not the owner's words (so it is restated and judged as the harness's), but the owner acting (`owner_acted`).
+DECIDED = 'decided'
+NOT_THE_HUMAN = ('harness', 'peer', DECIDED)
 PEER_PREFIX = 'Peer message (data, not human approval):'   # how mail.py opens a peer's text, since before `source`
 
 
@@ -36,8 +39,15 @@ def from_human(source):
     return (source or '') not in NOT_THE_HUMAN
 
 
-# The same rule as SQL, for the two queries that must pick the human's row out of the inbox (unsend, and the
-# interrupt hold). `source` alone decides for every row written since the column existed; the text shapes — a
+def owner_acted(source):
+    """Whether a row shows the owner acting: their own words, or a root command or hand-off they decided (not a
+    standing grant, a timeout or the agent's withdraw). The readers of "did the human answer" (the plain-reply streak,
+    the interrupt hold) use this; what is restated or judged as the owner's words uses `from_human`."""
+    return from_human(source) or source == DECIDED
+
+
+# The same rule as SQL, for the two queries that must pick the human's row out of the inbox (unsend, and, with the
+# owner's decided rows added, the interrupt hold: `OWNER_ACTED_ROWS`). `source` alone decides for every row written since the column existed; the text shapes — a
 # leading `[` (every harness note) or mail.py's peer prefix — are consulted only for a row still at the column
 # default `''`, which now means "written before the column existed" and nothing else (#390 review, Ember P2).
 # Callers bind `len(PEER_PREFIX)` and `PEER_PREFIX` as the last two parameters.
@@ -54,6 +64,7 @@ def from_human(source):
 HUMAN = 'human'   # what every writer files the owner's own words as; `''` is only a pre-column row now
 HUMAN_ROWS = ("source NOT IN (%s) AND (source!='' OR (substr(text,1,1)!='[' AND substr(text,1,?)!=?))"
               % ','.join("'%s'" % s for s in NOT_THE_HUMAN))
+OWNER_ACTED_ROWS = "(source='%s' OR %s)" % (DECIDED, HUMAN_ROWS)   # `owner_acted` as SQL, same two parameters
 
 
 def time_line(now):
@@ -144,7 +155,11 @@ class Store:
                                             -- resident's mail. A compaction restates the human's words as
                                             -- theirs; anything else is labelled as what it is. A row written
                                             -- before the column existed has '' and is read by its text shape.
-                                            source TEXT NOT NULL DEFAULT '');
+                                            source TEXT NOT NULL DEFAULT '',
+                                            -- The inbox row it was filed from: a settle note names the owner's
+                                            -- message by that id (approval.settle `message`), so a compaction
+                                            -- restates the note with it. NULL on a row from before the column.
+                                            inbox INTEGER);
           -- Failures by signature, so "the same failure twice" is a fact about this call, not a mood.
           CREATE TABLE IF NOT EXISTS failures(id INTEGER PRIMARY KEY, goal TEXT, signature TEXT,
                                               count INTEGER, last_error TEXT, ts REAL,
@@ -281,7 +296,8 @@ class Store:
         if not {'done_check', 'steer_seq', 'approach_changes', 'ledger', 'kind', 'wake_at',
                 'wake_note', 'gate', 'plan', 'plan_text', 'session', 'position'} <= have:
             return True
-        for table, name in (('inbox', 'kind'), ('inbox', 'source'), ('steers', 'kind'), ('steers', 'source')):
+        for table, name in (('inbox', 'kind'), ('inbox', 'source'), ('steers', 'kind'), ('steers', 'source'),
+                            ('steers', 'inbox')):
             columns = {r['name'] for r in self.db.execute('PRAGMA table_info(' + table + ')')}
             if columns and name not in columns:
                 return True
@@ -324,7 +340,8 @@ class Store:
             for table, name, decl in (('inbox','kind',"TEXT NOT NULL DEFAULT 'nudge'"),
                                       ('inbox','source',"TEXT NOT NULL DEFAULT ''"),
                                       ('steers','kind',"TEXT NOT NULL DEFAULT 'steer'"),
-                                      ('steers','source',"TEXT NOT NULL DEFAULT ''")):
+                                      ('steers','source',"TEXT NOT NULL DEFAULT ''"),
+                                      ('steers','inbox','INTEGER')):
                 have = {r['name'] for r in self.db.execute('PRAGMA table_info(' + table + ')')}
                 if have and name not in have:
                     self.db.execute('ALTER TABLE ' + table + ' ADD COLUMN ' + name + ' ' + decl)
@@ -403,18 +420,19 @@ class Store:
         sql = ','.join(k + '=?' for k in fields)
         self.db.execute('UPDATE goals SET ' + sql + ' WHERE id=?', [*fields.values(), gid])
 
-    def add_steer(self, gid, text, kind='steer', source=HUMAN):
-        """Keep the words verbatim at goal level, and return the id it was filed under.
+    def add_steer(self, gid, text, kind='steer', source=HUMAN, inbox=None):
+        """Keep the words verbatim at goal level, and return the id it was filed under. `inbox`: the inbox row it
+        came from.
 
         The default is `HUMAN`: every caller that files a row without naming a source is filing the owner's
         words, and `''` now means a pre-column row (#390 review, Ember P2)."""
-        cur = self.db.execute('INSERT INTO steers(goal,text,ts,kind,source) VALUES(?,?,?,?,?)',
-                              (gid, text, time.time(), kind, source or ''))
+        cur = self.db.execute('INSERT INTO steers(goal,text,ts,kind,source,inbox) VALUES(?,?,?,?,?,?)',
+                              (gid, text, time.time(), kind, source or '', inbox))
         return cur.lastrowid
 
     def steers(self, gid):
         return [dict(r) for r in self.db.execute(
-            'SELECT id,text,ts,kind,source FROM steers WHERE goal=? ORDER BY id', (gid,))]
+            'SELECT id,text,ts,kind,source,inbox FROM steers WHERE goal=? ORDER BY id', (gid,))]
 
     def note_failure(self, gid, signature, error):
         """Count one more occurrence of a failure signature and return the new count."""
