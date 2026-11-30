@@ -94,17 +94,19 @@ def withdraw(bridge,rid,goal):
         return value
 
 
-def settle(bridge,rid,goal,by,why):
+def settle(bridge,rid,goal,by,why,message=None):
     """End a pending request without an answer: `by` 'agent' (the model's withdraw tool) or 'owner' (a steer that
     settles it, `agent send --settle`). Its own decision, `settled`, not the cancel tombstone `withdrawn`: a runtime
     from before settling reads `withdrawn` as "cancel the goal and end its grants", and any other value as an invalid
     answer, which only ends the request. An answer or a running claim that got there first is returned instead, and
-    {'decision': 'gone'} when the request file is no longer there (the resident timed it out). Never a yes."""
+    {'decision': 'gone'} when the request file is no longer there (the resident timed it out). Never a yes. `message`:
+    the inbox row of the owner's message that settles it, so the resident restates its note with that message."""
     with locked(bridge,rid):
         existing=response(bridge,rid)
         if existing is not None:return existing
         if not (Path(bridge)/'req'/(rid+'.json')).exists():return dict(id=rid,decision='gone')
         value=dict(id=rid,decision=SETTLED,goal=goal,by=by,rc=125,err=why,ts=time.time())
+        if message is not None:value['message']=message
         write(bridge,rid,value)
         return value
 

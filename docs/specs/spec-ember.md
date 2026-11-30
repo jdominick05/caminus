@@ -166,7 +166,15 @@ Steering runs the other way through the resident's own channel: a message, `/ste
 --steer` reaches the running goal at its next step (the old notes inbox, `env say` / `env-note`, is gone). `--settle ID`
 on the same `send` settles that pending request with the message, after the message is filed: the CLI writes its
 answer as `decision: "settled"`, `by: "owner"` (the agent's own `withdraw` writes `by: "agent"`), which ends only the
-request and is never a yes. Not `withdrawn`, the cancel tombstone: a resident from before settling cancels the goal on
+request and is never a yes. The answer also names the inbox row of the message (`message`); the resident files the
+note it delivers for an owner's settle as kind `settle`, its `request_answered` event names that row and the note's
+(`message`, `note`), and a compaction restates the note with that message (docs/resident-agent.md, "The loop"). For
+a root request or a GitHub hand-off the event also names the tool (`name`), the command or action (`what`), its exit
+code (`rc`) and the last 300 characters of its output (`tail`), each flattened to one line: the finish judge's brief
+lists them, since that answer is filed as the harness's note, not as a steer. A parked (blocking) request writes the
+same event when its answer comes back as the tool's result. The note for one the owner approved, edited or denied is
+filed with `source: "decided"`: not the owner's words (restated and judged as the harness's), but the owner acting
+(`store.owner_acted`: the plain-reply streak, the interrupt hold). Not `withdrawn`, the cancel tombstone: a resident from before settling cancels the goal on
 that, and reads `settled` as an invalid answer, which only ends the request.
 
 Memory: the agent's `~/MEMORY.md` (seeded by `setup` from `ember/prompt.py`'s MEMORY_TEMPLATE) is its

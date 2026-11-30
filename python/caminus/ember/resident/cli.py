@@ -1549,8 +1549,8 @@ def main(argv=None,stdin=None):
                         store.event('episode_resumed',dict(state='working'),a.goal_id)
                     # The owner's own text, filed `HUMAN` so the pre-column shape rule never touches it: a
                     # pasted log line or a `[WIP]` message is still theirs to withdraw (#390 review, Ember P2).
-                    store.db.execute('INSERT INTO inbox(goal,text,kind,source) VALUES(?,?,?,?)',
-                                     (a.goal_id,text,'steer' if a.steer else 'nudge',HUMAN))
+                    mid=store.db.execute('INSERT INTO inbox(goal,text,kind,source) VALUES(?,?,?,?)',
+                                         (a.goal_id,text,'steer' if a.steer else 'nudge',HUMAN)).lastrowid
                     store.event('user_message',dict(text=text,kind='steer' if a.steer else 'nudge'),a.goal_id)
                     # A paused goal keeps the text but will not read it until someone resumes: say so
                     # rather than reporting a delivery the agent will never act on.
@@ -1562,7 +1562,7 @@ def main(argv=None,stdin=None):
                 # that got there first is what stands.
                 settled={}
                 for rid in a.settle:
-                    try:r=approval.settle(bridge,rid,a.goal_id,'owner',"settled by your human's message")
+                    try:r=approval.settle(bridge,rid,a.goal_id,'owner',"settled by your human's message",message=mid)
                     except OSError as e:settled[rid]=f'not settled: {e}';continue
                     d=r.get('decision')
                     settled[rid]=('settled' if d==approval.SETTLED and r.get('by')=='owner' else
