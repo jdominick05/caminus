@@ -1792,8 +1792,8 @@ class Runtime:
                 if count >= 3:
                     self._watchdog(action['goal'], 'the same call failed %d times' % count,
                                    dict(call=signature, error=failure[:200]))
-            except Exception:
-                pass                          # the ledger is a backstop, never a reason to lose the error
+            except Exception as e:            # the ledger is a backstop, never a reason to lose the error: recorded
+                log_failure(self.home, dict(goal=action['goal'], who='ledger', error_type=type(e).__name__, error=str(e)[:300]))
         elif failure and refused:
             # The repeat was refused before it ran. Refusals were not counted, so a model that kept repeating a
             # refused call looped forever and the watchdog never fired: two refusals of the same call pause the goal.
@@ -1802,8 +1802,8 @@ class Runtime:
                 if count >= 2:
                     self._watchdog(action['goal'], 'the same call was retried %d times after failing twice' % count,
                                    dict(call=signature, error=failure[:200]))
-            except Exception:
-                pass
+            except Exception as e:
+                log_failure(self.home, dict(goal=action['goal'], who='ledger', error_type=type(e).__name__, error=str(e)[:300]))
         # The same call again and again, succeeding each time, is a loop the failure ledger never sees (a live goal
         # ran one gate check ten times in 25 s until a person stopped the resident). Polls of a running command and
         # the waiting tools repeat by design and are not counted.

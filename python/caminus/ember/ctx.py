@@ -1,6 +1,7 @@
 """The context budget (docs/specs/spec-ember.md section 10): which servers run on this machine and the context
 window each reports in /props (Caminus sizes it to the cards — not always 262K). The agent reads the same /props
 from inside its own user; `caminus ember ctx` prints it from the harness side."""
+import http.client
 import json
 import urllib.request
 
@@ -16,7 +17,7 @@ def servers(ports=BASE_PORTS, opener=urllib.request.urlopen):
         try:
             with opener(f'http://127.0.0.1:{port}/props', timeout=0.5) as r:
                 p = json.load(r)
-        except Exception:
+        except (OSError, ValueError, http.client.HTTPException):   # (nothing on the port, or an answer that is not JSON)
             continue
         out.append({'port': port, 'model': p.get('model_alias') or p.get('model'), 'n_ctx': props_window(p)})
     return out

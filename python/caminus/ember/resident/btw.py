@@ -6,6 +6,8 @@ state are untouched (an event btw keeps the question and the answer's first 300 
 journal). The runtime's own model answers inside its own window: older context is trimmed until the
 request and a full answer fit.
 """
+from .store import log_failure
+
 KEEP = 20          # newest goal messages that ride along as context
 HEADROOM = 512     # tokens kept for the answer and the request frame
 PROMPT_LIMIT = 8000   # the goal's own words, bounded: a huge goal must not make the brief itself overflow
@@ -60,8 +62,9 @@ def ask(rt, gid, question):
     answer = rt.model.complete(request, None, max_tokens=max_tokens).get('content') or ''
     try:
         rt._meter(gid)                    # a paid brain's side question shows in the spend like any turn
-    except Exception:
-        pass
+    except Exception as e:
+        log_failure(getattr(rt, 'home', None), dict(goal=gid, who='spend', place='btw', error_type=type(e).__name__,
+                                                    error=str(e)[:300]))
     rt.store.event('btw', dict(question=question, answer=answer[:300]), gid)
     return answer
 

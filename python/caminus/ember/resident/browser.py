@@ -353,8 +353,8 @@ class CDP:
                 else:
                     try:
                         self.on_event(msg.get('method'), msg.get('params') or {}, msg.get('sessionId'))
-                    except Exception:
-                        pass
+                    except Exception:   # silent: an event handler's error must not end this reader, which every
+                        pass            # pending call waits on
 
     def _write(self, i, method, params, session):
         m = dict(id=i, method=method, params=params or {})

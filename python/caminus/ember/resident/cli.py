@@ -144,7 +144,7 @@ def _engine_live(home, daemon_alive, opener=None):
                           LIVE_POLL_S, catalog.LOCAL_READ)
         slot = st.get('slot') or {}
         decoded = ((slot.get('next_token') or [{}])[0] or {}).get('n_decoded')
-    except Exception:       # (a status line never fails on a server's answer: no live figure then)
+    except Exception:       # silent: a status line never fails on a server's answer (any shape): no live figure then
         return None
     if not slot.get('is_processing') or not decoded:
         return None

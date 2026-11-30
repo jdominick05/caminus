@@ -396,7 +396,9 @@ The advisor (a stronger model the agent can consult, with a daily cap and calls 
 `caminus ember agent fallback NAME
 --model ... --endpoint ...` adds a second brain used only while the local server is
 down, with its own daily allowance. Every failed or refused remote call is recorded
-in the resident's `failures.jsonl`.
+in the resident's `failures.jsonl`, and so is an error a backstop caught and the turn went on past (`who`: `spend`
+for a spend ledger, `ledger` for the repeat-failure count, `reflection` for a reflection's own event, `sandbox` for
+the downloads kept at a goal's end; `place` names the caller).
 
 ## MCP servers
 
