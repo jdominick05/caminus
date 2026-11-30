@@ -31,6 +31,7 @@ def snapshot(bridge,rid):
     check_id(rid)
     raw=(Path(bridge)/'req'/(rid+'.json')).read_bytes()
     value=json.loads(raw)
+    if not isinstance(value,dict):raise ValueError('bridge request is not an object')
     if value.get('id')!=rid:raise ValueError('bridge request id mismatch')
     return {**value,'_digest':hashlib.sha256(raw).hexdigest()}
 
@@ -84,17 +85,31 @@ def pending_snapshot(bridge,request):
     return current
 
 
-def withdraw(bridge,rid,goal,by='',why='goal cancelled'):
-    """Answer a request with a withdrawal, unless an answer or a running claim got there first (that is returned
-    instead). Without `by` it is the cancel tombstone, and the resident cancels the goal when it reads it. With
-    `by` ('agent': the model's withdraw tool; 'owner': a steer that settles it, `agent send --settle`) only the
-    request ends: the goal goes on, and nothing about a withdrawal is ever a yes."""
+def withdraw(bridge,rid,goal):
     with locked(bridge,rid):
         existing=response(bridge,rid)
         if existing is not None:return existing
-        value=dict(id=rid,decision='withdrawn',goal=goal,rc=125,err=why,ts=time.time(),**({'by':by} if by else {}))
+        value=dict(id=rid,decision='withdrawn',goal=goal,rc=125,err='goal cancelled',ts=time.time())
         write(bridge,rid,value)
         return value
+
+
+def settle(bridge,rid,goal,by,why):
+    """End a pending request without an answer: `by` 'agent' (the model's withdraw tool) or 'owner' (a steer that
+    settles it, `agent send --settle`). Its own decision, `settled`, not the cancel tombstone `withdrawn`: a runtime
+    from before settling reads `withdrawn` as "cancel the goal and end its grants", and any other value as an invalid
+    answer, which only ends the request. An answer or a running claim that got there first is returned instead, and
+    {'decision': 'gone'} when the request file is no longer there (the resident timed it out). Never a yes."""
+    with locked(bridge,rid):
+        existing=response(bridge,rid)
+        if existing is not None:return existing
+        if not (Path(bridge)/'req'/(rid+'.json')).exists():return dict(id=rid,decision='gone')
+        value=dict(id=rid,decision=SETTLED,goal=goal,by=by,rc=125,err=why,ts=time.time())
+        write(bridge,rid,value)
+        return value
+
+
+SETTLED='settled'
 
 
 def waiting(bridge,agent):
@@ -164,27 +179,29 @@ SAID='said.json'   # in the agent's home: the owner's last message to it (agent 
 
 def presence(folder,name=PRESENCE):
     """(seen, back) from a presence stamp, or None when none has been written (unknown: a question then waits its
-    plain question_timeout, as before the stamp existed). The panel's stamp is in the bridge; a panel that is open
-    but has had no input yet writes seen 0, which is unknown too."""
+    plain question_timeout, as before the stamp existed). The panel's stamp is in the bridge."""
     try:
         value=json.loads((Path(folder)/name).read_text())
         seen=float(value['seen']);back=float(value.get('back') or 0)
     except (OSError,ValueError,TypeError,KeyError):
         return None
-    return (seen,back) if seen>0 else None
+    return seen,back
 
 
-LISTENING_FRESH=180   # seconds: the panel restamps `listening` every minute while it shows a session (emberbridge.go)
+LISTENING='listening.json'   # in the bridge: {agent: {ts, notify}} from each panel showing that session (emberbridge.go)
+LISTENING_FRESH=180   # seconds: a panel restamps it every minute while it shows the session
 
 
 def listening(bridge,agent,now=None):
-    """Seconds since a panel last showed this agent's session (and so its need_you reports, which it notifies), or
-    None when no panel has said so (none ran since the stamp existed, or one older than it): unknown, not nobody."""
+    """(seconds since a panel last showed this agent's session, whether that panel's desktop notifications are on),
+    or None when no panel has said so (none ran since the stamp existed, or one older than it): unknown, not nobody.
+    Its own file: a runtime from before it reads presence.json, where a stamp with no input would read as away."""
     try:
-        seen=float(json.loads((Path(bridge)/PRESENCE).read_text())['listening'][agent])
-    except (OSError,ValueError,TypeError,KeyError):
+        value=json.loads((Path(bridge)/LISTENING).read_text())[agent]
+        seen,notify=float(value['ts']),value.get('notify') is True
+    except (OSError,ValueError,TypeError,KeyError,AttributeError):
         return None
-    return max(0.0,(time.time() if now is None else now)-seen)
+    return max(0.0,(time.time() if now is None else now)-seen),notify
 
 
 def said_after(wait):

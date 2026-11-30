@@ -123,15 +123,19 @@ agent is told it is pending, works on what does not need the answer, and gets
 the answer as a message (`wait` with `until message` sleeps until it arrives);
 it cannot finish while a request is open. Timeouts: see "When you are away".
 Desktop notifications announce what needs you (`CAMINUS_PANEL_NOTIFY=0`
-turns them off). `caminus ember agent status NAME --json` lists the open requests under `waiting`
-(read from the bridge requests themselves: goal, tool, id, the question or command, `approval`, `ts`, `expires`), for
-an owner who drives the agent from the command line. A request ends without an answer two ways: the agent's
-`withdraw` (it no longer needs it), or your message that settles it, `agent send NAME --goal-id GOAL --steer
---settle ID "TEXT"` (the id from `waiting`; repeat `--settle` for more): the request leaves the queue, the agent is
-told your message settles it, and a withdrawn request is never a yes (a root command is not run). The same question
-asked again while it is open (the same goal and the same words, case and spacing aside) returns the open request
-instead of filing another. A `need_you` report says whether a panel is open on the session (the panel stamps
-`listening` in the bridge's `presence.json` while it shows one), so the agent is not told "your human is notified"
+turns them off). `caminus ember agent status NAME --json` lists, under `waiting`, the open requests this resident's
+tools filed (`ask_user`, `ask_root`, `github_handoff`; read from the bridge request files themselves: goal, tool, id,
+the question or command, `approval`, `ts`, `expires`), for an owner who drives the agent from the command line. A
+request filed from the agent account's own shell (`ask-root`, `env-ask`) names no resident and is not listed there;
+the panel and `caminus ember watch` show it. A request ends without an answer two ways: the agent's `withdraw` (it no
+longer needs it), or your message that settles it, `agent send NAME --goal-id GOAL --steer --settle ID "TEXT"` (the id
+from `waiting`; repeat `--settle` for more). Every id is checked before the message is filed, and each is settled after
+it: the result says per id whether it was settled, or not (already answered, timed out, the bridge busy). A settled
+request leaves the queue, the agent is told your message settles it, and it is never a yes (a root command is not
+run). The same question asked again while it is open (the same goal, words and choices, case and spacing aside)
+returns the open request instead of filing another; asked again as a permission question, the open one becomes one.
+A `need_you` report says whether a panel is open on the session and whether its desktop notifications are on (the
+panel stamps the bridge's `listening.json` while it shows one), so the agent is not told "your human is notified"
 when nothing is listening.
 
 Question tool arguments are rendered as the interactive question rather than raw

@@ -439,7 +439,7 @@ func TestAnApprovalQuestionPreselectsNothingAndSaysItsTimeoutIsNo(t *testing.T) 
 		{Seq: 3, Goal: "original", Kind: "tool_result", Data: map[string]any{"name": "ask_user", "result": map[string]any{
 			"id": "q9", "decision": "answered", "by": "timeout", "answer": "Treat this as NO"}}},
 		{Seq: 4, Goal: "original", Kind: "question", Data: map[string]any{"id": "q8", "text": "Which one?"}},
-		{Seq: 5, Goal: "original", Kind: "request_answered", Data: map[string]any{"request": "q8", "decision": "withdrawn", "by": "owner"}},
+		{Seq: 5, Goal: "original", Kind: "request_answered", Data: map[string]any{"request": "q8", "decision": "settled", "by": "owner"}},
 	}
 	out := m.requestOutcomes()
 	if out["q9"] != "timed out (no)" || out["q8"] != "withdrawn" {
@@ -449,38 +449,41 @@ func TestAnApprovalQuestionPreselectsNothingAndSaysItsTimeoutIsNo(t *testing.T) 
 
 func TestAPanelShowingASessionStampsThatItListens(t *testing.T) {
 	bridge := t.TempDir()
-	var p presence
-	at := time.Unix(10000, 0)
-	p.listen("resident", at)
-	p.sync(bridge)
-	read := func() presence {
-		var f presence
-		data, _ := os.ReadFile(filepath.Join(bridge, "presence.json"))
+	read := func() map[string]listenStamp {
+		f := map[string]listenStamp{}
+		data, _ := os.ReadFile(filepath.Join(bridge, "listening.json"))
 		_ = json.Unmarshal(data, &f)
 		return f
 	}
-	if f := read(); f.Listening["resident"] != 10000 || f.Seen != 0 {
-		t.Fatalf("a session in view is stamped at once, with no input claimed: %+v", f)
+	var l listening
+	at := time.Unix(10000, 0)
+	l.listen("resident", at)
+	l.sync(bridge)
+	if f := read(); f["resident"].Ts != 10000 || f["resident"].Notify {
+		t.Fatalf("a session in view is stamped at once, notifications off in a test binary: %+v", f)
 	}
-	p.listen("resident", at.Add(30*time.Second))
-	p.sync(bridge)
-	if f := read(); f.Listening["resident"] != 10000 {
+	if _, err := os.Stat(filepath.Join(bridge, "presence.json")); err == nil {
+		t.Fatal("no presence stamp without input: an older runtime read seen 0 as away")
+	}
+	l.listen("resident", at.Add(30*time.Second))
+	l.sync(bridge)
+	if f := read(); f["resident"].Ts != 10000 {
 		t.Fatalf("restamped at most every minute: %+v", f)
 	}
-	other := presence{Listening: map[string]float64{"peer": 10050}} // another panel's session
-	other.own = 10050
+	var other listening // another panel's session
+	other.listen("peer", time.Unix(10050, 0))
 	other.sync(bridge)
-	p.listen("resident", at.Add(61*time.Second))
-	p.sync(bridge)
-	if f := read(); f.Listening["resident"] != 10061 || f.Listening["peer"] != 10050 {
+	l.listen("resident", at.Add(61*time.Second))
+	l.sync(bridge)
+	if f := read(); f["resident"].Ts != 10061 || f["peer"].Ts != 10050 {
 		t.Fatalf("a minute on it is restamped, keeping the other panel's: %+v", f)
 	}
 	m, b := promptFixture(t)
 	m.notifyResident(nil) // (each resident refresh of the session in view: what notifies its need_you reports)
 	m.refreshLocal()
-	var f presence
-	data, _ := os.ReadFile(filepath.Join(b, "presence.json"))
-	if json.Unmarshal(data, &f) != nil || f.Listening[m.agentName] == 0 || m.agentName == "" {
+	f := map[string]listenStamp{}
+	data, _ := os.ReadFile(filepath.Join(b, "listening.json"))
+	if json.Unmarshal(data, &f) != nil || m.agentName == "" || f[m.agentName].Ts == 0 {
 		t.Fatalf("the session in view is stamped as listened to: %s", data)
 	}
 }

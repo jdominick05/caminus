@@ -68,11 +68,12 @@ The agent user files a request; only the harness side answers and executes. File
 - `req/<id>.json`: `{'id', 'pid', 'user', 'cwd', 'cmd', 'ts'}` — written by the agent side (`ask-root CMD...`, or
   `caminus ember ask-root CMD...` when the package is installed in that user).
 - `res/<id>.json`: `{'id', 'decision', 'cmd', 'approved_by', 'rc', 'out', 'err', 'ts'}` — written by the harness side.
-- `presence.json`: `{'seen', 'back', 'listening'}` — written by the panel on your keys and mouse: the last input, and the
-  first input after more than 5 minutes without one (`seen` 0: no input yet). The resident reads it to know whether you
-  are at the screen (§9). `listening` maps each agent whose session a panel shows (and so notifies its `need_you`
-  reports) to when it last did, restamped every minute; a `need_you` report says no panel reaches you when the agent's
-  stamp is older than 3 minutes, and that it is unknown when there is none.
+- `presence.json`: `{'seen', 'back'}` — written by the panel on your keys and mouse: the last input, and the first input
+  after more than 5 minutes without one. The resident reads it to know whether you are at the screen (§9).
+- `listening.json`: `{agent: {'ts', 'notify'}}` — each agent whose session a panel shows (and so notifies its
+  `need_you` reports), when it last did (restamped every minute) and whether its desktop notifications are on. A
+  `need_you` report says no panel reaches you when the agent's stamp is older than 3 minutes, and that it is unknown
+  when there is none. Its own file: in `presence.json`, a stamp with no input would read as away to an older resident.
 - `said.json` in the agent's home: `{'seen', 'back'}` for your messages (`agent send`, which the panel's composer uses
   too), stamped by the CLI as the agent (the bridge's `presence.json` is the panel's to write).
 - A question's request also carries `approval: true` when it asks permission: its timeout is no, so the panel
@@ -162,9 +163,10 @@ Root requests and GitHub hand-offs always time out after `question_timeout`: sil
 
 Steering runs the other way through the resident's own channel: a message, `/steer` or `caminus ember agent send
 --steer` reaches the running goal at its next step (the old notes inbox, `env say` / `env-note`, is gone). `--settle ID`
-on the same `send` settles that pending request with the message: the CLI writes its answer as a withdrawal
-(`decision: "withdrawn"`, `by: "owner"`; the agent's own `withdraw` writes `by: "agent"`), which ends only the request,
-never the goal (a withdrawal without `by` is the cancel tombstone) and is never a yes.
+on the same `send` settles that pending request with the message, after the message is filed: the CLI writes its
+answer as `decision: "settled"`, `by: "owner"` (the agent's own `withdraw` writes `by: "agent"`), which ends only the
+request and is never a yes. Not `withdrawn`, the cancel tombstone: a resident from before settling cancels the goal on
+that, and reads `settled` as an invalid answer, which only ends the request.
 
 Memory: the agent's `~/MEMORY.md` (seeded by `setup` from `ember/prompt.py`'s MEMORY_TEMPLATE) is its
 persistent, self-writable memory; ROBOTS.md tells it to read it every task and append learnings. `caminus ember

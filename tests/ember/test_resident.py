@@ -6102,7 +6102,8 @@ for line in sys.stdin:
             gid=rt.store.enqueue('Ask two things.')
             ids=[r['request'] for r in self._run(rt,gid,'wait')('ask_user')]
             self.assertEqual(len(ids),2)
-            waiting=self.cmd('status')['waiting']
+            (self.bridge/'req'/'notalist.json').write_text('[]');(self.bridge/'req'/'astring.json').write_text('"x"')
+            waiting=self.cmd('status')['waiting']   # (a malformed request file is not one that waits, and no crash)
             self.assertEqual([(w['bridge_id'],w['goal'],w['name'],w['kind']) for w in waiting],
                              [(ids[0],gid,'ask_user','question'),(ids[1],gid,'ask_user','question')])
             req=json.loads((self.bridge/'req'/(ids[0]+'.json')).read_text())
@@ -6121,11 +6122,11 @@ for line in sys.stdin:
         self.assertIn(('ask_root',parked['id']),names.values())
         # and a steer settles a parked one too: the tool result is the owner's withdrawal, the command is not run
         rid=next(k for k,v in names.items() if v==('ask_root',parked['id']))
-        self.assertEqual(self.cmd('send',['--goal-id',parked['id'],'--steer','--settle',rid,'Skip jq.'])['settled'],{rid:'withdrawn'})
+        self.assertEqual(self.cmd('send',['--goal-id',parked['id'],'--steer','--settle',rid,'Skip jq.'])['settled'],{rid:'settled'})
         self.replies(call('finish',dict(summary='Skipped jq.')))
         self.cmd('once',['--goal-id',parked['id']])
         res=[e['data']['result'] for e in self.cmd('events') if e['kind']=='tool_result' and e['data']['name']=='ask_root'][-1]
-        self.assertEqual((res['decision'],res['by']),('withdrawn','owner'))
+        self.assertEqual((res['decision'],res['by']),('settled','owner'))
         self.assertIn('never a yes',res['note']);self.assertIn('NOT run',res['note'])
 
     def test_the_agent_withdraws_its_own_request_and_then_finishes(self):
@@ -6142,7 +6143,7 @@ for line in sys.stdin:
             self.assertNotIn('error',results('finish')[0],'nothing is open, so finish is not refused')
             self.assertEqual(rt.store.goal(gid)['state'],'completed','a withdrawal is not a cancel')
             res=json.loads((self.bridge/'res'/(rid+'.json')).read_text())
-            self.assertEqual((res['decision'],res['by'],res['err']),('withdrawn','agent','answered in your message'))
+            self.assertEqual((res['decision'],res['by'],res['err']),('settled','agent','answered in your message'))
             self.assertEqual(self.cmd('status')['waiting'],[],'out of the queue')
             # only its own goal's pending requests: an unknown id is refused with what is pending
             with self.assertRaisesRegex(ValueError,'no pending request nope on this goal'):rt._withdraw(gid,'nope','x')
@@ -6176,7 +6177,10 @@ for line in sys.stdin:
             self.assertNotEqual(bad.returncode,0);self.assertIn('not a pending request of this goal',bad.stdout+bad.stderr)
             self.assertEqual(rt.store.db.execute("SELECT count(*) FROM inbox WHERE goal=? AND text='x'",(gid,)).fetchone()[0],0)
             out=self.cmd('send',['--goal-id',gid,'--steer','--settle',rid,'No: push to dev, not main.'])
-            self.assertEqual(out['settled'],{rid:'withdrawn'})
+            self.assertEqual(out['settled'],{rid:'settled'})
+            res=approval.response(self.bridge,rid)
+            self.assertEqual((res['decision'],res['by']),('settled','owner'),
+                             'not `withdrawn`: a runtime from before settling reads that as cancel the goal')
             self.assertEqual(self.cmd('status')['waiting'],[],'settled: out of the queue at once')
             for _ in range(6):
                 if len(results('finish'))>1:break
@@ -6189,27 +6193,51 @@ for line in sys.stdin:
             self.assertEqual(note['source'],'harness','the note is the harness, the owner\'s words are their steer')
             self.assertIn('never a yes',note['text']);self.assertIn('Follow what their message says',note['text'])
             ev=[e['data'] for e in rt.store.events(limit=100000) if e['kind']=='request_answered']
-            self.assertEqual((ev[-1]['request'],ev[-1]['decision'],ev[-1]['by']),(rid,'withdrawn','owner'))
+            self.assertEqual((ev[-1]['request'],ev[-1]['decision'],ev[-1]['by']),(rid,'settled','owner'))
+            # two settles, the second busy (its lock held): the steer is filed first, so the first settle's note
+            # never names a message that was rolled back, and each id says what came of it
+            gid2=rt.store.enqueue('Two questions.')
+            self.replies(call('ask_user',dict(question='Tabs or spaces?')),call('ask_user',dict(question='Which licence?')),
+                         call('wait',dict(until='time',target='0',timeout=1)))
+            a,b=[r['request'] for r in self._run(rt,gid2,'wait')('ask_user')]
+            import fcntl
+            with open(self.bridge/'req'/(b+'.lock'),'a') as held:
+                fcntl.flock(held,fcntl.LOCK_EX)
+                out=self.cmd('send',['--goal-id',gid2,'--steer','--settle',a,'--settle',b,'Spaces; MIT.'],timeout=30)
+            self.assertEqual(out['settled'][a],'settled');self.assertIn('not settled',out['settled'][b])
+            self.assertEqual(rt.store.db.execute("SELECT count(*) FROM inbox WHERE goal=? AND text='Spaces; MIT.'",(gid2,)).fetchone()[0],1)
+            self.assertIsNone(approval.response(self.bridge,b),'the busy one stays pending')
+            # one the resident timed out in between (its file gone) is said so, not claimed settled
+            (self.bridge/'req'/(b+'.json')).unlink()
+            self.assertEqual(approval.settle(self.bridge,b,gid2,'owner','x'),dict(id=b,decision='gone'))
+            self.assertIsNone(approval.response(self.bridge,b))
         finally:rt.mail.close();rt.store.close()
 
     def test_a_repeat_question_returns_the_open_request(self):
         self._nonblocking()
         q='May I delete the  old builds?'
-        self.replies(call('ask_user',dict(question=q,choices=['yes','no'],approval=True)),
-                     call('ask_user',dict(question='may i DELETE the old builds? ',choices=['yes','no'],approval=True)),
+        self.replies(call('ask_user',dict(question=q,choices=['yes','no'],recommended='yes')),
+                     call('ask_user',dict(question='may i DELETE the old builds? ',choices=['Yes','no '],approval=True)),
+                     call('ask_user',dict(question=q,choices=['yes','no','later'])),
                      call('ask_user',dict(question='May I delete the old logs?',choices=['yes','no'])),
                      call('wait',dict(until='time',target='0',timeout=1)))
         rt=Runtime(self.home)
         try:
             gid=rt.store.enqueue('Free some disk.')
             asked=self._run(rt,gid,'wait')('ask_user')
-            self.assertEqual(len(asked),3)
+            self.assertEqual(len(asked),4)
             self.assertEqual((asked[1]['request'],asked[1].get('repeat')),(asked[0]['request'],True),
-                             'same goal, same words (case and spacing aside): the open request, not a second one')
-            self.assertIn('still open',asked[1]['note'])
-            self.assertNotEqual(asked[2]['request'],asked[0]['request'],'another question is filed')
-            self.assertEqual(len(list((self.bridge/'req').glob('*.json'))),2)
-            self.assertEqual(len(rt.open_requests(gid)),2)
+                             'same goal, same words and choices (case and spacing aside): the open request, not a second one')
+            self.assertIn('still open',asked[1]['note']);self.assertIn('no answer in time means NO',asked[1]['note'])
+            # asked again as an approval: the open one is one now, in its file (the panel) and its stored call (the timeout)
+            self.assertIs(json.loads((self.bridge/'req'/(asked[0]['request']+'.json')).read_text()).get('approval'),True)
+            row=next(json.loads(r['data']) for r in rt.store.db.execute("SELECT data FROM requests WHERE kind='bridge'")
+                     if json.loads(r['data'])['rid']==asked[0]['request'])
+            self.assertIs(row['args'].get('approval'),True)
+            self.assertNotEqual(asked[2]['request'],asked[0]['request'],'other choices: another question')
+            self.assertNotEqual(asked[3]['request'],asked[0]['request'],'another question is filed')
+            self.assertEqual(len(list((self.bridge/'req').glob('*.json'))),3)
+            self.assertEqual(len(rt.open_requests(gid)),3)
         finally:rt.mail.close();rt.store.close()
 
     def test_a_cli_message_counts_as_the_owner_being_there(self):
@@ -6223,6 +6251,11 @@ for line in sys.stdin:
         self.assertEqual(approval.wait_left(ts,1900,wait,cap,None,said=(50,50)),(0,False),
                          'an old message (every goal starts with one) is not away: no panel stamp waits the plain timeout')
         # `send` stamps it in the agent's home (the bridge's presence.json is the panel's to write)
+        first=self.cmd('send',['First.'])['id'];(self.home/approval.SAID).unlink()
+        refused=subprocess.run(self.argv('send',['--goal-id',first,'--settle','0123456789abcdef','x']),
+                               capture_output=True,text=True,timeout=15)
+        self.assertNotEqual(refused.returncode,0)
+        self.assertIsNone(approval.presence(self.home,approval.SAID),'a refused message is not the owner being there')
         gid=self.cmd('send',['Look at the logs.'])['id']
         said=approval.presence(self.home,approval.SAID)
         self.assertIsNotNone(said);self.assertLess(abs(said[0]-time.time()),30)
@@ -6258,13 +6291,17 @@ for line in sys.stdin:
             self.bridge.mkdir(parents=True,exist_ok=True)
             note=lambda:agenda.report(rt,gid,'need_you','I need the key')['note']
             self.assertIn('is unknown',note(),'no panel has stamped: unknown, never "notified"')
-            stamp=lambda at:(self.bridge/approval.PRESENCE).write_text(json.dumps(dict(seen=0,back=0,listening={rt.config['name']:at})))
+            stamp=lambda at,notify=True:(self.bridge/approval.LISTENING).write_text(
+                json.dumps({rt.config['name']:dict(ts=at,notify=notify),'other':dict(ts=time.time(),notify=True)}))
             stamp(time.time()-20)
             self.assertIn('your human is notified',note())
+            stamp(time.time()-20,notify=False)
+            self.assertIn('desktop notifications are off',note());self.assertNotIn('notified',note())
             stamp(time.time()-3600)
             self.assertIn('no panel has been open on this session for 60 min, so nothing notifies',note())
+            (self.bridge/approval.LISTENING).write_text('[]')
+            self.assertIn('is unknown',note(),'a broken stamp is unknown')
             self.assertEqual(agenda.report(rt,gid,'fyi','fine')['note'],'in the digest')
-            self.assertIsNone(approval.presence(self.bridge),'an open panel with no input yet says nothing about presence')
         finally:rt.mail.close();rt.store.close()
 
     def test_the_per_turn_gate_skips_read_only_commands_and_backs_off_a_slow_gate(self):

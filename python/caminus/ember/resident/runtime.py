@@ -275,7 +275,7 @@ TRUNCATION_LIMIT = 3     # replies in a row cut off at the output limit before a
 
 
 def withdrawn_note(name, rid, by):
-    """The message a withdrawn request leaves (approval.withdraw with `by`): never an answer, never a yes."""
+    """The message a settled request leaves (approval.settle): never an answer, never a yes."""
     what = {'ask_root': 'root request', 'github_handoff': 'GitHub hand-off'}.get(name, 'question')
     undone = {'ask_root': ' The command was NOT run.', 'github_handoff': ' Nothing was done on GitHub.'}.get(name, '')
     if by == 'owner':
@@ -785,7 +785,7 @@ class Runtime:
             if result is None:
                 continue
             what = {'ask_root': 'root request', 'github_handoff': 'GitHub hand-off'}.get(d['name'], 'question')
-            if result.get('decision') == 'withdrawn':
+            if result.get('decision') == approval.SETTLED:
                 text = withdrawn_note(d['name'], d['rid'], result.get('by'))
             else:
                 text = f"[answer to your {what} {d['rid']}] " + json.dumps(result, ensure_ascii=False)[:6000]
@@ -807,19 +807,38 @@ class Runtime:
             "SELECT data FROM requests WHERE goal=? AND kind='bridge' AND state='new'", (gid,))]
 
     def _same_question(self, action, args):
-        """The id of this goal's open ask_user request with the same question (whitespace and case set aside), or
-        None. Only a call not yet filed (no bridge id) and only the non-blocking requests (a blocking one parks the
-        goal, so it cannot be asked twice)."""
+        """The id of this goal's open ask_user request with the same question and the same choices (whitespace and
+        case set aside), or None. Only a call not yet filed (no bridge id) and only the non-blocking requests (a
+        blocking one parks the goal, so it cannot be asked twice). Asked again as an approval, the open one becomes
+        an approval (its file and its stored call), so its timeout is NO; an approval asked again without the flag
+        stays one."""
         if action['name'] != 'ask_user' or action['bridge_id']:
             return None
         norm = lambda q: ' '.join(str(q or '').split()).casefold()
-        want = norm(args.get('question'))
-        for r in self.store.db.execute("SELECT data FROM requests WHERE goal=? AND kind='bridge' AND state='new' "
+        same = lambda a: (norm(a.get('question')), [norm(c) for c in a.get('choices') or []])
+        for r in self.store.db.execute("SELECT id,data FROM requests WHERE goal=? AND kind='bridge' AND state='new' "
                                        'ORDER BY id', (action['goal'],)):
             d = json.loads(r['data'])
-            if d.get('name') == 'ask_user' and norm((d.get('args') or {}).get('question')) == want:
-                return d['rid']
+            old = d.get('args') or {}
+            if d.get('name') != 'ask_user' or same(old) != same(args):
+                continue
+            if args.get('approval') and not old.get('approval'):
+                self._make_approval(r['id'], d)
+            return d['rid']
         return None
+
+    def _make_approval(self, row, d):
+        """A pending question becomes a permission request: approval in its request file (the panel then preselects
+        nothing and says a timeout is no) and in the stored call _unanswered reads at the timeout."""
+        bridge = Path(self.config['bridge']).expanduser()
+        req = bridge / 'req' / (d['rid'] + '.json')
+        with approval.locked(bridge, d['rid']):
+            if approval.response(bridge, d['rid']) is None and req.exists():
+                value = json.loads(req.read_text())
+                value['approval'] = True
+                atomic_json(req, value, mode=0o660, group=req.parent.stat().st_gid)
+        d = dict(d, args=dict(d['args'], approval=True))
+        self.store.db.execute('UPDATE requests SET data=? WHERE id=?', (json.dumps(d), row))
 
     def _withdraw(self, gid, rid, reason):
         """The withdraw tool: end one of this goal's pending requests the model no longer needs (answered in a
@@ -832,13 +851,15 @@ class Runtime:
             raise ValueError(f'no pending request {rid} on this goal'
                              + (f" (pending: {', '.join(open_)})" if open_ else ' (none is pending)'))
         why = str(reason or '').strip()[:500] or 'withdrawn by the agent'
-        result = approval.withdraw(Path(self.config['bridge']).expanduser(), rid, gid, by='agent', why=why)
-        if result.get('decision') != 'withdrawn' or result.get('by') != 'agent':
+        result = approval.settle(Path(self.config['bridge']).expanduser(), rid, gid, 'agent', why)
+        if result.get('decision') == 'gone':
+            return dict(withdrawn=False, request=rid, note='it is no longer pending: its outcome arrives as a message')
+        if result.get('decision') != approval.SETTLED or result.get('by') != 'agent':
             return dict(withdrawn=False, request=rid,
                         note='your human answered it first (or its root command is running): the answer arrives as '
                              'a message')
         self.store.settle_request(row['id'], 'done')
-        self.store.event('request_answered', dict(request=rid, decision='withdrawn', by='agent', reason=why), gid)
+        self.store.event('request_answered', dict(request=rid, decision=approval.SETTLED, by='agent', reason=why), gid)
         return dict(withdrawn=True, request=rid,
                     note="it is out of your human's queue and finish no longer waits for it; no answer will come")
 
@@ -893,10 +914,10 @@ class Runtime:
                 if park:
                     self.store.update(action['goal'],state='waiting_root')
                 return None
-            if result.get('id')==rid and result.get('decision')=='withdrawn' and result.get('by') in ('agent', 'owner'):
-                # settled without an answer (approval.withdraw): the goal goes on, and a parked step reads the same
-                # note poll_requests delivers
-                return dict(result, note=withdrawn_note(action['name'], rid, result['by']))
+            if result.get('id')==rid and result.get('decision')==approval.SETTLED:
+                # ended without an answer (approval.settle): the goal goes on, and a parked step reads the same note
+                # poll_requests delivers
+                return dict(result, note=withdrawn_note(action['name'], rid, result.get('by')))
             if result.get('id')==rid and result.get('decision')=='withdrawn':
                 self.store.update(action['goal'],state='cancelled')
                 self.store.end_grants(action['goal'])
@@ -1578,7 +1599,9 @@ class Runtime:
                     # are set aside): the open request, not a second one (one approval was asked four times)
                     result = dict(pending=True, request=same, repeat=True,
                                   note=f'you already asked this (request {same}) and it is still open: its answer '
-                                       'arrives as a message. Do not ask again; withdraw it if you no longer need it.')
+                                       'arrives as a message. Do not ask again; withdraw it if you no longer need it.'
+                                       + (' It is a permission request now: no answer in time means NO.'
+                                          if args.get('approval') else ''))
                 elif name in ('ask_user', 'ask_root', 'github_handoff'):
                     blocking = not self.config.get('nonblocking_approvals', True) or self.free.is_free(action['goal'])
                     result = self._bridge(action, args, park=blocking)

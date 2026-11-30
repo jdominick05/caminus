@@ -1524,7 +1524,7 @@ def main(argv=None,stdin=None):
                 time.sleep(max(.02,a.interval))
         if a.op in ('send','once'):
             text=(stdin or sys.stdin).read() if a.stdin else a.goal if a.goal is not None else a.text
-            if a.op=='send':   # the owner is here: an open question takes the present wait (approval.wait_left)
+            def said():   # a message filed: the owner is here, so an open question takes the present wait
                 from .runtime import QUESTION_TIMEOUT
                 approval.stamp_said(home,float(json.loads((home/'config.json').read_text()).get('question_timeout',QUESTION_TIMEOUT)))
             if a.op=='send' and a.goal_id:
@@ -1555,12 +1555,18 @@ def main(argv=None,stdin=None):
                     # A paused goal keeps the text but will not read it until someone resumes: say so
                     # rather than reporting a delivery the agent will never act on.
                     resume_required=state in ('paused','error','waiting_user','waiting_root')
-                    # the steer settles them: a withdrawal by the owner, which the resident delivers as a note after
-                    # the steer and which ends only the request (an answer that got there first stays the answer)
-                    settled={rid:approval.withdraw(bridge,rid,a.goal_id,by='owner',why="settled by your human's message")
-                             for rid in a.settle}
-                    settled={rid:'withdrawn' if r.get('by')=='owner' else 'already '+str(r.get('decision'))
-                             for rid,r in settled.items()}
+                said()
+                # Then the steer settles them, once it is filed (a settle before a steer that rolled back told the
+                # agent to follow a message it never got): approval.settle ends only the request, which the resident
+                # delivers as a note after the steer. Each says what came of it: an answer or the resident's timeout
+                # that got there first is what stands.
+                settled={}
+                for rid in a.settle:
+                    try:r=approval.settle(bridge,rid,a.goal_id,'owner',"settled by your human's message")
+                    except OSError as e:settled[rid]=f'not settled: {e}';continue
+                    d=r.get('decision')
+                    settled[rid]=('settled' if d==approval.SETTLED and r.get('by')=='owner' else
+                                  'not settled: no longer pending (it timed out)' if d=='gone' else f'not settled: already {d}')
                 emit(dict(id=a.goal_id,queued=True,resume_required=resume_required,**({'settled':settled} if settled else {})),
                      a.json);store.close();return 0
             if getattr(a,'settle',None):raise ValueError('--settle goes with --goal-id: it settles a request of the goal you steer')
@@ -1572,6 +1578,7 @@ def main(argv=None,stdin=None):
                 gid=store.enqueue(text or '',getattr(a,'max_steps',None),getattr(a,'max_seconds',None),
                                   plan=1 if a.plan else 0)
             if a.op=='send':
+                said()
                 out=dict(id=gid,state='queued')
                 try:running=alive(json.loads((home/'heartbeat.json').read_text()).get('pid'))
                 except (OSError,ValueError,AttributeError):running=False

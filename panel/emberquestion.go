@@ -465,7 +465,7 @@ func outcomeText(question bool, decision, answer string, rc any, by string) stri
 		return "recommended (timed out)"
 	case by == "timeout":
 		return "timed out (no)"
-	case decision == "withdrawn": // cancelled with its goal, or settled by a steer or the agent: never a yes
+	case decision == "withdrawn" || decision == "settled": // cancelled with its goal; settled by a steer or the agent
 		return "withdrawn"
 	case question && strings.TrimSpace(answer) != "":
 		return answer + " (you)"

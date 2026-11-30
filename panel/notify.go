@@ -17,11 +17,20 @@ import (
 	"time"
 )
 
+// notifyOn says whether a notification would reach the desktop (the listening stamp tells the resident).
+// Never from a test binary: the suite drives fake root requests and goals, and each one reached the owner's desktop
+// as a real notification.
+func notifyOn() bool {
+	if os.Getenv("CAMINUS_PANEL_NOTIFY") == "0" || testing.Testing() || demoMode {
+		return false
+	}
+	_, err := exec.LookPath("notify-send")
+	return err == nil
+}
+
 // notifyRun shows one notification; tests replace it.
 var notifyRun = func(urgency, title, body string) {
-	// Never from a test binary: the suite drives fake root requests and goals, and each one reached the owner's
-	// desktop as a real notification.
-	if os.Getenv("CAMINUS_PANEL_NOTIFY") == "0" || testing.Testing() || demoMode {
+	if !notifyOn() {
 		return
 	}
 	if path, err := exec.LookPath("notify-send"); err == nil {
@@ -79,7 +88,7 @@ func (m *emberModel) notifyRequests() {
 // notifyResident: need_you reports and goals reaching a stop.
 func (m *emberModel) notifyResident(events []residentEvent) {
 	agent := m.agentName
-	m.presence.listen(agent, time.Now()) // (the resident's need_you says whether a panel reaches the human)
+	m.listening.listen(agent, time.Now()) // (the resident's need_you says whether a panel reaches the human)
 	for _, e := range events {
 		if e.Kind == "report" && e.Data["level"] == "need_you" {
 			text, _ := e.Data["text"].(string)

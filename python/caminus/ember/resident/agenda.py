@@ -36,15 +36,18 @@ def _reach(rt):
     """What a need_you reaches, as far as the bridge can tell (approval.listening): it said "your human is notified"
     with no panel running, so a CLI-only owner learned of it only when they read the events."""
     try:
-        since = approval.listening(Path(rt.config['bridge']).expanduser(), rt.config['name'])
+        heard = approval.listening(Path(rt.config['bridge']).expanduser(), rt.config['name'])
     except KeyError:
-        since = None
+        heard = None
     later = ('they see it when they next open the panel or read agent status or events. Keep the rest of the goal '
              'moving, and put what you need from them in STATE.md and your finish')
-    if since is None:
+    if heard is None:
         return 'recorded; no panel has said it is open on this session, so whether your human is notified is unknown: ' + later
+    since, notify = heard
     if since <= approval.LISTENING_FRESH:
-        return 'your human is notified: a panel is open on this session'
+        return ('your human is notified: a panel is open on this session' if notify else
+                'a panel is open on this session and shows it, but its desktop notifications are off: your human sees '
+                'it when they look at the panel')
     return (f'recorded, but no panel has been open on this session for {round(since / 60)} min, so nothing notifies '
             'your human now: ' + later)
 

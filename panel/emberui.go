@@ -104,7 +104,8 @@ type emberModel struct {
 	notes          notifier // desktop notifications already shown (notify.go)
 	user           string
 	bridge         string
-	presence       presence // the human's last input, stamped in the bridge for the resident (emberbridge.go)
+	presence       presence  // the human's last input, stamped in the bridge for the resident (emberbridge.go)
+	listening      listening // the sessions this panel shows, stamped in the bridge for the resident's need_you
 	auditPath      string
 	key            string
 	cli            []string
@@ -978,6 +979,7 @@ func (m emberModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 func (m *emberModel) refreshLocal() {
 	m.presence.sync(m.bridge)
+	m.listening.sync(m.bridge)
 	reqs, err := loadRequests(m.bridge)
 	if err == nil {
 		var vis []emberReq
