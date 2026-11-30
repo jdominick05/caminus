@@ -62,6 +62,87 @@ func TestChatRetainsTranscriptAndScrollAnchorOnRefresh(t *testing.T) {
 	}
 }
 
+// (#358) A paused goal earlier in the list must not shadow the one that is working: the header, the task list
+// and the composer followed the paused goal while the transcript streamed the working one.
+func TestTheHeaderAndTasksFollowTheWorkingGoalNotAPausedOne(t *testing.T) {
+	m := chatFixture(t)
+	m.resident.DaemonAlive = true
+	m.resident.Goals = []residentGoal{
+		{ID: "041c4309aa", State: "paused", Prompt: "the weekly SIM backlog", Steps: 41},
+		{ID: "e0990951bb", State: "working", Prompt: "fix the ember bugs", Steps: 7},
+	}
+	m.goalSel, m.chat.target = 0, "041c4309aa" // as a refresh left it: the paused goal shown
+	m.residentEvents = []residentEvent{
+		{Seq: 5, Goal: "e0990951bb", Kind: "todo", Data: map[string]any{"items": []any{
+			map[string]any{"text": "open the PR", "state": "in_progress"},
+		}}},
+	}
+	m.receiveResident(residentMsg{agent: "resident", status: m.resident, events: []residentEvent{
+		{Seq: 6, Goal: "e0990951bb", Kind: "assistant", Data: map[string]any{"content": "pushing the branch"}},
+	}})
+	if g := m.selectedResidentGoal(); g == nil || g.ID != "e0990951bb" {
+		t.Fatalf("the selection followed %v, want the working goal", g)
+	}
+	if m.chat.target != "e0990951bb" {
+		t.Fatalf("the composer targets %q, want the working goal", m.chat.target)
+	}
+	h := ansi.Strip(m.chatHead(140))
+	if !strings.Contains(h, "fix the ember bugs") || strings.Contains(h, "weekly SIM backlog") {
+		t.Fatalf("the header speaks about the working goal:\n%s", h)
+	}
+	if strings.Contains(h, "paused") {
+		t.Fatalf("the header shows the paused goal's state:\n%s", h)
+	}
+	if p := ansi.Strip(m.sidePanel(40, 8)); !strings.Contains(p, "open the PR") {
+		t.Fatalf("the tasks are the working goal's:\n%s", p)
+	}
+	if title := m.composerTitle(); title != "to goal e0990951" {
+		t.Fatalf("the composer says %q, want the working goal", title)
+	}
+}
+
+// (#358) A goal picked by hand in the overlay stays shown, and the header says it is not the running one, so
+// "paused" never reads as what the agent is doing.
+func TestTheHeaderMarksAGoalPickedByHandAsNotTheRunningOne(t *testing.T) {
+	m := chatFixture(t)
+	m.resident.DaemonAlive = true
+	m.resident.Goals = []residentGoal{
+		{ID: "041c4309aa", State: "paused", Prompt: "the weekly SIM backlog", Steps: 41},
+		{ID: "e0990951bb", State: "working", Prompt: "fix the ember bugs", Steps: 7},
+	}
+	m.chat.pickedGoal = "041c4309aa" // chosen in the Goals overlay: a refresh does not move off it
+	m.goalSel = 0
+	m.receiveResident(residentMsg{agent: "resident", status: m.resident, events: []residentEvent{
+		{Seq: 6, Goal: "e0990951bb", Kind: "assistant", Data: map[string]any{"content": "pushing the branch"}},
+	}})
+	if g := m.selectedResidentGoal(); g == nil || g.ID != "041c4309aa" {
+		t.Fatalf("a goal picked by hand moved to %v", g)
+	}
+	h := ansi.Strip(m.chatHead(140))
+	if !strings.Contains(h, "viewing paused") || !strings.Contains(h, "e0990951 working") {
+		t.Fatalf("the header marks the picked goal as not the running one:\n%s", h)
+	}
+}
+
+// (#358) A stopped daemon runs nothing: its goals' last states are stale, so a refresh must not follow a goal
+// whose state still says "working" over the one the owner is reading.
+func TestAStoppedDaemonDoesNotFollowAStaleWorkingGoal(t *testing.T) {
+	m := chatFixture(t)
+	m.resident.DaemonAlive = false
+	m.resident.Goals = []residentGoal{
+		{ID: "041c4309aa", State: "paused", Prompt: "the weekly SIM backlog", Steps: 41},
+		{ID: "e0990951bb", State: "working", Prompt: "fix the ember bugs", Steps: 7},
+	}
+	m.goalSel, m.chat.target = 0, "041c4309aa"
+	m.receiveResident(residentMsg{agent: "resident", status: m.resident})
+	if g := m.selectedResidentGoal(); g == nil || g.ID != "041c4309aa" {
+		t.Fatalf("a stopped daemon moved the shown goal to %v", g)
+	}
+	if m.chat.target != "041c4309aa" {
+		t.Fatalf("a stopped daemon retargeted the composer to %q", m.chat.target)
+	}
+}
+
 func TestChatComposerCapturesTargetAndKeepsFailedDraft(t *testing.T) {
 	m := chatFixture(t)
 	m.chat.compose.SetValue("Use existing tools.\nKeep café and 漢字 intact.")
@@ -361,10 +442,13 @@ func TestSlashAutocompleteMatchesAndTabCycles(t *testing.T) {
 	if got := slashMatches("/se"); fmt.Sprint(sortedCopy(got)) != "[/sessions]" {
 		t.Fatalf("unexpected matches: %v", got)
 	}
+	if got := slashMatches("/si"); fmt.Sprint(sortedCopy(got)) != "[/sim]" {
+		t.Fatalf("unexpected matches: %v", got)
+	}
 	if got := slashMatches("/st"); fmt.Sprint(sortedCopy(got)) != "[/start /steer /studio]" {
 		t.Fatalf("unexpected matches: %v", got)
 	}
-	if got := slashMatches("/s"); fmt.Sprint(sortedCopy(got)) != "[/sessions /start /steer /studio]" {
+	if got := slashMatches("/s"); fmt.Sprint(sortedCopy(got)) != "[/sessions /sim /start /steer /studio]" {
 		t.Fatalf("unexpected matches: %v", got)
 	}
 	for _, draft := range []string{"", "hello", "/remember queue pace", "/new\nsome goal"} {
@@ -373,7 +457,7 @@ func TestSlashAutocompleteMatchesAndTabCycles(t *testing.T) {
 		}
 	}
 	for _, c := range slashCommands {
-		if !strings.Contains("/help /quit /new /approvals /sessions /remember /goals /start /cancel /compact /resume /theme /deny /steer /memory /context /model /advisor /effort /pause /halt /studio /btw /diff /rewind /plan /panel /", c.name+" ") {
+		if !strings.Contains("/help /quit /new /approvals /sessions /remember /sim /goals /start /cancel /compact /resume /theme /deny /steer /memory /context /model /advisor /effort /pause /halt /studio /btw /diff /rewind /plan /panel /", c.name+" ") {
 			t.Fatalf("autocomplete offers %q, which chatSlash does not handle", c.name)
 		}
 	}
@@ -387,13 +471,18 @@ func TestSlashAutocompleteMatchesAndTabCycles(t *testing.T) {
 	}
 	next, done = m.cycleSlash()
 	m = next.(emberModel)
-	if !done || m.chat.compose.Value() != "/start " {
+	if !done || m.chat.compose.Value() != "/sim " {
 		t.Fatalf("second Tab gave %q", m.chat.compose.Value())
 	}
 	next, done = m.cycleSlash()
 	m = next.(emberModel)
-	if !done || m.chat.compose.Value() != "/steer " {
+	if !done || m.chat.compose.Value() != "/start " {
 		t.Fatalf("third Tab gave %q", m.chat.compose.Value())
+	}
+	next, done = m.cycleSlash()
+	m = next.(emberModel)
+	if !done || m.chat.compose.Value() != "/steer " {
+		t.Fatalf("fourth Tab gave %q", m.chat.compose.Value())
 	}
 	m.chat.compose.SetValue("/new steer me")
 	next, done = m.cycleSlash()
@@ -1796,6 +1885,101 @@ func TestStatusLineShowsSpendOnAPaidBrain(t *testing.T) {
 	}
 }
 
+// (#334) the side panel said "listening (free time runs on its own schedule)" and nothing else did; the status
+// line's online segment carries that note now that the panel keeps tasks only.
+func TestTheStatusLineCarriesTheFreeTimeNote(t *testing.T) {
+	old := g
+	defer func() { g = old }()
+	g = glyphTiers["unicode"]
+	m := chatFixture(t)
+	// a goal is working: the note is not said (free time runs only with no goal in view)
+	m.resident.OnlineS, m.resident.DaemonAlive = 18*60, true
+	if foot := ansi.Strip(m.chatFoot(200)); !strings.Contains(foot, "online 18m") || strings.Contains(foot, "free time") {
+		t.Fatalf("a working goal is no free time: %q", foot)
+	}
+	// the goal completed and nothing else is in view: the online segment says free time runs
+	m.receiveResident(residentMsg{agent: "resident", status: residentStatus{Name: "resident", Model: "local-model", Context: 1048574,
+		DaemonAlive: true, LastEvent: 2, OnlineS: 18 * 60, Goals: []residentGoal{{ID: "original", State: "completed", Prompt: "a goal"}}}})
+	if foot := ansi.Strip(m.chatFoot(200)); !strings.Contains(foot, "online 18m") || !strings.Contains(foot, "free time runs on its own schedule") {
+		t.Fatalf("the free-time note is gone with the panel's now section: %q", foot)
+	}
+	// a stopped daemon runs no free time at all, and the online clock hides with it
+	m.receiveResident(residentMsg{agent: "resident", status: residentStatus{Name: "resident", Model: "local-model", Context: 1048574,
+		DaemonAlive: false, LastEvent: 3, OnlineS: 18 * 60, Goals: []residentGoal{{ID: "original", State: "completed", Prompt: "a goal"}}}})
+	if foot := ansi.Strip(m.chatFoot(200)); strings.Contains(foot, "free time") || strings.Contains(foot, "online ") {
+		t.Fatalf("a stopped daemon shows no online clock and no free time: %q", foot)
+	}
+}
+
+// (#334) the free-time note rides in the status line, but it must never push the online clock out. footBar drops the
+// newest segment when the line is short of room, so while the note sat inside the clock's segment the longer segment
+// took the clock away with it at 160 columns. The clock must read the same with and without the note, at every width.
+func TestTheFreeTimeNoteNeverTakesTheOnlineClockWithIt(t *testing.T) {
+	old := g
+	defer func() { g = old }()
+	g = glyphTiers["unicode"]
+	plain := status{brain: "local-model", cwd: "~/homes/agent/caminus", used: 1000, window: 1048574,
+		usd: -1, usdDay: -1, speed: replySpeed{write: 31, read: 1240, source: "engine"},
+		queue: 0, compactions: 0, online: 18 * 60, cacheHit: -1, keys: []string{"ctrl+n new", "tab goals"}}
+	noted := plain
+	noted.freeTime = true
+	shown := 0
+	for w := 60; w <= 220; w += 4 {
+		without, with := ansi.Strip(statusLine(plain, w)), ansi.Strip(statusLine(noted, w))
+		clock := strings.Contains(without, "online 18m")
+		if got := strings.Contains(with, "online 18m"); got != clock {
+			t.Fatalf("at %d columns the free-time note changed whether the online clock shows (%v with the note, %v without): %q", w, got, clock, with)
+		}
+		if strings.Contains(with, "free time runs on its own schedule") {
+			shown++
+			if !clock {
+				t.Fatalf("at %d columns the note shows without the clock it belongs to: %q", w, with)
+			}
+		}
+	}
+	if shown == 0 {
+		t.Fatal("the note never showed at any width: the status line lost it")
+	}
+}
+
+// (#334) the side panel's now section showed the running command on a wide terminal at any height; the activity
+// line took that state over, so its small-terminal height gate must not hide it there now that the panel is gone.
+func TestAWideShortTerminalKeepsTheActivityLine(t *testing.T) {
+	old := g
+	defer func() { g = old }()
+	g = glyphTiers["unicode"]
+	m := chatFixture(t)
+	m.width, m.height = 160, 18
+	m.syncChat()
+	m.chat.group.running, m.chat.group.runningSince = "make test", float64(time.Now().Unix())
+	if m.sideWidth() == 0 {
+		t.Fatalf("160 columns must show the side panel (sideWidth %d)", m.sideWidth())
+	}
+	frame := ansi.Strip(m.render())
+	if !strings.Contains(frame, "make test") {
+		t.Fatalf("a wide terminal under 20 rows lost the running command with the panel's now section:\n%s", frame)
+	}
+	if rows := strings.Split(frame, "\n"); len(rows) > m.height {
+		t.Fatalf("%d rows overflow %d with the activity line:\n%s", len(rows), m.height, frame)
+	}
+	// a narrow terminal is unchanged: under 20 rows it keeps its rows and draws no activity line (the todo line above
+	// the composer still names the running command, which is not the activity line)
+	n := chatFixture(t)
+	n.width, n.height = 100, 18
+	n.syncChat()
+	n.chat.group.running, n.chat.group.runningSince = "make test", float64(time.Now().Unix())
+	if n.sideWidth() != 0 {
+		t.Fatalf("100 columns must not show the side panel (sideWidth %d)", n.sideWidth())
+	}
+	act := strings.TrimSpace(ansi.Strip(n.activityLine(max(18, n.width-2))))
+	if act == "" {
+		t.Fatal("the fixture has no activity line to test the narrow gate with")
+	}
+	if frame := ansi.Strip(n.render()); strings.Contains(frame, act) {
+		t.Fatalf("a narrow small terminal drew the activity line it keeps its rows from (%q):\n%s", act, frame)
+	}
+}
+
 func TestNotificationsOncePerItemAndNotForWhatWasAlreadyThere(t *testing.T) {
 	var got []string
 	old := notifyRun
@@ -1810,7 +1994,7 @@ func TestNotificationsOncePerItemAndNotForWhatWasAlreadyThere(t *testing.T) {
 	m.reqs = append(m.reqs, emberReq{ID: "new", Cmd: "apt-get install jq"})
 	m.notifyRequests()
 	m.notifyRequests()
-	if len(got) != 1 || !strings.Contains(got[0], "critical|Caminus: root approval needed|apt-get install jq") {
+	if len(got) != 1 || !strings.Contains(got[0], "critical|Ember: root approval needed|apt-get install jq") {
 		t.Fatalf("one notification for the new root request: %v", got)
 	}
 	m.notifyResident(nil) // first pass: silent
@@ -2134,7 +2318,7 @@ func TestAWideTerminalPutsTasksAtTheTopRight(t *testing.T) {
 	side := func(row string) string { return ansi.Cut(row, m.transcriptWidth(max(20, m.width)), m.width) } // the right column's cells
 	frame := ansi.Strip(m.render())
 	rows := fits(frame)
-	for _, want := range []string{"tasks  1 of 3 done", "◐ write the CLI", "now", "make test", "Checking the CVEs."} {
+	for _, want := range []string{"tasks  1 of 3 done", "◐ write the CLI", "make test", "Checking the CVEs."} {
 		if !strings.Contains(frame, want) {
 			t.Fatalf("missing %q:\n%s", want, frame)
 		}
@@ -2143,6 +2327,13 @@ func TestAWideTerminalPutsTasksAtTheTopRight(t *testing.T) {
 	top := lipgloss.Height(m.chatHead(m.width))
 	if s := side(rows[top]); !strings.Contains(s, "tasks  1 of 3 done") {
 		t.Fatalf("the first row of the right column is the tasks heading, got %q:\n%s", s, frame)
+	}
+	// (#334) tasks only: the live state lives in the activity line above the composer, so no "now" section sits
+	// under the tasks (it showed "between steps" while the activity line had the turn running)
+	for i := top; i < len(rows); i++ {
+		if s := strings.TrimSpace(side(rows[i])); strings.HasPrefix(s, "now ") {
+			t.Fatalf("the side panel carries a now section again (row %d): %q", i, s)
+		}
 	}
 	if strings.Contains(frame, "thoughts") || strings.Contains(frame, "first the NVD feed") || strings.Contains(frame, "tabbed") {
 		t.Fatalf("no thoughts box on a wide terminal:\n%s", frame)
@@ -2345,7 +2536,7 @@ func TestDragSelectsAndCopiesInEveryAreaOfTheScreen(t *testing.T) {
 		{name: "side pane", from: "tasks  3 of 4", to: "◐ run the tests",
 			want: "tasks  3 of 4 done\n ● read inventory.py\n ● state the done check\n ● fix total_value\n ◐ run the tests",
 			not:  []string{"FAILED", "test_stock", "edit"}},
-		{name: "header", from: "CAMINUS", to: "● working", want: "CAMINUS · resident ● working"},
+		{name: "header", from: "EMBER", to: "● working", want: "EMBER · resident ● working"},
 		{name: "status line", from: "◈ swift-1.5", to: "42 tok/s", want: "◈ swift-1.5 · 9K/32K ▓▓░░░░░░ · ⇢ read 771 · write 42 tok/s"},
 		{name: "typing box", from: "╭─ to goal", to: "! for shell mode",
 			want: "to goal g1\n› message the agent · Enter nudges · /steer redirects · ! for shell mode"},
@@ -2845,6 +3036,34 @@ func TestAStoppedDaemonShowsStoppedNotItsGoalsLastState(t *testing.T) {
 	}
 }
 
+func TestTheTabTitleIsGlyphNameStateAndEmber(t *testing.T) {
+	saved := g
+	defer func() { g = saved }()
+	g = glyphTiers["unicode"] // (the default tier: a saved choice in the human's config is not this test's input)
+	m := chatFixture(t)
+	cases := []struct {
+		name string
+		set  func(*emberModel)
+		want string
+	}{
+		{"loading", func(m *emberModel) { m.statusAt = time.Time{} }, "◌ resident · loading · ember"},
+		{"working", func(m *emberModel) {}, "● resident · working · ember"},
+		{"thinking", func(m *emberModel) { m.chat.live = residentLive{active: true} }, "● resident · thinking · ember"},
+		{"writing", func(m *emberModel) { m.chat.live = residentLive{active: true, text: "a reply"} }, "● resident · writing · ember"},
+		{"idle", func(m *emberModel) { m.resident.Goals = nil }, "○ resident · idle · ember"},
+		{"stopped", func(m *emberModel) { m.resident.DaemonAlive = false }, "○ resident · stopped · ember"},
+		{"needs you", func(m *emberModel) { m.resident.Goals = []residentGoal{{ID: "g", State: "waiting_user"}} }, "✗ resident · needs you · ember"},
+	}
+	for _, c := range cases {
+		mm := m
+		mm.resident.Goals = append([]residentGoal(nil), m.resident.Goals...)
+		c.set(&mm)
+		if got := ansi.Strip(mm.windowTitle()); got != c.want {
+			t.Fatalf("%s: tab title %q, want %q", c.name, got, c.want)
+		}
+	}
+}
+
 func TestTheBadgeKeepsThePillWhole(t *testing.T) {
 	saved := g
 	defer func() { g = saved }()
@@ -3233,6 +3452,51 @@ func TestHeaderShowsWhatAReAimedGoalWorksTowardNow(t *testing.T) {
 	}
 	if h := ansi.Strip(m.chatHead(140)); !strings.Contains(h, "↪ review caminus") || strings.Contains(h, "block breaking") {
 		t.Fatalf("the header shows the redirect, not the first prompt: %s", h)
+	}
+	// A steer redirects the plan inside the goal it was sent to; it never becomes what the goal works toward, even
+	// when a new done check follows it. A denial redirect (the human says "no, do this instead" to a root request)
+	// is written kind='steer', via='denial' by the runtime and is a steer too: the header keeps the goal.
+	m.receiveResident(residentMsg{agent: "resident", status: m.resident, events: []residentEvent{
+		{Seq: 20, Goal: "original", Kind: "user_message",
+			Data: map[string]any{"text": "Two process changes from the maintainer, one of them urgent.", "kind": "steer"}},
+		{Seq: 21, Goal: "original", Kind: "done_check", Data: map[string]any{"check": "the urgent change is in"}},
+		{Seq: 22, Goal: "original", Kind: "user_message",
+			Data: map[string]any{"text": "use the static binary instead", "kind": "steer", "via": "denial"}},
+		{Seq: 23, Goal: "original", Kind: "done_check", Data: map[string]any{"check": "no apt package is added"}},
+	}})
+	if aim, re := m.goalAim(&g); !re || aim != "review caminus and embers design" {
+		t.Fatalf("a steer or a denial redirect redirects the plan, not the goal: %q %v", aim, re)
+	}
+	if h := ansi.Strip(m.chatHead(140)); !strings.Contains(h, "↪ review caminus") || strings.Contains(h, "static binary") {
+		t.Fatalf("the header keeps the goal, and no steer replaces it: %s", h)
+	}
+	// the steer itself is not lost: it shows once, in the transcript, marked as the human's steer
+	m.render() // (the transcript is built as it is drawn)
+	body := ansi.Strip(m.chat.content)
+	if !strings.Contains(body, "you · steer") || strings.Count(body, "Two process changes") != 1 {
+		t.Fatalf("the steer shows once in the transcript:\n%s", body)
+	}
+}
+
+// An Ember session names itself EMBER wherever it draws it: the header and the drawn frame. The Caminus panel and
+// the top screen keep CAMINUS, which is the engine's name, not the harness's (issue #340). A notification's title
+// is checked once, in TestNotificationsOncePerItemAndNotForWhatWasAlreadyThere.
+func TestAnEmberSessionNamesItselfEmber(t *testing.T) {
+	m := chatFixture(t)
+	m.width, m.height = 140, 30
+	head := ansi.Strip(m.chatHead(140))
+	if !strings.HasPrefix(head, "EMBER · resident") {
+		t.Fatalf("the header's brand is the harness's own name:\n%s", head)
+	}
+	if strings.Contains(head, "CAMINUS") {
+		t.Fatalf("an Ember session still calls itself CAMINUS:\n%s", head)
+	}
+	if frame := ansi.Strip(m.render()); strings.Contains(frame, "CAMINUS · resident") {
+		t.Fatalf("the drawn session calls itself CAMINUS:\n%s", frame)
+	}
+	// the engine's own screens keep their name (the top screen draws CAMINUS · top)
+	if top, _ := screenHeader("CAMINUS", "top", "idle", lipgloss.NewStyle(), "", "", 80); !strings.HasPrefix(ansi.Strip(top), "CAMINUS · top idle") {
+		t.Fatalf("the Caminus top screen is still CAMINUS:\n%s", top)
 	}
 }
 
@@ -3803,6 +4067,51 @@ func TestTheStatusLineShowsWhereTheAgentWorks(t *testing.T) {
 	foot := ansi.Strip(m.chatFoot(m.width))
 	if i, j := strings.Index(foot, "~/homes/resident/tests"), strings.Index(foot, "/"+"0"); i < 0 || (j >= 0 && j < i) {
 		t.Fatalf("the folder sits left of the context pill:\n%s", foot)
+	}
+}
+
+func TestTheStatusLineExpandsTheRuntimesVariablesInALeadingCd(t *testing.T) {
+	m := chatFixture(t)
+	m.resident.Home = "/srv/agent/homes/resident"
+	call := func(args string) residentEvent {
+		return residentEvent{Kind: "assistant", Data: map[string]any{"tool_calls": []any{map[string]any{
+			"function": map[string]any{"name": "terminal", "arguments": args}}}}}
+	}
+	// #310: terminal.py sets env["WORKSPACE"] = the session's home and runs the command through a shell, so a
+	// leading `cd "$WORKSPACE/..."` really changes the folder. The status line showed the literal "$WORKSPACE".
+	for _, c := range []struct{ command, want string }{
+		{`cd "$WORKSPACE/caminus" && git status`, "~/homes/resident/caminus"},
+		{`cd ${WORKSPACE}/caminus && git status`, "~/homes/resident/caminus"},
+		{`cd "$HOME/projects" && ls`, "~/projects"},
+		{`cd ${HOME} && ls`, "~"},
+	} {
+		m.residentEvents = []residentEvent{call(fmt.Sprintf(`{"command":%q}`, c.command))}
+		if got := m.agentCwd(); got != c.want {
+			t.Fatalf("%s: %q, want %q", c.command, got, c.want)
+		}
+	}
+	// The quote context decides expansion, as it does in the shell: a variable inside single quotes is a literal
+	// part of the folder's name (the shell expands nothing there), and a word stitched from quoted and unquoted
+	// pieces expands exactly as the shell would expand it, with no quote left behind. Trimming the outer quotes
+	// instead expanded '$WORKSPACE' and carried the inner quotes into the path.
+	for _, c := range []struct{ command, want string }{
+		{`cd "$WORKSPACE"'/caminus' && git status`, "~/homes/resident/caminus"},
+		{`cd '$WORKSPACE'/x && ls`, `~/homes/resident/$WORKSPACE/x`},
+		{`cd "$HOME"'/projects' && ls`, "~/projects"},
+	} {
+		m.residentEvents = []residentEvent{call(fmt.Sprintf(`{"command":%q}`, c.command))}
+		if got := m.agentCwd(); got != c.want {
+			t.Fatalf("%s: %q, want %q", c.command, got, c.want)
+		}
+	}
+	for _, command := range []string{
+		`cd "$OTHER/x" && ls`, `cd "$(pwd)/x" && ls`, "cd `pwd`/x && ls",
+		"cd ${WORKSPACE:-/tmp} && ls", `cd $WORKSPACEFOO/x && ls`,
+	} {
+		m.residentEvents = []residentEvent{call(fmt.Sprintf(`{"command":%q,"cwd":"~/projects/inventory"}`, command))}
+		if got := m.agentCwd(); got != "~/projects/inventory" {
+			t.Fatalf("%s: the folder stays where it was, not %q", command, got)
+		}
 	}
 }
 

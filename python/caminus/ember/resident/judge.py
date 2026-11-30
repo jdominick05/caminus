@@ -32,11 +32,15 @@ import re
 import subprocess
 import time
 
+from .store import from_human, todo_mark
+
 GATE_TIMEOUT = 600
 JUDGE_LIMIT = 3
 WAIT_LIMIT = 6
 EVIDENCE_RESULTS = 12
 JUDGE_IMAGES = 4          # newest images the agent read that go with the brief to a judge that can see
+VERDICTS = ('met', 'not_yet', 'wait')     # what a judge may say ('impossible' is read as not_yet)
+STORED = VERDICTS + ('unread',)           # every verdict a `judged` event carries: the three, plus the two failure arms
 
 # advising rounds per goal before a run of refusals pauses it (each round: the advisor's, or a fresh look)
 ADVISE_ROUNDS = 3
@@ -54,6 +58,9 @@ Evidence rules:
 - A command's exit code and output, a file's content, a test result: these are evidence.
 - An approval or decision by the human needs a real human message in the steers, not the agent's say-so.
 - The done check and every steer must be satisfied, not most of them.
+- The agent's own todo list (its plan) is part of the brief. An item it still has open is work the agent itself says is
+  not done: say not_yet unless the finish's LEFT OPEN accounts for every open item, or the evidence shows the item no
+  longer applies.
 - If the work is done but the proof depends on something still running or not yet observable (a build, a test run,
   CI, a service starting, a scheduled job), say wait, and name what to wait for.
 - You never decide that a goal cannot be done. If the agent says it cannot be done, or gives up, that is not evidence
@@ -171,9 +178,20 @@ def evidence(rt, gid, summary, open_work, images=None, sees=False):
     evidence."""
     g = rt.store.goal(gid)
     parts = ['GOAL:\n' + g['prompt'][:4000], 'DONE CHECK:\n' + (g.get('done_check') or '(none)')]
-    steers = [s['text'] for s in rt.store.steers(gid)]
+    steers = [s['text'] for s in rt.store.steers(gid) if from_human(s.get('source'))]
     if steers:
         parts.append('HUMAN STEERS (newest last):\n' + '\n'.join('- ' + s[:600] for s in steers[-10:]))
+    # The agent's own plan, which this brief was missing: a goal passed its gate and finished with five of six todo
+    # items open, because the one thing that decides "done" was never shown the list. An item the agent left open is
+    # work the agent itself says is not done.
+    todo = rt.store.todo(gid)
+    if todo['items']:
+        left = [it for it in todo['items'] if it['state'] != 'done']
+        parts.append("The agent's own plan (its todo list; it writes and updates this):\n"
+                     + '\n'.join('- ' + todo_mark(it['state']) + ' ' + it['text'] for it in todo['items'])
+                     + (f'\n{len(left)} still open' if left else '\nall done'))
+        if todo['blockers']:
+            parts.append('WHAT THE AGENT SAYS BLOCKS IT NOW:\n' + '\n'.join('- ' + str(b)[:300] for b in todo['blockers']))
     events = rt.store.db.execute(
         "SELECT kind,data FROM events WHERE goal=? AND kind IN ('verified','tool_result') ORDER BY seq DESC LIMIT ?",
         (gid, EVIDENCE_RESULTS * 2)).fetchall()
@@ -225,15 +243,22 @@ def evidence(rt, gid, summary, open_work, images=None, sees=False):
     return '\n\n'.join(parts)
 
 
-def verdict(text):
+def object_in(text):
+    """The JSON object in a model reply, or None: a fenced block or a sentence around it is tolerated. The judge's
+    verdict and the reflection's proposal have the same shape, so both read it here."""
     m = re.search(r'\{.*\}', text or '', re.S)
     if not m:
         return None
     try:
-        v = json.loads(m.group(0))
+        d = json.loads(m.group(0))
     except ValueError:
         return None
-    if v.get('verdict') not in ('met', 'not_yet', 'wait', 'impossible'):
+    return d if isinstance(d, dict) else None
+
+
+def verdict(text):
+    v = object_in(text)
+    if v is None or v.get('verdict') not in VERDICTS + ('impossible',):
         return None
     # (the judge does not declare goals impossible: a model that still says so is read as not yet done)
     return dict(verdict='not_yet' if v['verdict'] == 'impossible' else v['verdict'], reason=str(v.get('reason', ''))[:1000])

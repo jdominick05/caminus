@@ -122,20 +122,25 @@ func stateStyle(state string) (string, lipgloss.Style) {
 	return g.idle, lipgloss.NewStyle().Foreground(cMuted)
 }
 
-// shellHeader: the agent, its state, what it is doing, and on the right the step count.
-func shellHeader(agent, state, goal string, steps, w int) string {
+// shellHeader: the agent, its state, what it is doing, and on the right the step count. The brand is the harness's
+// own name: an Ember session says EMBER, never CAMINUS (the Caminus panel and its top screen keep CAMINUS). cut
+// reports that the header truncated the goal off its title line to fit the width: a caller that has to know whether
+// the goal is whole on the title line reads that, never a marker in the drawn string, because a goal may hold a "…"
+// of its own.
+func shellHeader(agent, state, goal string, steps, w int) (head string, cut bool) {
 	icon, st := stateStyle(state)
 	detail := ""
 	if goal != "" {
 		detail = lipgloss.NewStyle().Foreground(cBlue).Render(goal)
 	}
-	return screenHeader(agent, icon+" "+strings.ReplaceAll(state, "_", " "), st, detail, emberDim.Render(plural(steps, "step", "steps")), w)
+	return screenHeader("EMBER", agent, icon+" "+strings.ReplaceAll(state, "_", " "), st, detail, emberDim.Render(plural(steps, "step", "steps")), w)
 }
 
-// screenHeader is every screen's first two lines (the env chat, caminus panel, caminus top): CAMINUS · what · its
-// state in its one colour · dim details, something on the right, and a chrome rule under it.
-func screenHeader(what, state string, st lipgloss.Style, detail, right string, w int) string {
-	left := emberTitle.Render("CAMINUS") + emberDim.Render(" · ") + lipgloss.NewStyle().Foreground(cText).Render(what)
+// screenHeader is every screen's first two lines (the env chat, caminus panel, caminus top): the brand · what · its
+// state in its one colour · dim details, something on the right, and a chrome rule under it. cut reports that the
+// left side was truncated with a "…" to leave room for right.
+func screenHeader(brand, what, state string, st lipgloss.Style, detail, right string, w int) (head string, cut bool) {
+	left := emberTitle.Render(brand) + emberDim.Render(" · ") + lipgloss.NewStyle().Foreground(cText).Render(what)
 	if state != "" {
 		left += " " + st.Render(state)
 	}
@@ -144,10 +149,12 @@ func screenHeader(what, state string, st lipgloss.Style, detail, right string, w
 	}
 	gap := w - lipgloss.Width(left) - lipgloss.Width(right)
 	if gap < 1 {
-		left = ansi.Truncate(left, max(1, w-lipgloss.Width(right)-2), "…")
+		limit := max(1, w-lipgloss.Width(right)-2)
+		cut = lipgloss.Width(left) > limit
+		left = ansi.Truncate(left, limit, "…")
 		gap = max(1, w-lipgloss.Width(left)-lipgloss.Width(right))
 	}
-	return left + strings.Repeat(" ", gap) + right + "\n" + lipgloss.NewStyle().Foreground(cGray).Render(strings.Repeat("─", w))
+	return left + strings.Repeat(" ", gap) + right + "\n" + lipgloss.NewStyle().Foreground(cGray).Render(strings.Repeat("─", w)), cut
 }
 
 // shellMessage: a turn of the conversation, with a thin rule instead of a box.
@@ -397,6 +404,7 @@ type status struct {
 	queue        int
 	compactions  int     // times this goal's history was compacted; -1 hides the bubble (no goal in view)
 	online       float64 // how long the agent has been online, seconds; 0 hides it
+	freeTime     bool    // no goal in view and the daemon listens: the free-time schedule is on
 	cacheHit     float64 // today's input from the prompt cache, 0-1; negative hides it
 	keys         []string
 }
@@ -463,6 +471,12 @@ func statusLine(s status, w int) string {
 	}
 	if s.online > 0 {
 		segs = append(segs, strings.TrimSpace(g.online+" online "+upFor(s.online)))
+	}
+	if s.online > 0 && s.freeTime {
+		// (#334) the one line the side panel's now section alone carried. Its own segment, after the online clock:
+		// footBar drops the newest segment first when the line is short of room, so a narrow terminal loses the note
+		// before it loses the clock (inside the clock's segment, the longer segment took both away at 160 columns).
+		segs = append(segs, "free time runs on its own schedule")
 	}
 
 	return footBar(segs, s.keys, w)

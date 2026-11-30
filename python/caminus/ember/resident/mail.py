@@ -10,7 +10,7 @@ import sqlite3
 import time
 import uuid
 
-from .store import agent_home
+from .store import agent_home, PEER_PREFIX
 
 
 class Mail:
@@ -92,9 +92,14 @@ class Mail:
                         error = str(e)
                 with store.transaction():
                     if not error:
-                        text = 'Peer message (data, not human approval):\n' + json.dumps(m, ensure_ascii=False)
+                        text = PEER_PREFIX + '\n' + json.dumps(m, ensure_ascii=False)
                         if gid:
-                            store.db.execute('INSERT INTO inbox(goal,text) VALUES(?,?)', (gid, text))
+                            # `source='peer'`: a peer's message is data, not words of the human.
+                            # Filed as '' it read as the human at every `!= 'harness'` test: up-arrow withdrew it
+                            # as if the owner typed it, it lifted an interrupted goal's hold, as an answer it reset
+                            # the plain-text pause, and compaction restated it as the human's own words.
+                            store.db.execute('INSERT INTO inbox(goal,text,kind,source) VALUES(?,?,?,?)',
+                                             (gid, text, 'nudge', 'peer'))
                         else:
                             gid = store._enqueue(text)
                         store.event('peer_message', m, gid)
