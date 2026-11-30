@@ -187,9 +187,19 @@ def evidence(rt, gid, summary, open_work, images=None, sees=False):
     for r in rt.store.db.execute("SELECT data FROM events WHERE goal=? AND kind='request_answered' ORDER BY seq", (gid,)):
         d = json.loads(r['data'])
         if d.get('name') in ('ask_root', 'github_handoff'):
-            who = ('no answer from the human (not run)' if d.get('by') == 'timeout' else
-                   'the human ' + {'approved': 'approved', 'edited': 'approved, edited', 'denied': 'denied'}.get(
-                       d.get('decision'), str(d.get('decision'))))
+            # only approved, edited and denied are the human's decisions; a settle is never a yes, and a withdraw is
+            # the agent's own
+            decision, by = d.get('decision'), d.get('by')
+            if by == 'timeout':
+                who = 'no answer from the human (not run)'
+            elif decision in ('approved', 'edited', 'denied'):
+                who = 'the human ' + {'edited': 'approved, edited'}.get(decision, decision)
+            elif by == 'agent':
+                who = 'withdrawn by the agent (not run)'
+            elif by == 'owner':
+                who = "ended by the human's message (not run, and not an approval)"
+            else:
+                who = 'ended, not by the human (%s; not run)' % decision
             decided.append(f"- {who}: {d.get('what', '')}" + (f" (exit {d['rc']})" if d.get('rc') is not None else '')
                            + (f"; output ends: {d['tail']}" if d.get('tail') else ''))
     if decided:

@@ -9755,7 +9755,7 @@ for line in sys.stdin:
             self.assertEqual(len(out),len(history),'nothing is dropped or reordered: tool calls keep their results')
             ev=next(e for e in rt.store.events() if e['kind']=='compacted')['data']
             self.assertEqual((ev['tier'],ev['trimmed']),('trim',12))
-            self.assertEqual(ev['restated'],dict(tier='trim',owner_removed=0),'the trim tier says it removed no message')
+            self.assertEqual(ev.get('restated'),dict(tier='trim',owner_removed=0),'the trim tier says it removed no message')
             # history that is mostly the agent's own text still needs the summary
             talk=list(rt.store.goal(gid)['messages'])+[dict(role='assistant',content='thinking '*9000) for _ in range(12)]
             out,done=rt._compact(gid,talk)
@@ -10913,7 +10913,7 @@ for line in sys.stdin:
             import re
             more=int(re.search(r'cut here: (\d+) more characters of this message are not restated',out).group(1))
             self.assertIn(paste[:len(paste)-more]+'\n[cut here',out);self.assertGreater(len(paste)-more,RESTATE_OWNER-100)
-            self.assertEqual((report['owner_cut'],report['owner_cut_ids'],report['owner_whole']),(more,['steer-%d' % pid],[]),
+            self.assertEqual((report['owner_cut'],report.get('owner_cut_ids'),report['owner_whole']),(more,['steer-%d' % pid],[]),
                              'a message cut mid-text is not listed as whole')
             self.assertIn("[%d of your human's messages did not fit whole" % len(many),out,'and every older one folds')
             owner=out.partition("[your human's messages")[2].partition('[harness notes,')[0]
@@ -10989,6 +10989,17 @@ for line in sys.stdin:
             rt.poll_requests(gid)
             self.assertIn('- the human denied: open a pull request on o/r: me:fix -> testing: Fix the reset; output ends: '
                           'not yet',judge.evidence(rt,gid,'done',''))
+            # a settle is never a yes, and a withdraw is the agent's own: neither is shown as the human's decision
+            for rid,by in (('r-own','owner'),('r-ag','agent')):
+                (self.bridge/'res'/(rid+'.json')).write_text(json.dumps(dict(id=rid,decision='settled',by=by,rc=125,
+                                                                             err='settled')))
+                rt.store.db.execute('INSERT INTO requests(goal,kind,data) VALUES(?,?,?)',(gid,'bridge',json.dumps(
+                    dict(name='ask_root',rid=rid,action='a'+rid,args=dict(command='reboot -f '+by,reason='r')))))
+            rt.poll_requests(gid)
+            decided=judge.evidence(rt,gid,'done','').partition('THE HUMAN DECIDED')[2]
+            self.assertIn("- ended by the human's message (not run, and not an approval): reboot -f owner",decided)
+            self.assertIn('- withdrawn by the agent (not run): reboot -f agent',decided)
+            self.assertNotIn('the human settled',decided)
         finally:
             rt.mail.close();rt.store.close()
 
@@ -11080,20 +11091,20 @@ for line in sys.stdin:
             out,done=rt._compact(gid,messages)
             self.assertTrue(done)
             ev=[e for e in rt.store.events(limit=10**6) if e['kind']=='compacted'][-1]['data']
-            self.assertTrue(ev['restated']['scale']<1 or not ev['restated']['goal_copy'])
+            self.assertTrue(ev['restated']['scale']<1 or not ev['restated'].get('goal_copy',True))
             self.assertLess(ev['after_tokens'],ev['trigger_tokens'])
             r=ev['restated']
-            self.assertEqual(len(r['owner_whole'])+len(r['owner_cut_ids'])+len(r['owner_folded'])+r['owner_unshown'],3,
+            self.assertEqual(len(r['owner_whole'])+len(r.get('owner_cut_ids',()))+len(r['owner_folded'])+r['owner_unshown'],3,
                              'every message counted')
             self.assertTrue(out[-1]['content'].startswith('[goal, restated verbatim after compaction]'))
             # A window that only the goal's copy overfills: the copy goes first (the first message keeps the goal
             # whole), and the owner's messages stay whole at full scale.
-            copy=full-model.tokens([rt._restate_goal(gid,[],{},1,False)[-1]],[])
+            copy=len(json.dumps(rt.store.goal(gid)['prompt']))//4   # the goal's copy, about
             self.assertGreater(copy,1000)
             model.size=int((head+full-copy//2)/.85)
             out,done=rt._compact(gid,messages)
             r=[e for e in rt.store.events(limit=10**6) if e['kind']=='compacted'][-1]['data']['restated']
-            self.assertEqual((r['goal_copy'],r['scale'],len(r['owner_whole'])),(False,1,3),'the goal copy went, not a steer')
+            self.assertEqual((r['scale'],len(r['owner_whole']),r.get('goal_copy')),(1,3,False),'the goal copy went, not a steer')
             self.assertIn('keep the old reader working. '*90,out[-1]['content'])
             self.assertIn('the first message of this conversation',out[-1]['content'])
             self.assertEqual(out[0]['content'],messages[0]['content'],'where the goal is whole')
