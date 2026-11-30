@@ -197,7 +197,7 @@ class BatchRows:
 
     def __del__(self):
         try: self.close()
-        except Exception: pass   # silent: a finalizer never raises (interpreter exit may have torn down HIP already)
+        except Exception: pass
 
 
 def feed_meta(rd, path):

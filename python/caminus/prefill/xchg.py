@@ -37,7 +37,7 @@ class SysEvent:
 
     def __del__(self):
         try: hip().hipEventDestroy(self.e)
-        except Exception: pass   # silent: a finalizer never raises (interpreter exit may have torn down HIP already)
+        except Exception: pass
 
 
 F32 = torch.float32
