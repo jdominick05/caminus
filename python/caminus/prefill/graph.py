@@ -265,7 +265,7 @@ class Graphs:
                         try:
                             gr = c_void_p(); H.hipStreamEndCapture(c_void_p(ks[c].cuda_stream), ctypes.byref(gr))
                             if gr: H.hipGraphDestroy(gr)
-                        except Exception: pass
+                        except Exception: pass   # silent: ending a broken capture is best effort; its error is raised
                     raise
                 t1 = time.perf_counter()
                 exe = c_void_p()

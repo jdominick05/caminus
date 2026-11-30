@@ -161,7 +161,7 @@ class AioRows:
 
     def __del__(self):
         try: self.close()
-        except Exception: pass
+        except Exception: pass   # silent: a finalizer never raises (interpreter exit may have torn down HIP already)
 
 
 def split_tensors(path, reader):

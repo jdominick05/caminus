@@ -643,7 +643,7 @@ def tape_pointers():
     for e in gc.get_objects():
         if not issubclass(type(e), Engine): continue   # (type(): isinstance would read __class__ of lazy module proxies)
         try: dev = e.sync.device.index
-        except Exception: continue
+        except Exception: continue   # silent: an engine closed or half built holds no tape (the check before a release)
         ne += 1
         draft = e.module in DRAFT_MODULES
         for i, sg in enumerate(e.segs):

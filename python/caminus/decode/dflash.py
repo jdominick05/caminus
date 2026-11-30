@@ -1296,7 +1296,7 @@ class DFlashK3Drafter:
             retried = m.finish_pass(i0, commit)        # waits for the target; reruns a bailed verify (commit 0)
         except BaseException:
             try: df.step_wait()                        # (the step behind the failed verify: drained, its result dropped)
-            except BaseException: pass
+            except BaseException: pass                 # silent: the verify's own error is raised next
             raise
         bad = df.step_wait(); n_bad = 1 if bad else 0
         while retried or bad:                          # the step again on the final verify (features / logits)
