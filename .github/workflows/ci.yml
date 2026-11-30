@@ -38,6 +38,12 @@ jobs:
         with:
           python-version: '3.12'
 
+      # Go for tools/entropy.py's `fields` check (tools/entropy_fields.go, go/ast), at the panel's toolchain
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: panel/go.mod
+          cache: false
+
       - name: Dependencies (the declared ones and tests/serve's references at their tested versions; PyTorch's CPU wheel; build, twine)
         run: |
           python -m pip install numpy==2.5.4 jinja2==3.1.6 tokenizers==0.23.3
@@ -50,6 +56,14 @@ jobs:
 
       - name: The privacy and secret scan of the tree
         run: python -I tools/release/privacy_scan.py .
+
+      - name: The entropy limits against the base branch's record (a cap raised with no reason fails; ENTROPY.md, "The limits")
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          git fetch -q --depth 1 origin "$BASE_REF"
+          python -I tools/entropy.py --base FETCH_HEAD
 
       - name: The Coder's tokenizer metadata for tests/serve (the first 11 MiB of shard 1, a vocab-only GGUF)
         # Optional: without it tests/serve is skipped, not failed. An HTTP Range request at the manifest's pinned revision

@@ -27,8 +27,9 @@ session loads, and each has a place where it is checked.
 | Change what names a thing with the thing | `refs`: a path a doc names is in the tree. For code, the CPU suites |
 | One fact in one file | `copies`: no two files hold the same bytes |
 | AGENTS.md is the map | `refs` keeps it true. `size` prints what each pull request adds to it; nothing caps it yet |
+| A file at its cap is split, not grown; the numbers only go down | `lines`, `fields`, `catches`: a file's lines, a god struct's fields and the broad and silent `except` handlers in shipped Python stay at or under the caps recorded in `tools/entropy.json` ("The limits", below) |
 
-`python -I tools/entropy.py` runs `refs`, `orphans` and `copies` (the CPU suite `entropy`). Each failure says what to
+`python -I tools/entropy.py` runs `refs`, `orphans`, `copies`, `lines`, `fields` and `catches` (the CPU suite `entropy`). Each failure says what to
 delete, link or correct: the cheapest way to pass is never to add. `python -I tools/pr_ready.py N` runs `size` with a
 pull request's other checks, and CI runs it on every pull request; one that removes more than it adds owes nothing.
 
@@ -42,6 +43,29 @@ longer applies, so the file is exactly what is wrong today.
 - Adding an entry is an edit by hand, and the pull request body says why; `size` fails without it.
 - It is the consolidation backlog: an orphan is deleted or wired in, a dead name corrected or its sentence removed.
   An orphan is named in no file, which does not prove that nobody runs it by hand: ask before deleting one.
+
+## The limits
+
+Some decay is a number that grows a little with every pull request: a file that every change extends, a struct that
+every feature adds a field to, an `except Exception` that hides a failure. The baseline's `limits` section is a
+ratchet on those numbers, recorded at what they were when the check arrived:
+
+- `lines`: a file's line count (`wc -l`). Every file over the default cap (2,000) has its own cap at its size; the rest
+  share the default.
+- `fields`: the fields of each listed struct (`panel/emberchat.go`'s `residentChat` first), counted by
+  `tools/entropy_fields.go` with `go/ast`: a name is one field, an embedded type one. Another god struct is one more
+  entry. CI's CPU job installs the panel's Go for it; without `go` the check fails.
+- `catches`: the broad `except` handlers in shipped Python (`python/`), and the silent ones among them that only
+  pass, continue or return a default, counted with Python's `ast` so a string or a comment is not one (the exact forms
+  are in `tools/entropy.py`'s docstring). The tests' counts are printed and not capped; `-v` lists every silent one by
+  file:line.
+- `exclude` names the vendored and generated files none of them counts.
+
+A number over its cap fails, naming the file or struct and both numbers: split the file, move the fields out, handle
+or log the error. A number under its cap passes and prints the value to record; `python -I tools/entropy.py --update`
+writes it, in the same pull request. A cap is `{"cap": N}`. Raising one is an edit by hand that adds a `"reason"`
+beside it, and the tool prints every cap that carries one, for the reviewer; on a pull request CI runs
+`tools/entropy.py --base` against the base branch's record, where a cap above the base's with no reason fails.
 
 ## Adding a rule
 
