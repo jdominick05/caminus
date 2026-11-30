@@ -58,7 +58,9 @@ ratchet on those numbers, recorded at what they were when the check arrived:
 - `catches`: the broad `except` handlers in shipped Python (`python/`), and the silent ones among them that only
   pass, continue or return a default, counted with Python's `ast` so a string or a comment is not one (the exact forms
   are in `tools/entropy.py`'s docstring). The tests' counts are printed and not capped; `-v` lists every silent one by
-  file:line.
+  file:line. A silent one that stays says why in a comment on its line; a catch narrowed to its expected error or made
+  to record what it catches (Ember: `failures.jsonl`; serve: stderr) gets a case in `tests/test_catches.py` that
+  raises through it.
 - `exclude` names the vendored, generated and data files none of them counts.
 
 A number over its cap fails, naming the file or struct and both numbers: split the file, move the fields out, handle

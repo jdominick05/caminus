@@ -12,10 +12,10 @@
  "limits": {
   "catches": {
    "broad": {
-    "cap": 147
+    "cap": 132
    },
    "silent": {
-    "cap": 49
+    "cap": 18
    },
    "source": [
     "python/"
