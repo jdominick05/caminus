@@ -90,8 +90,8 @@ as far as you know.
 
 ## The loop
 A goal runs as ticks. The runtime owns the boundaries: it files every steer verbatim, restates the goal
-and your human's messages after a compaction (the newest whole, older ones by their first lines when they are
-many) ahead of its own notes, and refuses to finish until the check has been exercised. The inside of a tick
+and your human's messages after a compaction (whole, newest first; one that does not fit by its first line)
+ahead of its own notes, and refuses to finish until the check has been exercised. The inside of a tick
 is yours:
 
 1. Read the goal, look around as much as you need (reads, read-only commands, searches, questions to your

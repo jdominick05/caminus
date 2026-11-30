@@ -166,20 +166,30 @@ form: it supersedes conflicting instructions, voids the plan and may move the
 goal, so it has to be asked for. Both are filed verbatim in a `steers` table
 with their kind, as well as tagged in the transcript, so a compaction and the
 finish report can quote the human rather than a summary of them. After a compaction it restates, after the summary,
-the goal, then your messages, then its own notes, each part in its own budget, so neither a long goal nor a churning
-gate can crowd your words out (about 22 KB in all at most):
+the goal, then your messages, then its own notes, each part in its own budget (labels and separators count), so
+neither a long goal nor a churning gate can crowd your words out; at most 23 KB in all (`RESTATE_MAX`, with the
+headings, counts and the time stamp):
 
 - the goal, up to 8 KB;
-- your messages on the goal (steers, nudges, answers to its questions), word for word, newest first, up to 8 KB. The
-  first one that does not fit whole, and every older one, is folded to its first line (160 characters), with a count,
-  up to 2 KB of such lines and then how many more there are. No message is cut mid-text, except the newest when it
-  alone is longer than 8 KB: it keeps its first 8 KB and says how much is not restated. The note that your message
-  settled a request (`--settle`) is restated with that message;
-- the harness's own notes (gate results, nudges, cut-off warnings) and peers' mail, newest first, up to 4 KB,
-  labelled as not your words.
+- your messages on the goal (steers, nudges, answers to its questions), word for word, newest first, as many as fit
+  8 KB. One that does not fit is folded to its first line (160 characters) and an older one that still fits stays
+  whole; the folded ones are counted, up to 2 KB of first lines and then how many more there are. No message is cut
+  mid-text, except the newest when its text alone is longer than 8 KB: it keeps its head and says how much is not
+  restated. The note that your message settled a request (`--settle`) is restated with that message (the CLI names the
+  message in the settle); when you withdrew the message before the agent read it, the note stays the harness's and
+  says so;
+- the harness's own notes (gate results, nudges, cut-off warnings, a root command's or a hand-off's result) and
+  peers' mail, newest first, in 4 KB plus what your messages left unused, with 1 KB of it kept for peers' mail when
+  there is any; labelled as not your words.
 
 Each compaction restates from the stored messages, not from the previous summary, so a message one compaction kept,
-the next keeps, until newer messages of yours take its room.
+the next keeps, until newer messages of yours take its room; it replaces an earlier restatement in the history it
+keeps. On a window the whole restatement does not fit (or would leave past the compaction trigger), it is folded
+harder, to half, a quarter, then headings and counts, before the compaction gives up. Each `compacted` event says
+what was restated (`restated`: `owner_whole` and `owner_folded`, the ids restated whole and by their first lines,
+`owner_unshown` the count not shown at all, `owner_cut`, `goal_cut`, `notes_kept` / `notes_total`, `peers_kept` /
+`peers_total`, `settles_attached` / `settles_unattached`, `dropped_earlier`, `scale`, `chars`):
+`caminus ember agent events NAME` lists them. `owner_unshown` above 0 means some of your messages were not restated.
 
 `define_done` states what done looks like as something checkable, and `verify`
 records what the check actually showed. `finish` is refused while the goal has

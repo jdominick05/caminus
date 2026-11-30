@@ -10841,13 +10841,21 @@ for line in sys.stdin:
                     if again:
                         self.assertEqual(head,kept,'a message kept by one compaction is kept by the next')
                     kept=head
+                    # the event says what survived: every message whole, none folded or unshown, the settle attached
+                    restated=[e for e in rt.store.events(limit=10**6) if e['kind']=='compacted'][-1]['data']['restated']
+                    self.assertEqual(len(restated['owner_whole']),n+1);self.assertEqual(restated['owner_unshown'],0)
+                    self.assertEqual((restated['owner_folded'],restated['settles_attached']),([],int(n>=1)))
+                    self.assertEqual(restated['chars'],len(out))
+            # the loop line counts the gate notes (6 applied) as nudges, never the settle note
+            self.assertIn('LOOP: 6 nudge(s) on this goal',rt._loop_state(gid))
         finally:
             rt.mail.close();rt.store.close()
 
     def test_the_owners_words_past_their_budget_fold_to_their_first_lines(self):
         # Bounded on purpose: the owner's newest messages are restated whole and the older ones that do not fit are
         # folded to their first lines and counted, never cut mid-text and never dropped without a word.
-        from caminus.ember.resident.runtime import RESTATE_OWNER
+        from caminus.ember.resident import runtime
+        RESTATE_OWNER=getattr(runtime,'RESTATE_OWNER',8192)   # (the base had one 8 KB for everything)
         rt=Runtime(self.home)
         try:
             gid=rt.store.enqueue('Tidy the repository.')
@@ -10859,27 +10867,179 @@ for line in sys.stdin:
             self.assertEqual(whole,many[-len(whole):],'the newest are the whole ones')
             self.assertEqual(len(whole),RESTATE_OWNER//len('[nudge #20] '+many[-1]),'as many as the budget holds')
             older=len(many)-len(whole)
-            self.assertIn('%d older messages' % older,out,'the folded ones are counted')
+            self.assertIn("[%d of your human's messages did not fit whole" % older,out,'the folded ones are counted')
             self.assertIn('[nudge #%d] message %d: xxx' % (older,older-1),out,'the newest folded one is named by its first line')
             self.assertNotIn('its second line %d.' % (older-1),out)
             for i in range(older):
                 self.assertNotIn('\nits second line %d.' % i,out,'a folded message is not cut mid-text')
             # a newest message just inside the budget is whole, with its settle note too (only its text is measured)
             near='near: '+'z'*(RESTATE_OWNER-11)
-            sid=rt.store.add_steer(gid,near)
+            sid=rt.store.add_steer(gid,near,inbox=900)
             for with_note in (False,True):
                 if with_note:
-                    rt.store.add_steer(gid,'[your question q1 is settled by your human\'s message]','settle','harness')
+                    rt.store.add_steer(gid,'[your question q1 is settled by your human\'s message]','settle','harness',inbox=901)
+                    rt.store.event('request_answered',dict(request='q1',decision='settled',by='owner',note=901,message=900),gid)
                 out=rt._restate_goal(gid,[])[-1]['content']
                 self.assertIn('[steer #%d] %s' % (sid,near),out);self.assertNotIn('cut here',out)
             self.assertIn('[harness note on #%d] [your question q1 is settled' % sid,out)
             rt.store.db.execute('DELETE FROM steers WHERE id>=?',(sid,))
             # one message past the whole budget is the newest: its head is kept, and the cut is said
-            rt.store.add_steer(gid,'paste: '+'y'*(2*RESTATE_OWNER))
+            paste='paste: '+'y'*(2*RESTATE_OWNER)
+            rt.store.add_steer(gid,paste)
+            report={}
+            out=rt._restate_goal(gid,[],report)[-1]['content']
+            import re
+            more=int(re.search(r'cut here: (\d+) more characters of this message are not restated',out).group(1))
+            self.assertIn(paste[:len(paste)-more]+'\n[cut here',out);self.assertGreater(len(paste)-more,RESTATE_OWNER-100)
+            self.assertEqual(report['owner_cut'],more)
+            self.assertIn("[%d of your human's messages did not fit whole" % len(many),out,'and every older one folds')
+            owner=out.partition("[your human's messages")[2].partition('[harness notes,')[0]
+            self.assertLessEqual(len(owner.split('\n',1)[1].partition('\n[%d of' % len(many))[0]),RESTATE_OWNER,
+                                 'labels and the cut marker count against the budget')
+        finally:
+            rt.mail.close();rt.store.close()
+
+    def test_a_short_older_constraint_stays_whole_beside_long_pastes(self):
+        # #481 review: after the first message that did not fit, every older one folded, so a short constraint said
+        # early folded to its first line beside two 5 KB pastes although it still fitted. Each one that fits stays whole.
+        from caminus.ember.resident import runtime
+        rt=Runtime(self.home)
+        try:
+            gid2=rt.store.enqueue('Tidy the repository.')
+            rt.store.add_steer(gid2,'Never touch main.\nPushes go to dev only.')
+            for c in 'ab':
+                rt.store.add_steer(gid2,'paste %s: ' % c+c*5000,'nudge')
+            out=rt._restate_goal(gid2,[])[-1]['content']
+            self.assertIn('Never touch main.\nPushes go to dev only.',out,'it still fits, so it is not folded')
+            self.assertIn('paste b: '+'b'*5000,out);self.assertNotIn('a'*5000,out)
+            report={};rt._restate_goal(gid2,[],report)
+            self.assertEqual((len(report['owner_whole']),len(report['owner_folded']),report['owner_unshown']),(2,1,0))
+            self.assertLessEqual(report['chars'],runtime.RESTATE_MAX)
+        finally:
+            rt.mail.close();rt.store.close()
+
+    def test_a_root_commands_output_is_restated_as_the_harnesss_not_the_owners(self):
+        # #481 review: an approved non-blocking ask_root result (its command, exit code and output) was filed as the
+        # owner's words, so one 6 KB `journalctl` filled the owner's restated part and folded a real steer.
+        rt=Runtime(self.home)
+        try:
+            gid=rt.store.enqueue('Find why the card resets.')
+            steer='Do not reboot.\nRead the logs only.\nReport what you find.'
+            rt.store.db.execute('INSERT INTO inbox(goal,text,kind,source) VALUES(?,?,?,?)',(gid,steer,'steer','human'))
+            rid='r-root-logs'
+            (self.bridge/'res').mkdir(parents=True,exist_ok=True)
+            (self.bridge/'res'/(rid+'.json')).write_text(json.dumps(dict(id=rid,decision='approved',rc=0,
+                                                                          out='kernel: amdgpu reset\n'*300,err='')))
+            rt.store.db.execute('INSERT INTO requests(goal,kind,data) VALUES(?,?,?)',(gid,'bridge',json.dumps(
+                dict(name='ask_root',rid=rid,action='a'+rid,args=dict(command='journalctl -k -b -1',reason='the logs')))))
+            rt.poll_requests(gid)
+            self.assertEqual(rt.store.db.execute("SELECT source FROM inbox WHERE goal=? AND text LIKE '[answer to%'",
+                                                 (gid,)).fetchone()['source'],'harness')
+            rt.store.update(gid,messages=rt.store.goal(gid)['messages']+[dict(role='assistant',content='looking '*500)])
+            rt.store.request(gid,'compact')
+            self.replies(dict(role='assistant',content='Earlier work summarized.'))
+            rt.compact_request(gid)
+            out=rt.store.goal(gid)['messages'][-1]['content']
+            owner,_,notes=out.partition('[harness notes,')
+            self.assertIn(steer,owner,'the steer stays whole');self.assertNotIn('amdgpu reset',owner)
+            self.assertIn('amdgpu reset',notes,'the output is restated as the harness\'s')
+            restated=[e for e in rt.store.events(limit=10**6) if e['kind']=='compacted'][-1]['data']['restated']
+            self.assertEqual((restated['owner_whole'],restated['owner_folded'],restated['notes_kept']),(['inbox-1'],[],1))
+        finally:
+            rt.mail.close();rt.store.close()
+
+    def test_a_settle_note_is_restated_with_the_message_that_settled_it(self):
+        # #481 review: the note rode with the owner's newest row before it, which is not always the settling message:
+        # an answer to another question delivered in the same poll sits between them, and an unsent message leaves an
+        # older one. The CLI now names its message's inbox row in the settle, and the note goes with that row only.
+        self._nonblocking()
+        self.replies(call('ask_user',dict(question='Tabs or spaces?')),call('ask_user',dict(question='Which licence?')),
+                     call('ask_user',dict(question='Which branch?')),call('wait',dict(until='time',target='0',timeout=1)))
+        rt=Runtime(self.home)
+        try:
+            gid=rt.store.enqueue('Set the project up.')
+            q1,q2,q3=[r['request'] for r in self._run(rt,gid,'wait')('ask_user')]
+            # A: q1 answered in the panel, then a message that settles q2: the poll files A1 and S after M
+            self.respond(q1,'answered',answer='spaces')
+            self.cmd('send',['--goal-id',gid,'--steer','--settle',q2,'MIT, as in the other repositories.'])
+            rt.poll_requests(gid)
+            rows=list(rt.store.db.execute('SELECT id,text,kind FROM inbox WHERE goal=? AND consumed=0 ORDER BY id',(gid,)))
+            m=next(r['id'] for r in rows if r['text'].startswith('MIT'))
+            self.assertEqual([r['kind'] for r in rows],['steer','nudge','settle'],'M, then the answer, then the note')
+            for applied in (False,True):
+                out=rt._restate_goal(gid,[])[-1]['content']
+                label='#inbox-%d' % m if not applied else '#%d' % rt.store.db.execute(
+                    'SELECT id FROM steers WHERE goal=? AND inbox=?',(gid,m)).fetchone()['id']
+                self.assertIn('MIT, as in the other repositories.\n[harness note on %s] [your question %s is settled' % (label,q2),out)
+                self.assertEqual(out.count(q2),1,'beside its message only, not beside the answer to q1')
+                report={};rt._restate_goal(gid,[],report)
+                self.assertEqual((report['settles_attached'],report['settles_unattached']),(1,0))
+                if not applied:   # applied: the steers table keeps the inbox row each came from
+                    self.replies(call('wait',dict(until='time',target='0',timeout=1)))
+                    rt.tick(gid)
+            # B: a message that settled q3, withdrawn before the runtime read it: the note never joins another message
+            self.cmd('send',['--goal-id',gid,'--steer','--settle',q3,'Use dev.'])
+            self.assertEqual(self.cmd('unsend',[gid])['text'],'Use dev.')
+            rt.poll_requests(gid)
             out=rt._restate_goal(gid,[])[-1]['content']
-            self.assertIn('paste: '+'y'*(RESTATE_OWNER-100),out)
-            self.assertIn('%d more characters of this message are not restated' % (2*RESTATE_OWNER+7-RESTATE_OWNER),out)
-            self.assertIn('%d older messages' % len(many),out,'and every older one folds')
+            owner,_,notes=out.partition('[harness notes,')
+            self.assertNotIn(q3,owner);self.assertIn("that settled this was withdrawn before your harness read it",notes)
+            report={};rt._restate_goal(gid,[],report)
+            self.assertIn(q3,notes);self.assertEqual((report['settles_attached'],report['settles_unattached']),(1,1))
+        finally:
+            rt.mail.close();rt.store.close()
+
+    def test_a_compaction_replaces_an_earlier_restatement_in_its_kept_tail(self):
+        # #481 review: an earlier restatement inside the kept tail stayed, so repeated compactions stacked them.
+        rt=Runtime(self.home)
+        try:
+            gid=rt.store.enqueue('Keep going.')
+            rt.store.add_steer(gid,'Stay on dev.')
+            old=rt._restate_goal(gid,[])[-1]
+            # past the fragment a /compact takes (COMPACT_FRAGMENT_CHARS): the restatement is in the kept tail
+            rt.store.update(gid,messages=rt.store.goal(gid)['messages']+[dict(role='assistant',content='w'*140000),old,
+                                                                        dict(role='assistant',content='next step')])
+            rt.store.request(gid,'compact')
+            self.replies(*[dict(role='assistant',content='Earlier work summarized.') for _ in range(8)])
+            rt.compact_request(gid)
+            restatement=lambda m:str(m.get('content','')).startswith('[goal, restated verbatim after compaction]')
+            messages=rt.store.goal(gid)['messages']
+            self.assertEqual(sum(map(restatement,messages)),1,'one restatement, the new one, last')
+            self.assertTrue(restatement(messages[-1]));self.assertIn('next step',json.dumps(messages))
+            restated=[e for e in rt.store.events(limit=10**6) if e['kind']=='compacted'][-1]['data']['restated']
+            self.assertEqual(restated['dropped_earlier'],1)
+        finally:
+            rt.mail.close();rt.store.close()
+
+    def test_a_small_window_folds_the_restatement_instead_of_refusing_to_compact(self):
+        # #481 review: the restatement, up to ~23 KB, made an automatic compaction on a small window raise "shorten the
+        # goal", and the goal paused on every retry. It folds harder now (RESTATE_SCALES) and says how far.
+        class Small:
+            size=0
+            def context_size(self):return self.size
+            def reply_limit(self):return 512
+            def tokens(self,messages,tools):return len(json.dumps([messages,tools]))//4
+            def complete(self,messages,tools=None,max_tokens=None,on_delta=None):
+                return dict(role='assistant',content='Earlier work summarized.')
+        model=Small();rt=Runtime(self.home,model=model)
+        try:
+            gid=rt.store.enqueue('Port the cache to the new layout. '*180)   # ~6 KB
+            for i in range(3):
+                rt.store.add_steer(gid,'steer %d: ' % i+'keep the old reader working. '*90)
+                rt.store.add_steer(gid,'[gate] the gate fails now:\n'+'FAIL a check\n'*250,'nudge','harness')
+            messages=rt.store.goal(gid)['messages']+[dict(role='assistant',content='work %d ' % i+'v'*8000) for i in range(4)]
+            tail=[c] if (c:=rt.context_message(gid)) else []
+            head=model.tokens([rt.system(gid),messages[0],*tail],rt.tools)
+            full=model.tokens([rt._restate_goal(gid,[])[-1]],[])
+            model.size=int(head/.85+full*.35)
+            self.assertGreaterEqual(head+full+512,model.size,'the full restatement does not fit this window')
+            out,done=rt._compact(gid,messages)
+            self.assertTrue(done)
+            ev=[e for e in rt.store.events(limit=10**6) if e['kind']=='compacted'][-1]['data']
+            self.assertLess(ev['restated']['scale'],1);self.assertLess(ev['after_tokens'],ev['trigger_tokens'])
+            r=ev['restated']
+            self.assertEqual(len(r['owner_whole'])+len(r['owner_folded'])+r['owner_unshown'],3,'every message counted')
+            self.assertTrue(out[-1]['content'].startswith('[goal, restated verbatim after compaction]'))
         finally:
             rt.mail.close();rt.store.close()
 
