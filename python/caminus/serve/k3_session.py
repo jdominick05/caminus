@@ -80,6 +80,7 @@ plain_estimate from the policy while no plain pass was measured; bails and retri
 {cache}); the physics floor's per-card bytes and the KV bytes per token from the engine (engine_physics). Host timestamps
 only, no device sync is added (the passes sync anyway)."""
 import os
+import sys
 import time
 
 import numpy as np
@@ -129,8 +130,8 @@ def engine_pci(m):
         for d in m.devs:
             p = _t.cuda.get_device_properties(int(d))
             out.append(f'{int(p.pci_domain_id):04x}:{int(p.pci_bus_id):02x}:{int(p.pci_device_id):02x}.0')
-    except Exception:                                   # noqa: BLE001
-        return None
+    except Exception:                                   # noqa: BLE001 - silent: no PCI slots from torch (a stand-in engine,
+        return None                                     # a build without the fields); the reader picks cards by VRAM size
     return out
 
 
@@ -380,7 +381,7 @@ class K3Session(EngineSession):
                         ph.card_names = tuple(c['label'] for c in cs)
                         from ..arch import CARD_BW     # (each card's bandwidth by its label, as the names: not by position)
                         ph.card_bw = tuple(CARD_BW.get(c['label'], CARD_BW['XT']) for c in cs)
-            except Exception:   # noqa: BLE001 - a stand-in engine without cards keeps the defaults
+            except Exception:   # noqa: BLE001 - silent: a stand-in engine without cards keeps the defaults
                 pass
         # test hook (passpolice's positive control, here on this session's own passes)
         hooks = passpolice.parse_hooks(os.environ)
@@ -1080,8 +1081,8 @@ class K3Session(EngineSession):
         except NumericalFailure:
             self.pc.live.known = False
             raise
-        except Exception:                               # noqa: BLE001 - a park that cannot run is skipped
-            pass
+        except Exception as e:                          # noqa: BLE001 - a park that cannot run is skipped, and logged
+            print(f'K3Session: idle park skipped: {type(e).__name__}: {e}', file=sys.stderr, flush=True)
 
     def shutdown_park(self):
         """a clean shutdown (the engine worker stopped: this thread is the only caller): park the live conversation when it

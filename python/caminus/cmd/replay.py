@@ -193,8 +193,8 @@ def main(argv=None):
             json.dump(out, open(a.json, 'w'), indent=1, default=str)
         try:
             pc.purge(); pc.close()                      # (the linked entry: the bundle's own file stays)
-        except Exception:                               # noqa: BLE001
-            pass
+        except Exception:                               # noqa: BLE001 - silent: cleanup after the result is printed
+            pass                                        # (the bundle's own files are not touched)
         try: os.rmdir(cdir)
         except OSError: pass
     return rc

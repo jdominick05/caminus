@@ -378,8 +378,8 @@ class EngineWorker:
                 except NumericalFailure as terminal:
                     self._break(terminal, job)
                     return
-                except Exception:   # noqa: BLE001
-                    pass
+                except Exception:   # noqa: BLE001 - the reset failed too: logged; the next request finds the state
+                    traceback.print_exc()
             if so is not None:
                 so.error(job, 'internal')
             job.t_end = time.perf_counter()
@@ -389,7 +389,7 @@ class EngineWorker:
     def _marks(self):
         try:
             return self.sess.request_marks()
-        except Exception:   # noqa: BLE001
+        except Exception:   # noqa: BLE001 - silent: the flight recorder's marks are optional, never a request's failure
             return {}
 
     def _counts(self, res, marks0):
