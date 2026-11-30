@@ -2,7 +2,8 @@
 every card tensor the engine keeps read back ONCE after the whole load, into pinned host memory, and compared bit for bit
 with the same bytes rebuilt from the file (the engine's host_bytes). The engine follows the file's architecture: qwen35
 (the dense line) -> Dense35TP, qwen3moe (Qwen3-30B-A3B) -> Q3MoETP (engine/q3moe_tp.py). The read-back never runs between uploads: a sync per upload would change
-the timing of the path under test.
+the timing of the path under test, so the gate turns the uploader's copy check off unless CAMINUS_UPLOAD_CHECK is set
+(CAMINUS_UPLOAD_CHECK=on runs the shipped default; copies it catches count as mismatches).
   CAMINUS_UPLOAD_LOG=ULOG [CAMINUS_H2D=pageable|pinned|peer] \\
       tools/guard.sh LOG 900 python -I tools/gates/tp_load_only.py GGUF [--repeat K] [--settle S] [--max-ctx N] [--ffn-share F]
 GGUF: a dense qwen35 file (Swift 1.5, ThinkingCap) or a qwen3moe file. Both cards visible; card 0 is torch device 0.
@@ -28,7 +29,7 @@ sys.path.insert(0, os.path.join(REPO, 'python'))
 import numpy as np
 import torch
 
-from caminus import ggufio
+from caminus import errors, ggufio
 from caminus.device import capacity
 from caminus.engine import upload
 from caminus.engine.q35_dense_tp import Dense35TP
@@ -107,6 +108,7 @@ def result_line(loads, uploads, bad, mode):
 
 def main(argv):
     a = list(argv)
+    os.environ.setdefault('CAMINUS_UPLOAD_CHECK', 'off')   # the raw upload path (see the docstring)
 
     def opt(name, f, d):
         if name in a:
@@ -117,7 +119,7 @@ def main(argv):
     exp_rows = opt('--exp-rows', int, None)
     if len(a) != 1: print(__doc__); return 2
     if not os.environ.get('CAMINUS_GUARD'): print('tp_load_only: run it under tools/guard.sh'); return 2
-    path = a[0]; mode = upload.mode_of(default=upload.TWO_CARD_DEFAULT)
+    path = a[0]; mode = upload.mode_of()
     try: arch = arch_of(path)
     except ValueError as e: print(e); return 2
     if arch == 'qwen3moe':
@@ -137,8 +139,13 @@ def main(argv):
           f'log {"on" if os.environ.get("CAMINUS_UPLOAD_LOG") else "off"}', flush=True)
     loads = uploads = 0; bad = []
     for k in range(K):
-        t0 = time.perf_counter(); m = load_only(path, max_ctx=max_ctx, **kw); t1 = time.perf_counter()
+        t0 = time.perf_counter()
+        try: m = load_only(path, max_ctx=max_ctx, **kw)
+        except errors.UploadMismatch as e:   # the copy check refused the load: a mismatch, not a crash
+            loads += 1; bad.append(('load', k + 1, 'copy-check', f'refused: {e}')); print('MISMATCH load refused:', e, flush=True); break
+        t1 = time.perf_counter()
         n, nb, b = readback(m); t2 = time.perf_counter()
+        b += [(n, c, 'copy-check', f'caught a bad copy (attempt {a}, sum off by {d})') for n, c, a, d in m.h2d.bad]  # re-sent copies never reach the read-back
         loads += 1; uploads += m.h2d.n_up; bad += b
         print(f'load {k + 1}/{K}: {m.h2d.n_up} uploads, {m.h2d.n_bytes / 2 ** 30:.2f} GiB in {t1 - t0:.1f} s; read back {n} tensors, '
               f'{nb / 2 ** 30:.2f} GiB in {t2 - t1:.1f} s: {len(b)} mismatched', flush=True)

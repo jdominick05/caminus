@@ -22,3 +22,10 @@ class InvalidKVEncoding(NumericalFailure):
     The whole append and its cache state are unusable, even when the refused
     block itself was left untouched. Never recover by resetting or parking it.
     """
+
+
+class UploadMismatch(NumericalFailure):
+    """A weight's copy on a card differs from its host source after the uploader's repeated copies, or changed on the card
+    after its checked upload (caminus.engine.upload: the copy check). The engine refuses to load: serving would read the
+    wrong bytes. Seen 2026-11: pageable copies of large routed-expert tensors left whole host pages of wrong bytes on the
+    card in 3 of 30 loads (one diffed: eight 4 KiB pages), the source read again equal to the file"""

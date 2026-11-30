@@ -1,11 +1,11 @@
 """The dense qwen35 line (Swift 1.5 Q4_K_M, ThinkingCap RCO 4.2 bpw) decoding on TWO cards with tensor parallelism, on
 Caminus's own code from the GGUF file to the logits: engine/q35_dense.py's reader, weight layouts, tiles and ops (the
-one-card engine's tape, block for block), each card running the two-card build of the file's module (k3_q35_swift_tp /
-k3_q35_tcap_tp: the same ops plus OP_XCHG, kernels/k3_xchg.h). No gguf-py: the exchange's host side is engine/tp_slots.py.
+one-card engine's tape, block for block), each card running the two-card build of the file's module (dec_q35_swift_tp /
+dec_q35_tcap_tp: the same ops plus OP_XCHG, kernels/ops_xchg.h). No gguf-py: the exchange's host side is engine/tp_slots.py.
 
 The split (card c of 2; every cut on a quantization-block boundary of the matrix it cuts):
 - Gated DeltaNet: card c takes the key heads ks .. ks + kc - 1 (half of them) and the value heads that read them. The
-  value heads are TILED over the key heads (value head h reads key head h % nk, kernels/k3_q35_ops.h OP_GDN_STEP), so
+  value heads are TILED over the key heads (value head h reads key head h % nk, kernels/ops_q35.h OP_GDN_STEP), so
   card c's value heads are {r nk + k : r < nv / nk, ks <= k < ks + kc}, in that order: local value head r kc + (k - ks)
   reads local key head k - ks, the same rule with nk = kc. Its rows of attn_qkv (q, k of its key heads, v of its value
   heads), the conv channels, attn_gate, ssm_alpha / ssm_beta, dt / a, its heads' states, and ssm_out's columns of its value
@@ -191,7 +191,7 @@ class Dense35TP:
         if self.emb.type not in (('Q4_K', 'IQ2_S') if self.tcap else ('Q4_K',)):
             raise ValueError(f'Dense35TP: token_embd is {self.emb.type} on module {self.module}')
         self.vram_mib = [b / 2 ** 20 + 256 for b in _projection_bytes(F, self.max_ctx, self.ffn_share, self.vocab_share, self.spec_T)]
-        h2d = upload.mode_of(default=upload.TWO_CARD_DEFAULT)                     # (CAMINUS_H2D: how the weights reach the cards; engine/upload.py)
+        h2d = upload.mode_of()   # (CAMINUS_H2D: how the weights reach the cards; engine/upload.py)
         self.vram_mib = [v + e for v, e in zip(self.vram_mib, upload.extra_mib(h2d, 2))]
         self.vram_mib[self.feature_card] += self.feature_mib(self.D, 1, len(fl))   # (the exported residuals: DFlash's card only)
         ex = [float(v) for v in vram_extra_mib]
@@ -241,7 +241,7 @@ class Dense35TP:
         F = ggufio.GGUFFile(path)
         try:
             out = [b / 2 ** 20 + 256 + e for b, e in zip(_projection_bytes(F, max_ctx, ffn_share, vocab_share, spec_T),
-                                                         upload.extra_mib(upload.mode_of(default=upload.TWO_CARD_DEFAULT), 2))]
+                                                         upload.extra_mib(upload.mode_of(), 2))]
             out[feature_card] += Dense35TP.feature_mib(_shapes(F)['D'], 1, nfeat)
             return out
         finally: F.close()
