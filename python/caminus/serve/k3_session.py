@@ -121,6 +121,14 @@ def refusal_kind(e):
     return None
 
 
+def _note(text):
+    """one line on stderr; a stderr that cannot take it (a full disk, a closed pipe) never ends the caller"""
+    try:
+        print(text, file=sys.stderr, flush=True)
+    except OSError:
+        pass
+
+
 def engine_pci(m):
     """the engine devices' PCI slots ('0000:03:00.0', ...) in engine order (hw.HwReader(cards=)), from torch's device
     properties; None when they cannot be read (the reader then picks the cards by VRAM size)"""
@@ -130,9 +138,29 @@ def engine_pci(m):
         for d in m.devs:
             p = _t.cuda.get_device_properties(int(d))
             out.append(f'{int(p.pci_domain_id):04x}:{int(p.pci_bus_id):02x}:{int(p.pci_device_id):02x}.0')
-    except Exception:                                   # noqa: BLE001 - silent: no PCI slots from torch (a stand-in engine,
-        return None                                     # a build without the fields); the reader picks cards by VRAM size
+    except Exception as e:                              # noqa: BLE001 - no PCI slots from torch (a stand-in engine, a build
+        _note(f'caminus serve: the engine cards\' PCI slots were not read ({type(e).__name__}: {e}): the hardware '
+              'reading picks its cards by VRAM size')   # (on a mixed pair it can then read the other card)
+        return None
     return out
+
+
+def machine_cards(ph, m):
+    """the guard's lines, the display card's reserve and the cards' names and bandwidth from this machine
+    (caminus.device.machine; here (23800, 19850) / (512, 0)) into the physics floor ph, for the engine's devices"""
+    try:
+        devs = list(getattr(m, 'devs', ()))
+        if len(devs) == len(ph.guard_mib):
+            ph.guard_mib = tuple(int(capacity.guard_line_mib(d)) for d in devs)
+            ph.reserve_mib = tuple(capacity.DISPLAY_RESERVE_MIB if capacity.is_display(d) else 0 for d in devs)
+            cs = [capacity._machine.by_card(capacity.drm_card(d)) for d in devs]
+            if all(cs):
+                ph.card_names = tuple(c['label'] for c in cs)
+                from ..arch import CARD_BW     # (each card's bandwidth by its label, as the names: not by position)
+                ph.card_bw = tuple(CARD_BW.get(c['label'], CARD_BW['XT']) for c in cs)
+    except Exception as e:   # noqa: BLE001 - the defaults stay (wrong floor percentages on another card): said once
+        _note(f'caminus serve: this machine\'s card names and bandwidth were not read ({type(e).__name__}: {e}): '
+              'the physics floor uses the default cards')
 
 
 def engine_physics(m, pc=None):
@@ -371,18 +399,7 @@ class K3Session(EngineSession):
             q = getattr(m, 'qsa_from', capacity.QSA_EXACT)   # (None: dense attention at every depth, the one-card engines)
             ph.qsa_from = int(q) if q is not None else 1 << 40
             ph.source = self.physics_source
-            try:   # the guard's lines and the display card's reserve from this machine (caminus.device.machine; here (23800, 19850) / (512, 0))
-                devs = list(getattr(m, 'devs', ()))
-                if len(devs) == len(ph.guard_mib):
-                    ph.guard_mib = tuple(int(capacity.guard_line_mib(d)) for d in devs)
-                    ph.reserve_mib = tuple(capacity.DISPLAY_RESERVE_MIB if capacity.is_display(d) else 0 for d in devs)
-                    cs = [capacity._machine.by_card(capacity.drm_card(d)) for d in devs]
-                    if all(cs):
-                        ph.card_names = tuple(c['label'] for c in cs)
-                        from ..arch import CARD_BW     # (each card's bandwidth by its label, as the names: not by position)
-                        ph.card_bw = tuple(CARD_BW.get(c['label'], CARD_BW['XT']) for c in cs)
-            except Exception:   # noqa: BLE001 - silent: a stand-in engine without cards keeps the defaults
-                pass
+            machine_cards(ph, m)
         # test hook (passpolice's positive control, here on this session's own passes)
         hooks = passpolice.parse_hooks(os.environ)
         self._bail_at = hooks.get('bail')
@@ -1081,8 +1098,7 @@ class K3Session(EngineSession):
         except NumericalFailure:
             self.pc.live.known = False
             raise
-        except Exception as e:                          # noqa: BLE001 - a park that cannot run is skipped, and logged
-            print(f'K3Session: idle park skipped: {type(e).__name__}: {e}', file=sys.stderr, flush=True)
+        # (any other error reaches the worker's idle handler, which skips the park and prints its traceback)
 
     def shutdown_park(self):
         """a clean shutdown (the engine worker stopped: this thread is the only caller): park the live conversation when it

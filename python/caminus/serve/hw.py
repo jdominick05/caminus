@@ -243,7 +243,10 @@ class HwReader:
                 except Exception as e:  # noqa: BLE001 - a reading must never take the server down: logged when it changes
                     why = f'{type(e).__name__}: {e}'
                     if why != last:
-                        print(f'caminus serve: hardware reading failed: {why}', file=sys.stderr, flush=True)
+                        try:
+                            print(f'caminus serve: hardware reading failed: {why}', file=sys.stderr, flush=True)
+                        except OSError:     # (a stderr on a full disk or a closed pipe never ends the sampler)
+                            pass
                     last = why
         self.sample()
         self._thread = threading.Thread(target=run, name='caminus-hw', daemon=True)

@@ -723,10 +723,11 @@ def new_connections(job, consume=True):
     return new
 
 
-def _rmtree(path):
+def _rmtree(path, home=None, gid=None):
     """Remove a box the box's code wrote: a folder it made read-only or unreadable is opened up and emptied, and a
     symbolic link is removed, never followed (chmod follows links: a link to a file of the agent's would change that
-    file). Never raises: a box that cannot be removed stays, and the caller sees it is still there."""
+    file). Never raises: a box that cannot be removed stays, and the caller sees it is still there (an error other
+    than OSError, a RecursionError on a very deep tree the agent made, is recorded in home's failures.jsonl)."""
     seen = set()
 
     def unlock(fn, p, _e):
@@ -749,6 +750,10 @@ def _rmtree(path):
         shutil.rmtree(path, onerror=unlock)
     except OSError:
         pass
+    except Exception as e:                       # (a goal's end relies on this never raising: recorded instead)
+        from .store import log_failure
+        log_failure(home, dict(goal=gid, who='sandbox', place='removing the box', error_type=type(e).__name__,
+                               error=str(e)[:300]))
 
 
 def end(home, gid, store=None):
@@ -789,7 +794,7 @@ def end(home, gid, store=None):
             from .store import log_failure
             log_failure(home, dict(goal=gid, who='sandbox', place='keeping the downloads', error_type=type(e).__name__,
                                    error=str(e)[:300]))
-        _rmtree(d)
+        _rmtree(d, home, gid)
     return not d.exists()
 
 

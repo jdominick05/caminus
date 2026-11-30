@@ -192,7 +192,8 @@ class EngineWorker:
                     except NumericalFailure as e:
                         self._break(e)
                     except Exception:   # noqa: BLE001 - an idle park that fails is skipped
-                        traceback.print_exc()
+                        try: traceback.print_exc()
+                        except OSError: pass   # (a stderr on a full disk or a closed pipe never ends this loop)
                     continue
             else:
                 job = self.q.get()

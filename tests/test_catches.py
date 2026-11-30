@@ -67,6 +67,13 @@ def patched(obj, name, value):
         setattr(obj, name, old)
 
 
+class FullDisk(io.TextIOBase):
+    """a stderr on a full disk: every write raises OSError (ENOSPC)"""
+    def write(self, text): raise OSError(28, 'No space left on device')
+    def flush(self): raise OSError(28, 'No space left on device')
+    def close(self): pass   # (nothing to flush at its finalizer)
+
+
 def home(name):
     d = os.path.join(S, name)
     os.makedirs(d)
@@ -156,6 +163,25 @@ M.caminus = None
 with patched(catalog, 'caminus_props', boom()):
     check(raises(M.is_caminus, RuntimeError), 'model: any other error surfaces')
 
+import http.client  # noqa: E402
+
+
+def none_or_raised(fn):
+    """fn() returned None (False when it raised)"""
+    try:
+        return fn() is None
+    except Exception as e:                       # noqa: BLE001 - reported as a failed case
+        print(f'  raised {type(e).__name__}: {e}')
+        return False
+
+
+brain = dict(endpoint='http://127.0.0.1:9/v1')
+for exc in (http.client.IncompleteRead(b'{"engine'), OSError('refused')):
+    with patched(catalog, 'caminus_props', lambda *a, e=exc: (_ for _ in ()).throw(e)):
+        check(none_or_raised(lambda: catalog.local_brain(brain)), f'catalog: local_brain is None for {type(exc).__name__}')
+with patched(catalog, 'caminus_props', boom()):
+    check(raises(lambda: catalog.local_brain(brain), RuntimeError), 'catalog: any other error from local_brain surfaces')
+
 # ---- caminus.ember.resident.housemate._stopping
 from caminus.ember.resident import housemate  # noqa: E402
 db = sqlite3.connect(':memory:'); db.execute('CREATE TABLE goals(id TEXT, state TEXT)'); db.execute("INSERT INTO goals VALUES('g', 'paused')")
@@ -179,15 +205,21 @@ for err, ok in ((sqlite3.OperationalError, True), (RuntimeError, False)):
 from caminus.ember.resident import sandbox, browser  # noqa: E402
 sandbox._rmtree(os.path.join(S, 'no-such-box'))
 check(True, 'sandbox: removing a box that is gone raises nothing (OSError)')
-with patched(shutil, 'rmtree', boom()):
-    check(raises(lambda: sandbox._rmtree(os.path.join(S, 'no-such-box')), RuntimeError), 'sandbox: any other error from rmtree surfaces')
+h = home('sandbox-deep')
+with patched(shutil, 'rmtree', boom(RecursionError, 'maximum recursion depth exceeded')):
+    ok = none_or_raised(lambda: sandbox._rmtree(os.path.join(S, 'no-such-box'), h, 'g'))
+check(ok and [(r['who'], r['place'], r['error_type']) for r in failures(h)] == [('sandbox', 'removing the box', 'RecursionError')],
+      'sandbox: a RecursionError removing a very deep box never raises out of _rmtree: recorded')
 box = os.path.join(S, 'box'); os.makedirs(os.path.join(box, 'ro')); open(os.path.join(box, 'ro', 'f'), 'w').close()
 os.chmod(os.path.join(box, 'ro'), 0o500)
 with patched(os, 'lstat', boom(OSError, 'vanished')):
     sandbox._rmtree(box)
 check(os.path.isdir(box), 'sandbox: a path unlock cannot read is left, nothing raised (OSError)')
-with patched(os, 'lstat', boom()):
-    check(raises(lambda: sandbox._rmtree(box), RuntimeError), 'sandbox: any other error inside unlock surfaces')
+h = home('sandbox-unlock')
+with patched(os, 'lstat', boom(RecursionError, 'deep')):
+    ok = none_or_raised(lambda: sandbox._rmtree(box, h, 'g'))
+check(ok and os.path.isdir(box) and [r['error_type'] for r in failures(h)] == ['RecursionError'],
+      'sandbox: an error other than OSError inside unlock reaches the outer level: recorded, nothing raised')
 sandbox._rmtree(box)
 check(not os.path.exists(box), 'sandbox: unlock still removes a read-only directory')
 
@@ -319,6 +351,12 @@ lines = [l for l in err.getvalue().splitlines() if 'hardware reading failed' in 
 check(n[0] > 3 and lines == ['caminus serve: hardware reading failed: OSError: hwmon gone'],
       'hw: a failing reading keeps the sampler running and is logged once while it stays the same')
 
+n[0] = 0
+Hw._thread, Hw._stop = None, __import__('threading').Event()
+with contextlib.redirect_stderr(FullDisk()):
+    Hw.start(interval=0.01); time.sleep(0.3); alive = Hw._thread.is_alive(); Hw.stop(); Hw._thread.join(2)
+check(n[0] > 3 and alive, 'hw: a stderr that cannot take the line (OSError) does not end the sampler')
+
 said = []
 srv = NS(drain=lambda s: True, worker=None, stop=boom(OSError, 'socket'), flight=None)
 pc = NS(close=boom(RuntimeError, 'spill dir'), last_park=None)
@@ -342,15 +380,45 @@ if HAVE_TORCH:
               and ('device lost' in err.getvalue()) == (reset_error is not None),
               'worker: a failed abort resets; ' + ('a failed reset is logged, the request still gets its error' if reset_error
                                                     else 'a working reset logs nothing more'))
-    for err_cls, surfaces in ((RuntimeError, False), (NonFiniteLogits, True)):
+    for err_cls in (RuntimeError, NonFiniteLogits):
         K = object.__new__(k3_session.K3Session)
         K.pc = NS(store=object(), fence=boom(err_cls, 'spill dir gone'), live=NS(known=True), live_tokens=lambda: [1])
-        err = io.StringIO()
+        check(raises(K.idle, err_cls) and K.pc.live.known == (err_cls is RuntimeError),
+              'k3_session: an idle park that cannot run raises to the worker (its one report)' if err_cls is RuntimeError
+              else 'k3_session: a terminal numerical failure still raises through the idle park, the state unknown')
+    calls, died = [], []
+    sess = NS(idle_s=0.01, idle=lambda: (calls.append(1), boom(RuntimeError, 'spill dir gone')())[1])
+    with patched(_worker.threading, 'Thread', lambda **k: NS(start=lambda: None)):
+        W = _worker.EngineWorker(sess, tokenizer=None)
+    W._idle_due = True
+    hook = __import__('threading').excepthook
+    __import__('threading').excepthook = lambda a: died.append(a.exc_type)
+    try:
+        with contextlib.redirect_stderr(FullDisk()):
+            t = __import__('threading').Thread(target=W._loop); t.start(); time.sleep(0.2); W.q.put(None); t.join(2)
+    finally:
+        __import__('threading').excepthook = hook
+    check(calls == [1] and not died and not t.is_alive() and W.q.empty(),
+          'worker: a failed idle park whose traceback cannot be written (OSError) does not end the engine loop')
+    err = io.StringIO()
+    import torch as _torch
+    with patched(_torch.cuda, 'get_device_properties', boom(RuntimeError, 'no HIP')):
         with contextlib.redirect_stderr(err):
-            raised = raises(K.idle, err_cls) if surfaces else (K.idle() is None)
-        check(raised and (('K3Session: idle park skipped: RuntimeError: spill dir gone' in err.getvalue()) != surfaces),
-              'k3_session: ' + ('a terminal numerical failure still raises through the idle park' if surfaces
-                                else 'an idle park that cannot run is skipped and logged'))
+            got = k3_session.engine_pci(NS(devs=[0]))
+        with contextlib.redirect_stderr(FullDisk()):
+            quiet = k3_session.engine_pci(NS(devs=[0]))
+    check(got is None and quiet is None and "PCI slots were not read (RuntimeError: no HIP)" in err.getvalue(),
+          'k3_session: engine_pci without PCI slots says so once on stderr, and a stderr that cannot take it is ignored')
+    from caminus.device import capacity
+    err = io.StringIO()
+    ph = NS(guard_mib=(1, 1), card_names=('XTX', 'XT'))
+    with patched(capacity, 'guard_line_mib', boom(OSError, 'no sysfs')):
+        with contextlib.redirect_stderr(err):
+            k3_session.machine_cards(ph, NS(devs=[0, 1]))
+        with contextlib.redirect_stderr(FullDisk()):
+            k3_session.machine_cards(ph, NS(devs=[0, 1]))
+    check(ph.card_names == ('XTX', 'XT') and 'card names and bandwidth were not read (OSError: no sysfs)' in err.getvalue(),
+          'k3_session: machine_cards keeps the defaults and says so once on stderr')
 else:
     print('SKIP serve worker / k3_session: numpy or torch is not installed')
 
