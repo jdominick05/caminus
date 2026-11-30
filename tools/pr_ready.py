@@ -19,7 +19,8 @@ Checks, each printed PASS / FAIL, then RESULT PASS / RESULT FAIL (exit 0 / 1):
   what the tree checks accept as already wrong, says why in a `Baseline:` line;
 - title: the pull request title and every authored commit headline read `<area> : <what>` (a merge of `testing` is not authored);
 - trailers: each authored commit carries exactly one `Assisted-by:` trailer and no `Co-Authored-By:`, or, when the body
-  says `AI assistance: none`, no `Assisted-by:` at all;
+  says `AI assistance: none`, no `Assisted-by:` at all; a commit that breaks this but is an ancestor of a `LANDED` commit
+  (already in testing through a squash merge) is skipped and counted, and one that cannot be resolved fails;
 - exempt: a Dependabot pull request has no title, trailer or `Reuses:` / `Removes:` rule (its bumps are made by the bot);
 - text: the title, body and commit messages carry no decision id, machine path or session link.
 
@@ -81,6 +82,9 @@ def bot_reviews(pr, login):
 # branch, which lands in testing as one reviewed pull request after the release it waits for, and caminus-next, the
 # engine work's integration branch, which lands in testing the same way.
 BASES = ('testing', 'ember-next', 'caminus-next')
+# (commit, the pull request that landed it): its ancestors are in testing's tree already, but a pull request branched
+# before a squash merge still lists them. #475 squashed ember-next into testing; ember-next's tip after the landing:
+LANDED = (('453bef9e23f3c2826e4b1fd156e35c515ee6d788', '#475'),)
 
 
 def look(a):
@@ -92,7 +96,7 @@ def look(a):
                            ('a draft', not pr['isDraft']), ('merge conflict', pr['mergeable'] != 'CONFLICTING')) if not ok]
     res['base'] = (not bad, f'into {pr["baseRefName"]}, head {head[:10]}' + (': ' + ', '.join(bad) if bad else ''))
     if a.metadata:   # the text checks only: no CI, review or thread wait, so CI can run it without the review bot
-        content(pr, res)
+        content(pr, res, a.repo)
         return res, set()
 
     runs, by = pr['statusCheckRollup'] or [], {}
@@ -122,7 +126,7 @@ def look(a):
     res['threads'] = (not open_, f'{len(th)} review threads, {len(open_)} unresolved' + ''.join(
         f'\n       - {t["path"]}: {t["comments"]["nodes"][0]["author"]["login"]}: {" ".join(re.sub(r"<[^>]+>|!\[[^\]]*\]\([^)]*\)", "", t["comments"]["nodes"][0]["body"]).split())[:110]}' for t in open_))
 
-    content(pr, res)
+    content(pr, res, a.repo)
     hard = [k for k, (ok, _) in res.items() if not ok and k not in pending]
     return res, (pending if not hard else set())
 
@@ -158,7 +162,16 @@ def size(pr, body, bot):
             + (': ' + '; '.join(miss) if miss else ''))
 
 
-def content(pr, res):
+def landed(repo, oid):
+    """(the pull request that landed oid, or None; the error when a LANDED commit cannot be compared with it)"""
+    for tip, by in LANDED:
+        try: st = gh('api', f'repos/{repo}/compare/{tip}...{oid}', '--jq', '{status: .status}')['status']
+        except SystemExit as e: return None, f'landed commit {tip[:10]} ({by}) could not be resolved, nothing skipped: {str(e).rsplit("failed: ", 1)[-1]}'
+        if st in ('behind', 'identical'): return by, None   # oid is the tip or one of its ancestors
+    return None, None
+
+
+def content(pr, res, repo):
     """the pull request's own text: the gate block, what it adds and removes, the title format, the trailers, private text"""
     files, body = [f['path'] for f in pr['files']], pr['body'] or ''
     bot = ((pr.get('author') or {}).get('login') or '') in BOTS   # Dependabot's bumps carry neither a title nor a trailer
@@ -179,14 +192,18 @@ def content(pr, res):
         res['title'] = (not bad, f'pull request title and {len(authored)} commit headlines are <area> : <what>' + (': ' + ', '.join(bad) if bad else ''))
 
         none = NO_AI.search(body) is not None   # a commit written without AI help has no trailer, and the body says so
-        bad = []
+        bad, skipped = [], {}
         for c in authored:
-            n = len(TRAILER.findall(c['messageBody']))
-            if n > 1: bad.append(f'commit {c["oid"][:10]} has {n} Assisted-by trailers')
-            elif n == 0 and not none: bad.append(f'commit {c["oid"][:10]} has no Assisted-by trailer')
-            elif n == 1 and none: bad.append(f'commit {c["oid"][:10]} has an Assisted-by trailer, but the body says AI assistance: none')
-            if COAUTHOR.search(c['messageBody']): bad.append(f'commit {c["oid"][:10]} has Co-Authored-By')
-        res['trailers'] = (not bad, f'one Assisted-by per commit (none when the body says AI assistance: none), no Co-Authored-By, {len(authored)} commits' + (': ' + '; '.join(bad) if bad else ''))
+            n, its = len(TRAILER.findall(c['messageBody'])), []
+            if n > 1: its.append(f'commit {c["oid"][:10]} has {n} Assisted-by trailers')
+            elif n == 0 and not none: its.append(f'commit {c["oid"][:10]} has no Assisted-by trailer')
+            elif n == 1 and none: its.append(f'commit {c["oid"][:10]} has an Assisted-by trailer, but the body says AI assistance: none')
+            if COAUTHOR.search(c['messageBody']): its.append(f'commit {c["oid"][:10]} has Co-Authored-By')
+            by, err = landed(repo, c['oid']) if its else (None, None)   # only a commit that breaks the rule is looked up
+            if by: skipped.setdefault(by, []).append(c['oid'][:10])
+            else: bad += its + ([err] if err and err not in bad else [])
+        skip = ''.join(f'; {len(s)} commit{"s" * (len(s) > 1)} already landed by {by} skipped: {", ".join(s)}' for by, s in skipped.items())
+        res['trailers'] = (not bad, f'one Assisted-by per commit (none when the body says AI assistance: none), no Co-Authored-By, {len(authored)} commits' + (': ' + '; '.join(bad) if bad else '') + skip)
 
     texts = [('title', pr['title']), ('body', body)] + [(c['oid'][:10], c['messageHeadline'] + '\n' + c['messageBody']) for c in pr['commits']]
     hits = sorted({f'{what} in {where}' for where, t in texts for what, rx in PRIVATE if rx.search(t)})

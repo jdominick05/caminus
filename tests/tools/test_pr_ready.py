@@ -2,16 +2,18 @@
 
   python -I tests/tools/test_pr_ready.py --scratch <a new directory>
 
-The stand-in answers `gh pr view`, `gh api graphql` and `gh repo view` from a scenario file: a list of pull request
-views (one per call, the last repeated) and the review threads.
+The stand-in answers `gh pr view`, `gh api graphql`, `gh api .../compare/A...B` and `gh repo view` from a scenario file:
+a list of pull request views (one per call, the last repeated), the review threads and each landed commit's ancestors.
 Cases: a clean pull request; the reviewer's receipt and its state comment as the verdict; a head pushed after the
 review; a merge of `testing` after the review (refused, accepted with --allow-base-merges, and a later non-merge commit
 still refused); open findings at the head; no review at all; an unresolved thread; a failed check, and a cancelled
 duplicate beside its success; a kernel change whose body names no gate or no card; a pull request that adds more lines
 than it removes with and without its `Reuses:` / `Removes:` lines, and one that adds to the tree checks' baseline; a decision id, a machine path and a
-session link in the body or a commit message; the wrong base, a draft, a conflict; --wait while CI runs (passes once
-it finishes), a bound shorter than one poll, no wait on a failure, a wait for a review that was asked for; no `gh`."""
+session link in the body or a commit message; a commit with bad trailers that is an ancestor of a landed commit
+(skipped and counted, beside a new bad commit that still fails), a look-alike that is not an ancestor, and a landed
+commit that does not resolve; the wrong base, a draft, a conflict; --wait while CI runs (passes once it finishes), a bound shorter than one poll, no wait on a failure, a wait for a review that was asked for; no `gh`."""
 import argparse
+import importlib.util
 import json
 import os
 import stat
@@ -38,6 +40,12 @@ if a[:2] == ['pr', 'view']:
     print(json.dumps(sc['views'][min(n, len(sc['views']) - 1)]))
 elif a[:2] == ['api', 'graphql']:
     print(json.dumps({'data': {'repository': {'pullRequest': {'reviewThreads': {'nodes': sc['threads']}}}}}))
+elif a[:1] == ['api'] and '/compare/' in a[1]:
+    open(path + '.compare', 'a').write(a[1] + '\\n')
+    tip, oid = a[1].split('/compare/')[1].split('...')
+    if tip not in sc['landed']:
+        print('gh: Not Found (HTTP 404)', file=sys.stderr); sys.exit(1)
+    print(json.dumps({'status': 'identical' if oid == tip else 'behind' if oid in sc['landed'][tip] else sc.get('other', 'diverged')}))
 elif a[:2] == ['repo', 'view']:
     print(json.dumps({'nameWithOwner': 'o/r'}))
 else:
@@ -46,6 +54,8 @@ else:
 with open(os.path.join(S, 'bin', 'gh'), 'w') as f: f.write(GH)
 os.chmod(os.path.join(S, 'bin', 'gh'), os.stat(os.path.join(S, 'bin', 'gh')).st_mode | stat.S_IXUSR)
 
+spec = importlib.util.spec_from_file_location('pr_ready', PR_READY); PR = importlib.util.module_from_spec(spec); spec.loader.exec_module(PR)
+(TIP, BY), = PR.LANDED   # the one landed commit recorded: #475
 BOT = 'chatgpt-codex-connector'
 C1, C2, C3 = 'a1' * 20, 'b2' * 20, 'c3' * 20
 N = [0]
@@ -76,10 +86,11 @@ def view(**kw):
     return v
 
 
-def run(views, *args, threads=(), path=None, repo=True):
+def run(views, *args, threads=(), path=None, repo=True, landed=None, other='diverged'):
     N[0] += 1
     sc = os.path.join(S, f'scenario-{N[0]}.json')
-    with open(sc, 'w') as f: json.dump({'views': views if isinstance(views, list) else [views], 'threads': list(threads)}, f)
+    with open(sc, 'w') as f: json.dump({'views': views if isinstance(views, list) else [views], 'threads': list(threads),
+                                        'landed': {TIP: []} if landed is None else landed, 'other': other}, f)
     env = dict(os.environ, PR_READY_SCENARIO=sc, PATH=path if path is not None else os.path.join(S, 'bin') + os.pathsep + os.environ.get('PATH', ''))
     t = time.monotonic()
     r = subprocess.run([sys.executable, '-I', PR_READY, '7', *(['-R', 'o/r'] if repo else []), *args], capture_output=True, text=True, env=env)
@@ -214,6 +225,30 @@ rc, out, _, _ = run(view(commits=[commit(C1, 'docs : a line'), commit(C2, "Merge
 check(rc == 0 and line(out, 'title').startswith('PASS') and line(out, 'trailers').startswith('PASS'), 'a merge of testing needs no title and no trailer')
 rc, out, _, _ = run(view(title='fix a thing', commits=[commit(C1, 'docs : a line')]))
 check(rc == 1 and line(out, 'title').startswith('FAIL') and line(out, 'trailers').startswith('PASS'), 'a title that is not the form fails on its own')
+
+# ---- trailers on commits already landed by a squash merge (an ancestor of a LANDED commit)
+OLD, NEW = 'd4' * 20, 'e5' * 20
+LOOK = OLD[:10] + 'f6' * 15                              # the landed commit's first ten characters, another commit
+old = commit(OLD, 'ember : a commit from the old branch', TRAILER + '\n' + TRAILER + '\nCo-Authored-By: Someone <s@example.com>')
+rc, out, _, _ = run(view(commits=[old, commit(C1, 'docs : a line')]), '--metadata', landed={TIP: [OLD]})
+check(rc == 0 and f'1 commit already landed by {BY} skipped: {OLD[:10]}' in line(out, 'trailers') and line(out, 'trailers').startswith('PASS'),
+      'a commit with bad trailers that is an ancestor of the landed commit is skipped, and the line says so')
+rc, out, _, _ = run(view(commits=[old, commit(NEW, 'docs : a new line', '')]), '--metadata', landed={TIP: [OLD]})
+t = line(out, 'trailers')
+check(rc == 1 and t.startswith('FAIL') and f'commit {NEW[:10]} has no Assisted-by trailer' in t and f'commit {OLD[:10]} has' not in t
+      and f'1 commit already landed by {BY} skipped: {OLD[:10]}' in t, 'beside a skipped landed commit, a new commit with bad trailers still fails, by name')
+for status in ('diverged', 'ahead'):
+    rc, out, _, _ = run(view(commits=[dict(old, oid=LOOK)]), '--metadata', landed={TIP: [OLD]}, other=status)
+    t = line(out, 'trailers')
+    check(rc == 1 and f'commit {LOOK[:10]} has Co-Authored-By' in t and 'skipped' not in t,
+          f'a commit with the landed one\'s message and short id but not its ancestor ({status}) still fails')
+rc, out, _, _ = run(view(commits=[old, commit(NEW, 'docs : a new line', TRAILER + '\n' + TRAILER)]), '--metadata', landed={})
+t = line(out, 'trailers')
+check(rc == 1 and f'landed commit {TIP[:10]} ({BY}) could not be resolved' in t and f'commit {OLD[:10]} has Co-Authored-By' in t
+      and t.count('could not be resolved') == 1 and 'already landed' not in t and 'Traceback' not in out and line(out, 'text'),
+      'a landed commit that does not resolve fails the check once, skips nothing, and the other checks still print')
+rc, out, _, _ = run(view(), '--metadata', landed={})
+check(rc == 0 and not os.path.exists(os.path.join(S, f'scenario-{N[0]}.json.compare')), 'a pull request whose trailers pass looks up no ancestry')
 
 # ---- --metadata: the text checks only, for CI (no review, no threads, no CI wait)
 rc, out, calls, _ = run(view(title='Docs: a line'), '--metadata')
