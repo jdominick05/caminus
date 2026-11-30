@@ -20,7 +20,8 @@ uses, and the numbers that only go down. CPU, standard library only (and `go`), 
             (go/ast: a name is one field, an embedded type one).
   catches   the broad handlers (`except Exception`, `except BaseException`, a bare `except`, a tuple holding one) in the
             "source" roots, by Python's ast, at most the "broad" cap; the silent ones among them (a body of only `pass`,
-            `continue`, `...` or a `return` of None, a constant or an empty literal) at most the "silent" cap. The
+            `continue`, `...` or a `return` of a default: None, a constant, -1, an empty list or dict, a tuple of
+            these) at most the "silent" cap. The
             "tests" roots are counted and not capped. "limits" "exclude" leaves vendored and generated files out of all three.
 
 The baseline, tools/entropy.json, lists by name what was already wrong when a check arrived. A check fails on anything not
