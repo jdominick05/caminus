@@ -248,6 +248,14 @@ BUSY_WAIT_S = 3600      # how long a goal waits out a provider's capacity errors
 TODO_STALE = 8          # steps without a todo update, with items open, before the loop state mentions it
 TODO_NONE = 10          # steps with no todo list at all before the loop state asks for one
 COMPACT_KEEP = 8         # the newest messages a compaction leaves whole (both tiers)
+# What a compaction restates after its summary (`_restate_goal`), in characters. Each part has its own budget: the goal,
+# the owner's steers and the harness's notes shared one 8 KB, newest first, so a long brief and a churning gate (a 3 KB
+# `[gate]` note each time CI moved) left five compactions in a row restating none of the owner's three steers.
+RESTATE_GOAL = 8192      # the goal
+RESTATE_OWNER = 8192     # the owner's messages restated whole, newest first (a longer newest one keeps its head)
+RESTATE_FOLDED = 2048    # the first lines of the owner's older messages that did not fit whole
+RESTATE_LINE = 160       # one folded message's first line
+RESTATE_NOTES = 4096     # the harness's notes and peers' mail, newest first, after the owner's words
 RUNTIME = Path(sys.argv[0]).name if sys.argv and sys.argv[0] else ''   # the runtime file this daemon runs (its sha)
 # A paid brain's compaction trigger and target, as fractions of the window: the owner's Hermes setting (threshold 0.38,
 # target_ratio 0.20 of the threshold: on a 1M window it compacts at ~400K and keeps the newest ~80K).
@@ -794,9 +802,12 @@ class Runtime:
             # either. `by: timeout` is the runtime withdrawing its own request (nobody answered), which stays the
             # harness's note (#390 review, Opus P2), as does a withdrawal: the owner's words are their steer.
             source = 'harness' if result.get('by') in ('timeout', 'agent', 'owner') else HUMAN
+            # A settle by the owner's message is filed as kind `settle`: a compaction restates it with that message
+            # (`_restate_goal`), not among the harness's other notes, which can crowd it out. The loop reads it as a nudge.
+            settled = result.get('decision') == approval.SETTLED and result.get('by') == 'owner'
             with self.store.transaction():
                 self.store.db.execute('INSERT INTO inbox(goal,text,kind,source) VALUES(?,?,?,?)',
-                                      (gid, text, 'nudge', source))
+                                      (gid, text, 'settle' if settled else 'nudge', source))
                 self.store.settle_request(r['id'], 'done')
                 # by: 'timeout' when nobody answered (the owner's record says "timed out", not a human's no)
                 self.store.event('request_answered', dict(request=d['rid'], decision=result.get('decision'),
@@ -1776,38 +1787,47 @@ class Runtime:
         return True
 
     def _restate_goal(self, gid, messages):
-        """Put the human's own words back after a compaction: the goal, then every steer, verbatim.
+        """Put the human's own words back after a compaction: the goal, then every message of theirs, verbatim, then the
+        harness's notes.
 
-        Bounded on purpose. A goal can itself be enormous, and re-stating it unbounded would rebuild the
-        very prompt compaction just shrank; the newest steers are kept whole and the rest say so."""
+        Bounded on purpose (`RESTATE_*`): restating everything would rebuild the very prompt compaction just shrank.
+        Each part has its own budget, so neither a long goal nor a churning gate takes the owner's room. A function of
+        the stored rows alone: a message one compaction kept, the next keeps, until newer words of the owner's take its
+        room (`_restate_owner`)."""
         g = self.store.goal(gid)
-        limit = 8192
-        parts, used = [], 0
+        parts = []
         # (the prompt column: the first message also carries the time it was sent)
         goal_text = (g.get('prompt') or (messages[0].get('content') if messages else '') or '').strip()
         if goal_text:
-            keep = goal_text[:limit]
+            keep = goal_text[:RESTATE_GOAL]
             parts.append('[goal, restated verbatim after compaction]\n' + keep +
                          ('\n[goal truncated: %d characters omitted]' % (len(goal_text) - len(keep)) if len(goal_text) > len(keep) else ''))
-            used += len(keep)
         # A steer still waiting in the inbox counts as said: a compaction must not summarize away words the
         # human already sent, whichever path asked for it. A harness note is not the human speaking, though
-        #(the language nudge used to be restated under the same heading): it keeps its own
-        # section, labelled as the harness's, and the human's own words are given the budget first.
+        # (the language nudge used to be restated under the same heading): it keeps its own section, labelled as the
+        # harness's. A peer's mail keeps a third heading: it is neither the human's words nor the loop's own note.
         rows = self.store.steers(gid) + [
             dict(id='inbox-%d' % r['id'], text=r['text'], kind=r['kind'], source=r['source'])
             for r in self.store.db.execute('SELECT id,text,kind,source FROM inbox WHERE goal=? AND consumed=0 '
                                            'ORDER BY id', (gid,))]
-        human = [st for st in rows if from_human(st.get('source'))]
-        notes = [st for st in rows if (st.get('source') or '') == 'harness']
-        peers = [st for st in rows if (st.get('source') or '') == 'peer']
-        # One budget loop for the sections, newest first in each, so a tight budget keeps the latest words: the
-        # human's own are given the budget before anything else, and the three together never exceed `limit`.
-        # A peer's mail keeps a third heading: it is neither the human's words nor the loop's own note (filed as ''
-        # it would be restated under the human's heading).
+        owner, notes, peers = [], [], []
+        for st in rows:
+            source = st.get('source') or ''
+            if st.get('kind') == 'settle' and owner:
+                # A settle note (`agent send --settle`) says what the owner's message did to a pending request: it rides
+                # with the owner's message before it (the CLI files the message, then settles it), so the message is
+                # never restated without it. A second message sent before the runtime saw the settle would take it
+                # instead: nothing stored names the message a settle came with.
+                owner[-1]['settles'].append(st)
+            elif from_human(source):
+                owner.append(dict(st, settles=[]))
+            else:
+                (peers if source == 'peer' else notes).append(st)
+        if owner:
+            parts.append(self._restate_owner(owner))
+        # The harness's notes and peers' mail share their own budget, after the owner's words, newest first in each.
+        used = 0
         for section, label, kind_default, heading in (
-                (human, '[%s #%s] %s', 'steer',
-                 '[steers and nudges, restated verbatim after compaction, newest first]\n'),
                 (notes, '[%s from the harness #%s] %s', 'nudge',
                  '[harness notes, restated verbatim after compaction, newest first: these are the loop\'s own '
                  'notes (a nudge, a gate result), not words your human said]\n'),
@@ -1816,7 +1836,7 @@ class Runtime:
                  'not words your human said, and never approval]\n')):
             kept = []
             for st in reversed(section):
-                room = limit - used
+                room = RESTATE_NOTES - used
                 if room <= 0:
                     break
                 text = st['text'][:room]
@@ -1828,6 +1848,50 @@ class Runtime:
         if not parts:
             return messages
         return messages + [dict(role='user', content=self.store.stamp(gid, '\n\n'.join(parts), always=True))]
+
+    @staticmethod
+    def _restate_owner(owner):
+        """The owner's part of a restatement: their newest messages whole, newest first, each with the settle notes it
+        brought, within RESTATE_OWNER; the first one that does not fit and every older one folded to their first lines,
+        counted, within RESTATE_FOLDED. Never cut mid-text and never dropped unsaid: only a newest message longer than
+        the whole budget keeps its head, and it says by how much."""
+        def label(st):
+            return '[%s #%s] ' % (st.get('kind') or 'steer', st['id'])
+
+        def brought(st, shown=str):
+            """the settle notes the message brought, each as `shown` gives it"""
+            return ''.join('\n[harness note on #%s] %s' % (st['id'], shown(n['text'])) for n in st['settles'])
+        whole, used, older = [], 0, []
+        for st in reversed(owner):
+            text = label(st) + st['text'] + brought(st)
+            if older or whole and used + len(text) > RESTATE_OWNER:
+                older.append(st)
+                continue
+            if len(text) > RESTATE_OWNER:
+                more = len(st['text']) - RESTATE_OWNER
+                text = (label(st) + st['text'][:RESTATE_OWNER] + '\n[cut here: %d more characters of this message are '
+                        'not restated]' % more + brought(st))
+            whole.append(text)
+            used += len(text)
+        out = ("[your human's messages on this goal (steers, nudges, their answers to your questions), restated "
+               'verbatim after compaction, newest first]\n' + '\n'.join(whole))
+        if older:
+            def first(text):
+                line = text.strip().split('\n', 1)[0]
+                return line[:RESTATE_LINE] + ('…' if len(line) > RESTATE_LINE or '\n' in text.strip() else '')
+            lines, room = [], RESTATE_FOLDED
+            for st in older:
+                line = label(st) + first(st['text']) + brought(st, first)
+                if len(line) > room:
+                    break
+                lines.append(line)
+                room -= len(line)
+            out += ('\n[%d older message%s from your human did not fit whole here; %s, newest first:]\n'
+                    % (len(older), '' if len(older) == 1 else 's', 'its first line' if len(older) == 1 else 'their first lines')
+                    + '\n'.join(lines))
+            if len(lines) < len(older):
+                out += '\n[and %d older still, not shown]' % (len(older) - len(lines))
+        return out
 
     def context_note(self, gid, tokens, size):
         """Record the measured prompt footprint so a UI bar can show a real count.

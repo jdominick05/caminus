@@ -10787,6 +10787,92 @@ for line in sys.stdin:
         finally:
             rt.mail.close();rt.store.close()
 
+    def test_the_owners_words_survive_every_compaction_whole_and_ahead_of_the_harness(self):
+        # #469: the goal, the owner's messages and the harness's notes shared one 8 KB restatement, so a long brief and
+        # a churning gate (a 3 KB `[gate]` note each time CI moved) left five compactions in a row restating none of
+        # the owner's three steers. The owner's words have their own budget now, ahead of the harness's notes; a settle
+        # note rides with the message that settled it; and every compaction restates from the stored rows, so what one
+        # kept the next keeps.
+        self._nonblocking()
+        brief='Ship the cache fix as a pull request into testing, with its tests and its docs. '*130   # ~10 KB, a real brief
+        gate=lambda n:("[gate] the done check's gate fails now:\n"+
+                       ''.join('FAIL check %d.%d: in_progress\n'%(n,i) for i in range(120)))[:3000]
+        said=['Use the dev branch, never main.',
+              'Leave panel/ alone.\nIts Go tests are flaky here: do not edit them or run them.',
+              '[WIP] keep the commit small, one file if you can.']   # a nudge of the owner's that opens with `[`
+        rt=Runtime(self.home)
+        try:
+            gid=rt.store.enqueue(brief)
+            self.replies(call('ask_user',dict(question='Which branch?',choices=['main','dev'])),
+                         call('wait',dict(until='time',target='0',timeout=1)))
+            rid=self._run(rt,gid,'wait')('ask_user')[0]['request']
+            compactions=0
+            for n,(text,flags) in enumerate(zip(said,(['--steer'],['--steer','--settle',rid],[]))):
+                self.cmd('send',[text,'--goal-id',gid,*flags])
+                for k in range(3):   # CI moves between the owner's messages: gate notes, filed as `_gate_check` files them
+                    rt.store.db.execute('INSERT INTO inbox(goal,text,kind,source) VALUES(?,?,?,?)',
+                                        (gid,gate(3*n+k),'nudge','harness'))
+                if n<2:              # applied (the last message is still in the inbox when its compaction comes)
+                    self.replies(*[call('wait',dict(until='time',target='0',timeout=1)) for _ in range(3)])
+                    unread=lambda:rt.store.db.execute('SELECT 1 FROM inbox WHERE goal=? AND consumed=0',(gid,)).fetchone()
+                    for _ in range(3):
+                        if not unread():break
+                        rt.tick(gid)
+                    self.assertIsNone(unread())
+                kept=None
+                for again in range(2):   # the second compaction has nothing new: it restates the same words
+                    rt.store.request(gid,'compact')
+                    self.replies(dict(role='assistant',content='Earlier work summarized.'))
+                    rt.compact_request(gid)
+                    compactions+=1
+                    self.assertEqual(len([e for e in rt.store.events(limit=10**6)
+                                          if e['kind']=='compacted' and e['goal']==gid]),compactions)
+                    out=rt.store.goal(gid)['messages'][-1]['content']
+                    head,mark,notes=out.partition('[harness notes,')
+                    for t in said[:n+1]:
+                        self.assertTrue(t in head,'compaction %d restates %r whole' % (compactions,t))
+                    self.assertTrue(mark,'the harness notes are restated too, after the owner\'s words')
+                    self.assertNotIn('FAIL check',head,'no gate output among the owner\'s words')
+                    self.assertIn(gate(3*n+2)[:200],notes,'the newest gate note is restated, as the harness\'s')
+                    if n>=1:
+                        settle=head.index(rid,head.index(said[1]))
+                        self.assertLess(settle,head.index(said[0]),'the settle note follows the steer that settled it')
+                        self.assertIn('never a yes',head[settle:])
+                    if again:
+                        self.assertEqual(head,kept,'a message kept by one compaction is kept by the next')
+                    kept=head
+        finally:
+            rt.mail.close();rt.store.close()
+
+    def test_the_owners_words_past_their_budget_fold_to_their_first_lines(self):
+        # Bounded on purpose: the owner's newest messages are restated whole and the older ones that do not fit are
+        # folded to their first lines and counted, never cut mid-text and never dropped without a word.
+        from caminus.ember.resident.runtime import RESTATE_OWNER
+        rt=Runtime(self.home)
+        try:
+            gid=rt.store.enqueue('Tidy the repository.')
+            many=['message %d: %s\nits second line %d.' % (i,'x'*1000,i) for i in range(20)]
+            for t in many:
+                rt.store.add_steer(gid,t,'nudge')
+            out=rt._restate_goal(gid,[])[-1]['content']
+            whole=[t for t in many if t in out]
+            self.assertEqual(whole,many[-len(whole):],'the newest are the whole ones')
+            self.assertEqual(len(whole),RESTATE_OWNER//len('[nudge #20] '+many[-1]),'as many as the budget holds')
+            older=len(many)-len(whole)
+            self.assertIn('%d older messages' % older,out,'the folded ones are counted')
+            self.assertIn('[nudge #%d] message %d: xxx' % (older,older-1),out,'the newest folded one is named by its first line')
+            self.assertNotIn('its second line %d.' % (older-1),out)
+            for i in range(older):
+                self.assertNotIn('\nits second line %d.' % i,out,'a folded message is not cut mid-text')
+            # one message past the whole budget is the newest: its head is kept, and the cut is said
+            rt.store.add_steer(gid,'paste: '+'y'*(2*RESTATE_OWNER))
+            out=rt._restate_goal(gid,[])[-1]['content']
+            self.assertIn('paste: '+'y'*(RESTATE_OWNER-100),out)
+            self.assertIn('%d more characters of this message are not restated' % (2*RESTATE_OWNER+7-RESTATE_OWNER),out)
+            self.assertIn('%d older messages' % len(many),out,'and every older one folds')
+        finally:
+            rt.mail.close();rt.store.close()
+
     def test_an_old_database_migrates_under_the_write_lock(self):
         # `table_info` then `ALTER` is a check-then-act; two openers of the same old database
         # both saw the column missing and the loser raised `duplicate column name` out of `Store.__init__`. The

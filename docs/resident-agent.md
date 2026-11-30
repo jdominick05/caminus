@@ -131,8 +131,8 @@ the panel and `caminus ember watch` show it. A request ends without an answer tw
 longer needs it), or your message that settles it, `agent send NAME --goal-id GOAL --steer --settle ID "TEXT"` (the id
 from `waiting`; repeat `--settle` for more). Every id is checked before the message is filed, and each is settled after
 it: the result says per id whether it was settled, or not (already answered, timed out, the bridge busy). A settled
-request leaves the queue, the agent is told your message settles it, and it is never a yes (a root command is not
-run). The same question asked again while it is open (the same goal, words and choices, case and spacing aside)
+request leaves the queue, the agent is told your message settles it (a compaction restates that note with your
+message: The loop, below), and it is never a yes (a root command is not run). The same question asked again while it is open (the same goal, words and choices, case and spacing aside)
 returns the open request instead of filing another; asked again as a permission question, the open one becomes one.
 A `need_you` report says whether a panel is open on the session and whether its desktop notifications are on (the
 panel stamps the bridge's `listening.json` while it shows one), so the agent is not told "your human is notified"
@@ -165,8 +165,21 @@ hand and keeps the plan. `--steer` (or `/steer TEXT` in the panel) is the heavy
 form: it supersedes conflicting instructions, voids the plan and may move the
 goal, so it has to be asked for. Both are filed verbatim in a `steers` table
 with their kind, as well as tagged in the transcript, so a compaction and the
-finish report can quote the human rather than a summary of them. After a compaction it restates the goal and every
-steer word for word, bounded at 8 KB with the newest steers kept whole.
+finish report can quote the human rather than a summary of them. After a compaction it restates, after the summary,
+the goal, then your messages, then its own notes, each part in its own budget, so neither a long goal nor a churning
+gate can crowd your words out:
+
+- the goal, up to 8 KB;
+- your messages on the goal (steers, nudges, answers to its questions), word for word, newest first, up to 8 KB. The
+  first one that does not fit whole, and every older one, is folded to its first line (160 characters), with a count,
+  up to 2 KB of such lines and then how many more there are. No message is cut mid-text, except the newest when it
+  alone is longer than 8 KB: it keeps its first 8 KB and says how much is not restated. The note that your message
+  settled a request (`--settle`) is restated with that message;
+- the harness's own notes (gate results, nudges, cut-off warnings) and peers' mail, newest first, up to 4 KB,
+  labelled as not your words.
+
+Each compaction restates from the stored messages, not from the previous summary, so a message one compaction kept,
+the next keeps, until newer messages of yours take its room.
 
 `define_done` states what done looks like as something checkable, and `verify`
 records what the check actually showed. `finish` is refused while the goal has

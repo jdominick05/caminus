@@ -166,7 +166,8 @@ Steering runs the other way through the resident's own channel: a message, `/ste
 --steer` reaches the running goal at its next step (the old notes inbox, `env say` / `env-note`, is gone). `--settle ID`
 on the same `send` settles that pending request with the message, after the message is filed: the CLI writes its
 answer as `decision: "settled"`, `by: "owner"` (the agent's own `withdraw` writes `by: "agent"`), which ends only the
-request and is never a yes. Not `withdrawn`, the cancel tombstone: a resident from before settling cancels the goal on
+request and is never a yes. The resident files the note it delivers for an owner's settle as kind `settle`, so a
+compaction restates it with the message that settled it (docs/resident-agent.md, "The loop"). Not `withdrawn`, the cancel tombstone: a resident from before settling cancels the goal on
 that, and reads `settled` as an invalid answer, which only ends the request.
 
 Memory: the agent's `~/MEMORY.md` (seeded by `setup` from `ember/prompt.py`'s MEMORY_TEMPLATE) is its
