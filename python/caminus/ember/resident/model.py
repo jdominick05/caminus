@@ -445,7 +445,7 @@ class Model:
                 from . import catalog
                 try:
                     self.caminus = catalog.caminus_props(self.base, self.opener, 3) is not None
-                except Exception:
+                except (OSError, ValueError, http.client.HTTPException):   # (not reached, or an answer that is not JSON)
                     return False
         return self.caminus
 

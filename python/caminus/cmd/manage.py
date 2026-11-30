@@ -558,15 +558,22 @@ def card_fit(m, entry, ctx=None, kv=None, long_context=False):
     return (lambda g: A.fits(opt, [g])), (lambda g: A.need_text(opt, g))
 
 
+# pair_fits's "can't run here": the model file missing (OSError), no torch (ImportError), a header it can't read or a
+# refused form or mode (ValueError, the own reader's GGUFError; KeyError, a header without the keys the registry reads)
+CANT_RUN_HERE = (OSError, ImportError, ValueError, KeyError)
+
+
 def pair_fits(m, entry, ctx=None, cards=None, kv=None, long_context=False):
     """why(cards) for a two-card catalog model: None when the registry's projection at 32K positions (or --ctx) fits those
     cards now, with its drafter when that file is here (caminus.arch.Arch.fits, sysfs only; the projection caminus serve
     places itself with), else the reason. None when it can't run here (the model file missing, no torch, a header it can't
     read): the server decides then"""
+    if not entry.get('path'):
+        return None                              # (the model file is not here: model_entry's path is None)
     try:
         from .. import arch
         A = arch.of(entry['path']).variant(cards)   # (cards 2 for a one-card model: its two-card form)
-    except Exception:
+    except CANT_RUN_HERE:
         return None
     dk = models.drafter_item(m)
     dpath = (entry.get('paths') or {}).get(dk) if dk else None
@@ -574,7 +581,7 @@ def pair_fits(m, entry, ctx=None, cards=None, kv=None, long_context=False):
                kv=kv if long_context else (kv or 'f16'), long_context=bool(long_context))
     try:
         A.long_mode(opt)                         # (the long-context mode: refused by start_one before here)
-    except Exception:
+    except CANT_RUN_HERE:
         return None
 
     def fit(cards):

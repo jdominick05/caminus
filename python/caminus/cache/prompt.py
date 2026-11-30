@@ -492,7 +492,7 @@ def write_segments(stg, fd, segs):
     finally:
         while pend:
             try: retire()
-            except BaseException: pass
+            except BaseException: pass   # silent: draining the writes behind an error that is already propagating
         for f in srcfd.values(): os.close(f)
     return [[c for _, c in sorted(x)] for x in crcs]
 
@@ -534,7 +534,7 @@ def read_segments(stg, fd, segs):
     finally:
         for f, _, _ in pend:
             try: f.result()
-            except BaseException: pass
+            except BaseException: pass   # silent: draining the reads behind an error that is already propagating
         for i in range(len(stg.t)): stg.wait(i)
 
 

@@ -32,7 +32,7 @@ import re
 import subprocess
 import time
 
-from .store import from_human, todo_mark
+from .store import from_human, log_failure, todo_mark
 
 GATE_TIMEOUT = 600
 JUDGE_LIMIT = 3
@@ -326,14 +326,18 @@ def review(rt, gid, result):
             try:
                 # the owner chose an independent, paid reviewer (its config names no vision: it gets the text)
                 return rt.advisor.raw(gid, brief(False) + extra, 600)
-            except Exception:
+            except ValueError:          # (no advisor, no budget, or the call failed and raw logged it: the own model judges)
                 pass
+            except Exception as e:      # (anything raw did not wrap, a cut-off read: recorded, and the own model judges)
+                log_failure(getattr(rt, 'home', None), dict(goal=gid, who='judge', place='advisor',
+                                                            error_type=type(e).__name__, error=str(e)[:300]))
         msgs = brief(bool((getattr(rt.model, 'config', None) or {}).get('vision'))) + extra
         reply = rt.model.complete(msgs, tools=None, max_tokens=600)
         try:
             rt.brains.account(gid)
-        except Exception:
-            pass
+        except Exception as e:
+            log_failure(getattr(rt, 'home', None), dict(goal=gid, who='spend', place='judge', error_type=type(e).__name__,
+                                                        error=str(e)[:300]))
         cfg = getattr(rt.model, 'config', None) or {}
         from . import effort
         # the id sent (a short call runs with thinking off: the -nothink variant), not the base name
@@ -402,8 +406,9 @@ def review(rt, gid, result):
                     text = (reply.get('content') if isinstance(reply, dict) else '') or ''
                     try:
                         rt.brains.account(gid)
-                    except Exception:
-                        pass
+                    except Exception as e3:     # (not `e`: that name is the advisor's error, read above)
+                        log_failure(getattr(rt, 'home', None), dict(goal=gid, who='spend', place='fresh eyes',
+                                                                    error_type=type(e3).__name__, error=str(e3)[:300]))
                     if text.strip():
                         got = dict(advice=text, model='own model, fresh context')
                 except Exception as e2:

@@ -22,6 +22,7 @@ import threading
 import time
 
 from . import sim
+from .store import log_failure
 
 MAX_TOKENS = 700              # well under model.SHORT_CALL: this call runs with thinking off
 TIMEOUT = 60                  # seconds per attempt, whole: the goal is complete, so a hung endpoint must not hold the
@@ -158,8 +159,9 @@ def maybe(rt, gid, summary='', open_work=''):
                     _charge_estimate(rt, gid, bound)
             else:
                 rt.store.event('reflection_failed', dict(reason='%s: %s' % (type(e).__name__, str(e)[:300])), gid)
-        except Exception:
-            pass                  # the reflection is a proposal, never a reason to lose a finished goal
+        except Exception as e2:   # the reflection is a proposal, never a reason to lose a finished goal: recorded instead
+            log_failure(getattr(rt, 'home', None), dict(goal=gid, who='reflection', place='its event',
+                                                        error_type=type(e2).__name__, error=str(e2)[:300]))
         return None
 
 
@@ -205,8 +207,8 @@ def _bounded(rt, fn, seconds=None):
                             abort(thread=worker.ident)   # (only this call's sockets: #383 review P2)
                         except TypeError:
                             abort()     # (a model whose abort takes no argument: close everything, as before)
-                except Exception:
-                    pass
+                except Exception:       # noqa: BLE001 - silent: closing a late call's sockets is best effort; the
+                    pass                # TimeoutError below reports the call either way
             worker.join(5)              # (a call that ignores the closed socket is left to daemon exit)
             if stop:
                 raise TimeoutError('the reflection call did not finish: the daemon is stopping')
@@ -232,8 +234,9 @@ def _charge_estimate(rt, gid, usd):
             continue                    # (a stubbed runtime in a test, or an older brain object)
         try:
             fn(gid, usd)
-        except Exception:
-            pass
+        except Exception as e:
+            log_failure(getattr(rt, 'home', None), dict(goal=gid, who='spend', place='estimate', error_type=type(e).__name__,
+                                                        error=str(e)[:300]))
 
 
 
@@ -277,8 +280,8 @@ def _unpriced(rt, msgs):
         usage = dict(prompt_tokens=len(json.dumps(msgs, ensure_ascii=False).encode()) + 256 * len(msgs),
                      completion_tokens=_output_cap(rt, msgs))
         return price(config.get('model'), usage, (getattr(model, 'last_call', None) or {}).get('served'))
-    except Exception:
-        return None              # an upper bound is a courtesy in the event, never a reason to lose the skip
+    except Exception:            # noqa: BLE001 - silent: an upper bound is a courtesy in the event, never a reason
+        return None              # to lose the skip
 
 
 def _ask(rt, gid, msgs):
@@ -294,12 +297,14 @@ def _ask(rt, gid, msgs):
     reply = _bounded(rt, lambda: rt.model.complete(msgs, tools=None, max_tokens=MAX_TOKENS, timeout=TIMEOUT))
     try:
         rt.brains.account(gid)
-    except Exception:
-        pass
+    except Exception as e:
+        log_failure(getattr(rt, 'home', None), dict(goal=gid, who='spend', place='reflection', error_type=type(e).__name__,
+                                                    error=str(e)[:300]))
     try:
         rt._meter(gid)
-    except Exception:
-        pass
+    except Exception as e:
+        log_failure(getattr(rt, 'home', None), dict(goal=gid, who='spend', place='reflection', error_type=type(e).__name__,
+                                                    error=str(e)[:300]))
     return (reply.get('content') if isinstance(reply, dict) else '') or ''
 
 

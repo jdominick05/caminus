@@ -29,6 +29,7 @@ when there is no control), thinking ('adaptive', 'toggle' or ''), vision, prices
 None. The catalog is cached in the agent home (models.json) and refreshed on demand; a provider that cannot be reached
 keeps its last entries, marked stale. What a provider does not say stays unknown (None), never guessed.
 """
+import http.client
 import json
 import time
 import urllib.error
@@ -540,8 +541,8 @@ def local_brain(config, opener=urllib.request.urlopen, timeout=3):
             else:
                 props = props or _get(_root(base) + '/props', {}, opener, timeout, LOCAL_READ)
                 model = props.get('model_alias') if props.get('model_alias') in groups else None
-    except (OSError, ValueError, AttributeError, KeyError, TypeError, urllib.error.HTTPError):
-        return None
+    except (OSError, ValueError, AttributeError, KeyError, TypeError, http.client.HTTPException):
+        return None             # (HTTPError is an OSError; HTTPException: a cut-off read, IncompleteRead)
     return (model, groups[model]) if model else None
 
 

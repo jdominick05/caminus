@@ -36,6 +36,9 @@ import time
 
 from .terminal import check_timeout
 
+# a stream the proxy writes to or closes while it goes away: the socket gone (OSError) or its event loop closed (RuntimeError)
+CLOSING = (OSError, RuntimeError)
+
 BWRAP = '/usr/bin/bwrap'
 TIME_DEFAULT = 600       # seconds; the bound and its checks are the terminal job's (terminal.check_timeout)
 # config.json "sandbox" may change these (a test sets small ones); the agent sets only the time
@@ -343,7 +346,7 @@ class Proxy:
         finally:
             try:
                 w.close()
-            except Exception:
+            except CLOSING:
                 pass
 
     async def _web(self, head, parts, r, w, logged):
@@ -460,12 +463,12 @@ class Proxy:
             self.log(target, f'error: {type(e).__name__}')
             try:
                 w.write(b'HTTP/1.1 502 Bad gateway\r\n\r\n')
-            except Exception:
+            except CLOSING:
                 pass
         finally:
             try:
                 w.close()
-            except Exception:
+            except CLOSING:
                 pass
 
     async def _serve(self, ready):
@@ -720,10 +723,11 @@ def new_connections(job, consume=True):
     return new
 
 
-def _rmtree(path):
+def _rmtree(path, home=None, gid=None):
     """Remove a box the box's code wrote: a folder it made read-only or unreadable is opened up and emptied, and a
     symbolic link is removed, never followed (chmod follows links: a link to a file of the agent's would change that
-    file). Never raises: a box that cannot be removed stays, and the caller sees it is still there."""
+    file). Never raises: a box that cannot be removed stays, and the caller sees it is still there (an error other
+    than OSError, a RecursionError on a very deep tree the agent made, is recorded in home's failures.jsonl)."""
     seen = set()
 
     def unlock(fn, p, _e):
@@ -740,12 +744,16 @@ def _rmtree(path):
                 seen.add(p)
                 os.chmod(p, 0o700)
                 shutil.rmtree(p, onerror=unlock)
-        except Exception:
+        except OSError:                          # (gone already, or a path the agent's code made unremovable: the rest goes)
             pass
     try:
         shutil.rmtree(path, onerror=unlock)
-    except Exception:
+    except OSError:
         pass
+    except Exception as e:                       # (a goal's end relies on this never raising: recorded instead)
+        from .store import log_failure
+        log_failure(home, dict(goal=gid, who='sandbox', place='removing the box', error_type=type(e).__name__,
+                               error=str(e)[:300]))
 
 
 def end(home, gid, store=None):
@@ -782,9 +790,11 @@ def end(home, gid, store=None):
         from .browser import keep
         try:
             keep(home, gid)             # (what the browser downloaded outlives the box, in the goal's outputs)
-        except Exception:
-            pass                        # (never a reason to keep the box, nor to raise out of a goal's end)
-        _rmtree(d)
+        except Exception as e:          # (never a reason to keep the box, nor to raise out of a goal's end: recorded)
+            from .store import log_failure
+            log_failure(home, dict(goal=gid, who='sandbox', place='keeping the downloads', error_type=type(e).__name__,
+                                   error=str(e)[:300]))
+        _rmtree(d, home, gid)
     return not d.exists()
 
 

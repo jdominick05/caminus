@@ -573,12 +573,12 @@ def shutdown(srv, sess, pc, drain_s=60.0, park_s=90.0, log=print):
                 + (f'; {pc.park_error}' if res is None and getattr(pc, 'park_error', None) else ''), flush=True)
     try:
         srv.stop()
-    except Exception:                            # noqa: BLE001 - shutting down
-        pass
+    except Exception as e:                       # noqa: BLE001 - shutting down: logged, the rest still runs
+        log(f'caminus serve: shutdown: stopping the HTTP server failed: {type(e).__name__}: {e}', flush=True)
     try:
         pc.close()
-    except Exception:                            # noqa: BLE001 - shutting down
-        pass
+    except Exception as e:                       # noqa: BLE001 - shutting down: logged, the rest still runs
+        log(f'caminus serve: shutdown: closing the cache failed: {type(e).__name__}: {e}', flush=True)
     fl = getattr(srv, 'flight', None)
     if fl is not None:
         fl.close()

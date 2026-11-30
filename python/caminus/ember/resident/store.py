@@ -748,9 +748,10 @@ def _aim_rows(rows):
 
 
 def log_failure(home, record):
-    """Append one failed or refused model call to failures.jsonl in the resident home (mode 600). Every failure is kept
-    for debugging: the status, the provider's reason, the refusal category, fallback details and the request id. Never
-    raises: the log is a record, not a reason to lose the turn."""
+    """Append one failed or refused model call, or an error a backstop caught (docs/resident-agent.md names the kinds),
+    to failures.jsonl in the resident home (mode 600). Every failure is kept for debugging: the status, the provider's
+    reason, the refusal category, fallback details and the request id. Never raises: the log is a record, not a reason
+    to lose the turn."""
     try:
         path = Path(home) / 'failures.jsonl'
         fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)

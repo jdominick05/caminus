@@ -89,6 +89,7 @@ SUITES = [
     ('bench_runner', ['tests/tools/test_bench_runner.py', '--scratch', '{scratch}'], set()),
     ('pr_ready', ['tests/tools/test_pr_ready.py', '--scratch', '{scratch}'], set()),
     ('entropy', ['tests/tools/test_entropy.py', '--scratch', '{scratch}'], set()),
+    ('catches', ['tests/test_catches.py', '--scratch', '{scratch}'], set()),
     ('served_cards_ab', ['tests/benchmarks/test_served_cards_ab.py', '--scratch', '{scratch}'], set()),
     ('bounds_host', ['tests/engine/test_bounds_host.py'], {'torch'}),
     ('kv_host', ['tests/device/test_kv_host_cpu.py'], {'torch'}),

@@ -1,6 +1,7 @@
 """A colour theme for the owner's panel, written by the resident's brain from a description (the theme screen's
 "describe a theme"). One call, no tools, no goal context. The answer is untrusted text: the panel keeps only lines it
 can validate (known roles, #rrggbb colours, a known code style) and refuses an answer missing roles."""
+from .store import log_failure
 
 ROLES = [
     ('text', 'what you read: replies, prompts, values (high contrast on the terminal background)'),
@@ -57,6 +58,7 @@ def write(rt, description):
     answer = rt.model.complete(request, None, max_tokens=min(2048, rt._reply_limit())).get('content') or ''
     try:
         rt._meter('theme')                # a paid brain's theme shows in the spend like any turn
-    except Exception:
-        pass
+    except Exception as e:
+        log_failure(getattr(rt, 'home', None), dict(goal=None, who='spend', place='theme', error_type=type(e).__name__,
+                                                    error=str(e)[:300]))
     return answer

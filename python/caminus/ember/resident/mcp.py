@@ -17,6 +17,7 @@ died. Requests the client cannot serve (a modern server asking for input mid-cal
 import json
 import os
 import re
+import sqlite3
 import subprocess
 import threading
 import time
@@ -189,7 +190,7 @@ class MCP:
                     self.errors[name] = f'{type(e).__name__}: {e}'
                     try:
                         self.rt.store.event('mcp_error', dict(server=name, error=self.errors[name][:300]))
-                    except Exception:
+                    except sqlite3.Error:   # (the event log busy: the error stays in self.errors, which the tool reports)
                         pass
                     continue
             for t in self.catalog.get(name, []):

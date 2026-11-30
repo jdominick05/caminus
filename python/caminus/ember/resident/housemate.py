@@ -10,6 +10,7 @@ import json
 import os
 import shutil
 import socket
+import sqlite3
 import time
 import urllib.request
 from pathlib import Path
@@ -121,7 +122,7 @@ def _stopping(rt, gid):
     try:
         if any(rt.store.pending_request(gid, k) for k in ('pause', 'interrupt', 'rewind')):
             return True
-    except Exception:
+    except sqlite3.Error:               # (the requests table busy or locked: the goal's own state below still answers)
         pass
     row = rt.store.db.execute('SELECT state FROM goals WHERE id=?', (gid,)).fetchone()
     return row is not None and row[0] == 'paused'
