@@ -279,6 +279,9 @@ CLAUDE.md imports this file.
 - `tools/gates/`: the bitwise and D-281 gates; `tools/reference/`: llama.cpp reference builders.
 - `python/caminus/ref_q3moe.py`, `ref_q35.py`, `ref_coder.py`: the float64 host forwards (own reader and decoders) the G-model
   gates score against: Qwen3-30B-A3B, the qwen35 line and qwen35moe, the Coder (on `ref_q35`'s blocks; up to 2,051 positions).
+- `tools/emberlab/`: the Ember lab (docs/dev/ember.md, "The lab"): scripted or real brains against a real resident in a
+  fresh home per run. `propose` measures a `proposed` SIM record as a base/arm A/B and closes it with `sim.observe`;
+  `--dry-run` prints the plan and touches nothing, the network included. Tests: tests/tools/test_emberlab.py (CPU).
 
 ## Models and data
 
