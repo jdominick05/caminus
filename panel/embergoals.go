@@ -27,7 +27,7 @@ func goalGlyph(state string) (string, lipgloss.Style) {
 		return g.queue, emberDim
 	case "completed":
 		return g.done, emberCtxOK
-	case "paused", "waiting_human", "waiting_root", "parked":
+	case "paused", "waiting_human", "waiting_root", "waiting_plan", "waiting_children", "parked":
 		return g.waiting, emberWarn
 	case "error", "cancelled":
 		return g.fail, emberCtxHot
@@ -259,4 +259,24 @@ func (g residentGoal) shownState() string {
 		return "parked"
 	}
 	return g.State
+}
+
+// goalRunning is a state the agent is on right now: working, or waiting on something. A queued or paused goal
+// waits its turn and a finished one runs nothing, whatever the transcript still shows.
+func goalRunning(state string) bool {
+	switch state {
+	case "working", "waiting_model", "waiting_user", "waiting_root", "waiting_plan", "waiting_children":
+		return true
+	}
+	return false
+}
+
+// activeGoal is the goal the agent is on now (working or waiting on something), nil between goals.
+func (m emberModel) activeGoal() *residentGoal {
+	for i := range m.resident.Goals {
+		if goalRunning(m.resident.Goals[i].State) {
+			return &m.resident.Goals[i]
+		}
+	}
+	return nil
 }

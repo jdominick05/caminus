@@ -31,6 +31,9 @@ import os
 import re
 import subprocess
 import time
+from pathlib import Path
+
+from .store import from_human, todo_mark
 
 from .store import from_human, log_failure, todo_mark
 
@@ -116,9 +119,27 @@ def unset_variables(home, gate, env):
     return [v for v in (line[6:] for line in r.stdout.splitlines() if line.startswith('unset:')) if v in names]
 
 
-def run_gate(home, gate, timeout=GATE_TIMEOUT, stop=None):
+def gate_root(rt, gid):
+    """The tree a goal's done check is judged against: its agent home, or a writing child's worktree (#384 review P2).
+
+    `gate_refusal` accepts a writing child's read-only gate as rooted in its worktree (`test -f marker.txt`,
+    `git diff --quiet`), path-checking it from there, so the shell has to start there too. Without this the gate
+    read the parent's tree: it passed on the parent's file while the child's own change was broken, or failed on a
+    parent file the child may not read - and it changed what the worktree confinement promises never to touch.
+    A missing row (a top-level goal) keeps the home. The worktree may be gone (discarded, or a restart swept it):
+    the gate then runs in the home, and its path check refuses a gate that named the worktree, so it fails visibly."""
+    try:
+        wt = ((rt.store.delegate(gid) or {}).get('worktree') or '').rstrip('/')
+    except Exception:
+        return rt.home                # a broken lookup must not lose the finish decision: the home is the old place
+    return Path(wt) if wt and os.path.isdir(wt) else rt.home
+
+
+def run_gate(home, gate, timeout=GATE_TIMEOUT, stop=None, root=None):
     """Run the done check as the agent's terminal runs a command (terminal.shell_argv in its home, worker_env): a real
-    gate `cd "$WORKSPACE" && ...` exited 0 in the terminal and failed here, where $WORKSPACE was unset. A failing gate's
+    gate `cd "$WORKSPACE" && ...` exited 0 in the terminal and failed here, where $WORKSPACE was unset. root is the
+    tree the goal works in (gate_root: a writing child's worktree); the shell starts there and $WORKSPACE names it,
+    while the environment and its keys still come from the agent's home. A failing gate's
     result names each variable it expands that is unset even there. Its output goes to a file, not a pipe: a gate that
     starts something in the background (a server, `cmd &`) left the pipe open, so waiting for the pipe took the whole
     timeout and failed a gate that had passed. The gate is waited for as a process, in its own process group; whatever
@@ -129,9 +150,10 @@ def run_gate(home, gate, timeout=GATE_TIMEOUT, stop=None):
     import signal
     import tempfile
     from .terminal import SHELL, shell_argv, worker_env
-    env = worker_env(home)
+    tree = root or home
+    env = worker_env(home, root=tree)
     with tempfile.TemporaryFile() as out:
-        p = subprocess.Popen(shell_argv(home, gate), executable=SHELL, cwd=home, env=env, stdout=out, stderr=subprocess.STDOUT,
+        p = subprocess.Popen(shell_argv(tree, gate), executable=SHELL, cwd=tree, env=env, stdout=out, stderr=subprocess.STDOUT,
                              stdin=subprocess.DEVNULL, start_new_session=True)
         end, code = time.monotonic() + timeout, None
         while code is None and time.monotonic() < end and not (stop and stop()):
@@ -153,7 +175,7 @@ def run_gate(home, gate, timeout=GATE_TIMEOUT, stop=None):
     result = f'exit {code}\n{text}'.strip()
     if code != 0:                              # last, so every reader's tail keeps it
         result += ''.join(f"\n${v} is not set in the gate's environment (the same as a terminal command's)"
-                          for v in unset_variables(home, gate, env))
+                          for v in unset_variables(tree, gate, env))
     return code == 0, result
 
 
@@ -300,7 +322,15 @@ def review(rt, gid, result):
     g = rt.store.goal(gid)
     gate = g.get('gate')
     if gate:
-        ok, out = run_gate(rt.home, gate, stop=getattr(rt, 'stopping', None))
+        from . import delegate
+        row = rt.store.delegate(gid)
+        if row and delegate.gate_refusal(gate, row):
+            # a child's gate runs in a shell here (and after a change turn): one stored before the refusal
+            # existed must not run either (#382 review). A writing child may root its gate in its worktree, and
+            # the message says what that child may do rather than calling it read-only (#384 review)
+            return dict(error=delegate.gate_refusal(gate, row) + '. Run the check in the terminal and report what '
+                                                                    'it showed')
+        ok, out = run_gate(rt.home, gate, stop=getattr(rt, 'stopping', None), root=gate_root(rt, gid))
         if not ok and getattr(rt, 'stopping', lambda: False)():
             return dict(error='your runtime was stopped while the gate ran, so nothing was decided: finish again')
         rt.store.event('gate', dict(command=gate, passed=ok, output=out[-2000:]), gid)

@@ -12,7 +12,8 @@
  "limits": {
   "catches": {
    "broad": {
-    "cap": 133
+    "cap": 137,
+    "reason": "#384: the delegate child run and its gate need four broad handlers the tree did not have - delegate.start's two (the SIM record it may not fail on, and the BaseException that rolls a refused call's goal, worktree and branch back before re-raising), delegate._close's SIM observation (now logged, not silent), and judge.gate_root's row lookup (a broken lookup keeps the finish decision in the home). Each is a boundary a child's bookkeeping must not lose the parent's turn over."
    },
    "silent": {
     "cap": 16
@@ -76,13 +77,15 @@
      "cap": 2303
     },
     "python/caminus/ember/resident/runtime.py": {
-     "cap": 3133
+     "cap": 3693,
+     "reason": "#384: the merge of origin/testing into the delegate branch, which was already over this cap before it (3375 on the branch head); the split that brings it down is #484, which the owner deferred until #382 and #384 land. Not one line of it is merge drift: the branch-vs-testing diff is the delegate work only."
     },
     "tests/cache/test_prompt_cache.py": {
      "cap": 3122
     },
     "tests/ember/test_resident.py": {
-     "cap": 13430
+     "cap": 15092,
+     "reason": "#384: tests for the delegate work the merge brings in; the file was already over this cap on the branch head (14632). #484 splits it, after #382 and #384 land (owner, 2026-11-30)."
     }
    }
   }
