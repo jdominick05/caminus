@@ -67,13 +67,38 @@ def table(rows):
     return '\n'.join(lines)
 
 
+def counted_errors(rows):
+    """{id: True} for the errored runs another arm's run of the same task, brain and repeat finished without error.
+
+    A run that ended in error says nothing about the harness, so it is counted apart rather than as a failed check.
+    But when its counterpart ran, the error came with this arm: calling that cell "missing" kept the record open for
+    good while every rerun executed and billed the arm again (#385 review, Opus P2). An error in every arm is the
+    transport's (an SSH drop, an upload failure) and is still left out, which is what keeps `run`'s rerun-on-error
+    rule right.
+    """
+    arms = {r['arm'] for r in rows}
+    ran = {(r['task'], r['brain'], r.get('repeat'), r['arm']) for r in rows if r.get('state') != 'error'}
+    return {r['id']: any((r['task'], r['brain'], r.get('repeat'), o) in ran for o in arms - {r['arm']})
+            for r in rows if r.get('state') == 'error'}
+
+
+def split_errors(rows, base, arm):
+    """(the rows a verdict may read, the errored ids it leaves out, the errored ids it counts as arm failures)."""
+    counted = counted_errors([r for r in rows if r.get('arm') in (base, arm)])
+    # a counted error is a failed run: it reached the arm and the arm did not finish the goal
+    failed = [dict(r, check=False, finished=False, false_completion=False)
+              for r in rows if r.get('state') == 'error' and counted.get(r['id'])]
+    return ([r for r in rows if r.get('state') != 'error'] + failed,
+            [r['id'] for r in rows if r.get('state') == 'error' and not counted.get(r['id'])],
+            [r['id'] for r in failed])
+
+
 def compare(rows, base, arm):
     """per brain: pass rate and false completions, arm against base; the across-the-board verdict"""
     out, better, worse = [], [], []
     thin = False
-    # a run that ended in error says nothing about the harness: it is counted apart, not as a failed check
-    errored = [r['id'] for r in rows if r.get('state') == 'error']
-    rows = [r for r in rows if r.get('state') != 'error']
+    # a run that ended in error with its counterpart also in error is the transport's: counted apart, not as a check
+    rows, errored, counted = split_errors(rows, base, arm)
     for brain in sorted({r['brain'] for r in rows}):
         b = [r for r in rows if r['brain'] == brain and r['arm'] == base]
         x = [r for r in rows if r['brain'] == brain and r['arm'] == arm]
@@ -91,12 +116,15 @@ def compare(rows, base, arm):
             better.append(brain)
         out.append(row)
     missing = [o for o in out if 'missing' in o]
-    verdict = ('incomplete: a brain lacks one of the arms' if missing else
+    verdict = ('incomplete: every run ended in error, so there is nothing to compare' if not out else
+               'incomplete: a brain lacks one of the arms' if missing else
                'worse for ' + ', '.join(worse) if worse else
                'better across the board' if better else 'no difference')
     if thin and not missing:
         verdict += ' (fewer than 3 repeats per cell: noise-prone)'
-    return dict(base=base, arm=arm, verdict=verdict, brains=out, errored=errored)
+    # `counted`: an error whose counterpart arm ran, counted as that arm's failed run; `errored`: left out as the
+    # transport's, which are the only ones `run` executes again
+    return dict(base=base, arm=arm, verdict=verdict, brains=out, errored=errored, counted=counted)
 
 
 def compare_md(c):
@@ -111,6 +139,9 @@ def compare_md(c):
         lines.append(f"| {o['brain']} | {b['passed']}/{b['runs']} -> {x['passed']}/{x['runs']} | "
                      f"{b['false_completions']} -> {x['false_completions']} | {b['errors']} -> {x['errors']} | "
                      f"{b['median_steps']:g} -> {x['median_steps']:g} |")
+    if c.get('counted'):
+        lines += ['', f"{len(c['counted'])} run(s) ended in error while the other arm ran the same task: counted as "
+                  'that arm\'s failed run (not run again): ' + ', '.join(c['counted'])]
     if c.get('errored'):
         lines += ['', f"{len(c['errored'])} runs ended in error and are left out (run again into the same folder): "
                   + ', '.join(c['errored'])]
