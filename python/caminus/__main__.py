@@ -87,12 +87,12 @@ def dispatch(cmd, rest):
             print(kmsg, file=sys.stderr)
             return 2
     if cmd == 'serve':
-        if not guarded.under_guard() and not help_only:
+        if not guarded.under_guard() and not help_only and sys.platform != 'win32':
             guarded.exec_guarded('serve', rest)      # (never returns)
         from .serve.cli import main as serve
         return serve(rest)
     if cmd == 'replay':
-        if not guarded.under_guard() and not help_only:
+        if not guarded.under_guard() and not help_only and sys.platform != 'win32':
             return guarded.run_guarded('replay', rest, 1800)
         from .cmd.replay import main as f
         return f(rest)

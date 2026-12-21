@@ -4,7 +4,7 @@ The HIP module API is called through the libamdhip64 that torch already loaded, 
 and our launches go on torch's streams. Kernels are `extern "C"` and take plain pointers and scalars. The code objects come
 from caminus.device.kernels.kernel_dir() (CAMINUS_KERNEL_DIR, a checkout's build/, else the installed package's hsaco/gfx1100).
 """
-import ctypes, os
+import ctypes, os, sys
 import torch
 from . import kernels as _kernels
 
@@ -16,6 +16,24 @@ BUILD, BUILD_FROM = _kernels.kernel_dir()   # (directory, where it came from)
 LOADED = []    # the code objects this process loaded, in order (Module): /props caminus.code_objects, the own-code gate
 
 
+def _load_hip_dll():
+    if sys.platform == 'win32':
+        k32 = ctypes.windll.kernel32
+        k32.GetModuleHandleW.argtypes = [ctypes.c_wchar_p]
+        k32.GetModuleHandleW.restype = ctypes.c_void_p
+        k32.GetModuleFileNameW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_uint]
+        k32.GetModuleFileNameW.restype = ctypes.c_uint
+        for name in ('amdhip64_7.dll', 'amdhip64_6.dll', 'amdhip64.dll'):
+            hmod = k32.GetModuleHandleW(name)
+            if hmod:
+                buf = ctypes.create_unicode_buffer(512)
+                if k32.GetModuleFileNameW(hmod, buf, 512):
+                    return ctypes.CDLL(buf.value)
+        fallback = os.path.join(os.path.dirname(os.path.dirname(torch.__file__)), '_rocm_sdk_core', 'bin', 'amdhip64_7.dll')
+        return ctypes.CDLL(fallback)
+    return ctypes.CDLL(os.path.join(os.path.dirname(torch.__file__), 'lib', 'libamdhip64.so'), mode=ctypes.RTLD_GLOBAL)
+
+
 def hip():
     global _hip
     if _hip is None:
@@ -23,7 +41,7 @@ def hip():
             from .torchcheck import require
             require('caminus.device.hip')                  # (a CUDA / CPU torch: the ROCm build's install command)
         torch.cuda.init()
-        h = ctypes.CDLL(os.path.join(os.path.dirname(torch.__file__), 'lib', 'libamdhip64.so'), mode=ctypes.RTLD_GLOBAL)
+        h = _load_hip_dll()
         h.hipModuleLoadData.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p]
         h.hipModuleGetFunction.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p, ctypes.c_char_p]
         h.hipModuleLaunchKernel.argtypes = [ctypes.c_void_p] + [ctypes.c_uint] * 7 + [ctypes.c_void_p] * 3

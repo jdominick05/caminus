@@ -102,7 +102,41 @@ inside a side call loses only the side call: drop_live() ends it with the main l
 Everything touching the engine runs on the caller's thread (the server's engine worker); the background park is the only other
 thread, and every engine-touching call fences it first. The engine must not run passes the cache is not told about (extend /
 commit): a changed launch epoch raises CacheStateError; an engine reset outside the cache drops the slot."""
-import collections, concurrent.futures as cf, contextlib, fcntl, glob, hashlib, json, math, mmap, os, re, struct, threading, time, zlib
+import collections, concurrent.futures as cf, contextlib, glob, hashlib, json, math, mmap, os, re, shutil, struct, threading, time, zlib
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
+_O_DIRECT = getattr(os, 'O_DIRECT', 0) | getattr(os, 'O_BINARY', 0)
+_IO_LOCK = threading.Lock()
+
+
+def _pread_into(fd, mv, off):
+    if hasattr(os, 'preadv'):
+        return os.preadv(fd, [mv], off)
+    with _IO_LOCK:
+        os.lseek(fd, off, os.SEEK_SET)
+        data = os.read(fd, len(mv))
+    n = len(data)
+    if n:
+        mv[:n] = data
+    return n
+
+
+def _pwrite_from(fd, mv, off):
+    if hasattr(os, 'pwrite'):
+        return os.pwrite(fd, mv, off)
+    with _IO_LOCK:
+        os.lseek(fd, off, os.SEEK_SET)
+        return os.write(fd, mv)
+
+
+def _disk_stats(path):
+    if hasattr(os, 'statvfs'):
+        vfs = os.statvfs(path)
+        return vfs.f_blocks * vfs.f_frsize, vfs.f_bavail * vfs.f_frsize
+    du = shutil.disk_usage(path)
+    return du.total, du.free
 import numpy as np
 import torch
 from ..device import capacity
@@ -242,7 +276,14 @@ def _ctx(t):
 
 
 def gguf_shards(path):
-    """every shard of a split GGUF named by any shard (else [path])"""
+    """every shard of a split GGUF named by any shard (else [path], or config + safetensors for a model directory)"""
+    if os.path.isdir(path):
+        out = []
+        cfg = os.path.join(path, 'config.json')
+        if os.path.isfile(cfg):
+            out.append(cfg)
+        out.extend(sorted(glob.glob(os.path.join(path, '*.safetensors'))))
+        return out
     mt = re.search(r'-(\d{5})-of-(\d{5})\.gguf$', path)
     if not mt: return [path]
     n = int(mt.group(2))
@@ -443,13 +484,13 @@ def _extent_map(ext, off, length):
 
 def _pwrite_crc(fd, mv, length, off):
     c = zlib.crc32(mv[:length])
-    n = os.pwrite(fd, mv, off)
+    n = _pwrite_from(fd, mv, off)
     if n != len(mv): raise OSError(f'promptcache: short write {n} of {len(mv)} at {off}')
     return c
 
 
 def _pread_crc(fd, mv, length, off):
-    n = os.preadv(fd, [mv], off)
+    n = _pread_into(fd, mv, off)
     if n < length: raise CacheRefused(f'promptcache: short read {n} < {length} at {off} (a truncated entry)')
     return zlib.crc32(mv[:length])
 
@@ -476,7 +517,7 @@ def write_segments(stg, fd, segs):
                 if not free: retire()
                 bi = free.popleft(); mv = memoryview(stg.np[bi])[:pl]
                 if fs is not None:
-                    if fs.path not in srcfd: srcfd[fs.path] = os.open(fs.path, os.O_RDONLY | os.O_DIRECT)
+                    if fs.path not in srcfd: srcfd[fs.path] = os.open(fs.path, os.O_RDONLY | _O_DIRECT)
                     pend.append((stg.pool.submit(_copy_piece, srcfd[fs.path], fd, mv, ln, fs.off + o, foff + o, fs.crc[pi]), bi, si, pi))
                     continue
                 buf = stg.t[bi]; devs = set()
@@ -565,12 +606,13 @@ def stores(top=None):
     for d, _, files in os.walk(top):
         if '.lock' not in files: continue
         held = False
-        try:
-            fd = os.open(os.path.join(d, '.lock'), os.O_RDWR)
-            try: fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB); fcntl.flock(fd, fcntl.LOCK_UN)
+        if fcntl is not None:
+            try:
+                fd = os.open(os.path.join(d, '.lock'), os.O_RDWR)
+                try: fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB); fcntl.flock(fd, fcntl.LOCK_UN)
+                except OSError: held = True
+                finally: os.close(fd)
             except OSError: held = True
-            finally: os.close(fd)
-        except OSError: held = True
         ents = [(f, peek_header(os.path.join(d, f))) for f in sorted(files) if f.endswith('.ckv') and not f.startswith('.')]
         out.append((os.path.abspath(d), held, ents))
     return out
@@ -584,26 +626,28 @@ class DiskStore:
                  clock=time.time, staging=None, protect=None, budget_root=None, keep_per_root=DEFAULT_KEEP_PER_ROOT,
                  disk_share=DEFAULT_DISK_SHARE):
         self.root = os.path.abspath(os.path.expanduser(root or DEFAULT_DIR))
-        os.makedirs(self.root, mode=0o700, exist_ok=True); os.chmod(self.root, 0o700)
+        os.makedirs(self.root, mode=0o700, exist_ok=True)
+        if os.name != 'nt': os.chmod(self.root, 0o700)
         self.cap, self.retention, self.min_free = int(cap_gb * 1e9), float(retention_days) * 86400.0, int(min_free_gb * 1e9)
         # the folder the cap covers: the cache folder when this store is in it (or is it), else this store alone
         top = os.path.abspath(os.path.expanduser(DEFAULT_DIR))
         self.budget_root = os.path.abspath(os.path.expanduser(budget_root)) if budget_root else (
             top if (self.root == top or self.root.startswith(top + os.sep)) else self.root)
-        vfs = os.statvfs(self.root)
-        if disk_share: self.cap = min(self.cap, int(disk_share * vfs.f_blocks * vfs.f_frsize))
+        tot_b, _ = _disk_stats(self.root)
+        if disk_share: self.cap = min(self.cap, int(disk_share * tot_b))
         self.keep_per_root = int(keep_per_root or 0)
         self.clock, self.protect = clock, protect or (lambda: ())
-        self.statvfs = os.statvfs                          # (tests inject the free space)
+        self.statvfs = getattr(os, 'statvfs', None)        # (tests inject the free space)
         self._lockfd = os.open(os.path.join(self.root, '.lock'), os.O_RDWR | os.O_CREAT, 0o600)
         # a probe (kv-cache list, prune, another store's eviction) holds the lock for a moment: retry for ~2 s before
         # refusing, so a server starting in that window is not turned away; a running owner holds it for good
-        for i in range(41):
-            try: fcntl.flock(self._lockfd, fcntl.LOCK_EX | fcntl.LOCK_NB); break
-            except OSError:
-                if i == 40:
-                    os.close(self._lockfd); raise CacheError(f'promptcache: {self.root} is in use by another process (its .lock is held)')
-                time.sleep(0.05)
+        if fcntl is not None:
+            for i in range(41):
+                try: fcntl.flock(self._lockfd, fcntl.LOCK_EX | fcntl.LOCK_NB); break
+                except OSError:
+                    if i == 40:
+                        os.close(self._lockfd); raise CacheError(f'promptcache: {self.root} is in use by another process (its .lock is held)')
+                    time.sleep(0.05)
         self.stg = staging or Staging()
         self.hbuf = mmap.mmap(-1, HEADER_MAX + ALIGN)     # page-aligned: header reads / writes with O_DIRECT
         self.index = {}                                    # file name -> header (+ '_mtime', '_toks' lazily)
@@ -644,17 +688,17 @@ class DiskStore:
 
     def read_header(self, name):
         """an entry's header, checked (magic, format, header crc, the file size, the segments inside it), read with O_DIRECT"""
-        try: fd = os.open(self.path(name), os.O_RDONLY | os.O_DIRECT)
+        try: fd = os.open(self.path(name), os.O_RDONLY | _O_DIRECT)
         except OSError as e: raise CacheRefused(f'{name}: {e}')
         try:
             st = os.fstat(fd); size = st.st_size
             mv = memoryview(self.hbuf)
-            if size < ALIGN or os.preadv(fd, [mv[:ALIGN]], 0) < ALIGN: raise CacheRefused(f'{name}: truncated (no header block)')
+            if size < ALIGN or _pread_into(fd, mv[:ALIGN], 0) < ALIGN: raise CacheRefused(f'{name}: truncated (no header block)')
             if bytes(mv[:16]) != MAGIC: raise CacheRefused(f'{name}: not a caminus cache entry')
             hl, hc, fmt = struct.unpack('<QII', bytes(mv[16:32]))
             if fmt != FORMAT: raise CacheRefused(f'{name}: format {fmt} != {FORMAT}')
             if not 0 < hl <= HEADER_MAX or ALIGN + _up(hl) > size: raise CacheRefused(f'{name}: header length {hl} (file {size} B)')
-            if os.preadv(fd, [mv[:_up(hl)]], ALIGN) < hl: raise CacheRefused(f'{name}: truncated header')
+            if _pread_into(fd, mv[:_up(hl)], ALIGN) < hl: raise CacheRefused(f'{name}: truncated header')
             hb = bytes(mv[:hl])
             if zlib.crc32(hb) != hc: raise CacheRefused(f'{name}: header checksum mismatch')
             h = json.loads(hb.decode())
@@ -710,14 +754,18 @@ class DiskStore:
             for d, ents in self._other_stores():
                 try: fd = os.open(os.path.join(d, '.lock'), os.O_RDWR)
                 except OSError: continue
-                try: fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                except OSError: os.close(fd); continue              # (its server is running)
-                locks.append(fd)
+                if fcntl is not None:
+                    try: fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except OSError: os.close(fd); continue              # (its server is running)
+                    locks.append(fd)
+                else:
+                    os.close(fd); continue
                 cands += [(mt, b, d, nm) for nm, b, mt in ents]
             yield sorted(cands, key=lambda c: (c[0], c[1]))   # (by last use, then size: the folder is None or a str)
         finally:
             for fd in locks:
-                try: fcntl.flock(fd, fcntl.LOCK_UN)
+                try:
+                    if fcntl is not None: fcntl.flock(fd, fcntl.LOCK_UN)
                 finally: os.close(fd)
 
     def _evict(self, cand, what, why):
@@ -794,16 +842,19 @@ class DiskStore:
             # (the running stores and the live slot's entries alone leave no room under the cap: nothing was evicted)
             self.events.append(('refused-write', name, f'{total / 1e9:.2f} GB would pass the {self.cap / 1e9:.1f} GB cap even '
                                 'after evicting every entry that may go')); return None
-        vfs = self.statvfs(self.root); free = vfs.f_bavail * vfs.f_frsize
+        if self.statvfs is not None:
+            vfs = self.statvfs(self.root); free = vfs.f_bavail * vfs.f_frsize
+        else:
+            _, free = _disk_stats(self.root)
         if free - total < self.min_free and not self.make_room(self.min_free + total - free):
             # (old entries are evicted before a new one is refused; this refusal means even that would not make room)
             self.events.append(('refused-write', name, f'{free / 1e9:.1f} GB free; {total / 1e9:.2f} GB more would leave less than {self.min_free / 1e9:.0f} GB'))
             return None
         tmp = f'.{name}.tmp-{os.getpid()}-{os.urandom(4).hex()}'
-        fd = os.open(self.path(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_DIRECT, 0o600)
+        fd = os.open(self.path(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_DIRECT, 0o600)
         ok = False
         try:
-            os.fchmod(fd, 0o600)
+            if hasattr(os, 'fchmod'): os.fchmod(fd, 0o600)
             crcs = write_segments(self.stg, fd, [(o, ext) for o, (_, ext) in zip(offs, segs)])
             h = dict(header, magic='caminus-kv', format=FORMAT, file_bytes=total, piece=self.stg.piece,
                      segments=[dict(name=nm, off=o, nbytes=s, crc=c) for (nm, _), o, s, c in zip(segs, offs, sizes, crcs)])
@@ -811,9 +862,9 @@ class DiskStore:
             if ALIGN + _up(len(hb)) > (offs[0] if offs else total): raise CacheError('promptcache: the header area is too small')
             mv = memoryview(self.hbuf)
             mv[:ALIGN] = bytes(ALIGN); mv[:32] = MAGIC + struct.pack('<QII', len(hb), zlib.crc32(hb), FORMAT)
-            if os.pwrite(fd, mv[:ALIGN], 0) != ALIGN: raise OSError('promptcache: short header write')
+            if _pwrite_from(fd, mv[:ALIGN], 0) != ALIGN: raise OSError('promptcache: short header write')
             hp = _up(len(hb)); mv[:hp] = hb + bytes(hp - len(hb))
-            if os.pwrite(fd, mv[:hp], ALIGN) != hp: raise OSError('promptcache: short header write')
+            if _pwrite_from(fd, mv[:hp], ALIGN) != hp: raise OSError('promptcache: short header write')
             os.ftruncate(fd, total)
             os.fsync(fd)
             ok = True
@@ -822,10 +873,11 @@ class DiskStore:
             if not ok:
                 try: os.unlink(self.path(tmp))
                 except FileNotFoundError: pass
-        os.rename(self.path(tmp), self.path(name))
-        dfd = os.open(self.root, os.O_RDONLY)
-        try: os.fsync(dfd)
-        finally: os.close(dfd)
+        os.replace(self.path(tmp), self.path(name))
+        if os.name != 'nt':
+            dfd = os.open(self.root, os.O_RDONLY)
+            try: os.fsync(dfd)
+            finally: os.close(dfd)
         h['_mtime'] = 0.0; self.index[name] = h; self.touch(name)
         return h
 
@@ -839,7 +891,7 @@ class DiskStore:
         jobs = []
         for nm, ext in wanted.items():
             s = self.seg(h, nm); jobs.append((s['off'], s['nbytes'], ext, s['crc']))
-        try: fd = os.open(self.path(name), os.O_RDONLY | os.O_DIRECT)
+        try: fd = os.open(self.path(name), os.O_RDONLY | _O_DIRECT)
         except OSError as e: raise CacheRefused(f'{name}: {e}')
         try: read_segments(self.stg, fd, jobs)
         finally: os.close(fd)
@@ -900,8 +952,11 @@ class Layout:
             if any(n % self.kv_rows for n in sizes):
                 raise ValueError(f'checkpoint layout: a KV view on card {c} does not hold whole rows of {self.kv_rows}')
             pbs = {n // self.kv_rows for n in sizes}
-            assert len(pbs) == 1, pbs
-            self.pb.append(pbs.pop())
+            if not sizes:
+                self.pb.append(0)
+            else:
+                assert len(pbs) == 1, pbs
+                self.pb.append(pbs.pop())
         if self.idx:
             na, mc, rb = m.state[(0, 'idxraw')].shape
             self.na, self.rb, self.npool = int(na), int(rb), int(m.state[(0, 'idxpool')].shape[1])

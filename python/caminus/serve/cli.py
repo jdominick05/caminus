@@ -49,7 +49,8 @@ DEFAULT_DRAFTER = _config.dflash()
 DEFAULTS = dict(model=DEFAULT_GGUF, drafter=DEFAULT_DRAFTER, no_drafter=False, draft=None, host='127.0.0.1',
                 port=8092, max_ctx='auto', auto_cache_slots=4, chunk=2048, cache_dir=_config.kv_dir(), no_disk_cache=False, cache_cap_gb=None, cache_keep_per_root=None, kv_host=False,
                 kv=None,
-                log_dir='', no_stats=False, no_side_route=False, no_loop_guard=False, hw_root='/', idle_park_s=28800.0, max_queue=16,
+                log_dir='', no_stats=False, no_side_route=False, no_loop_guard=False,
+                hw_root='' if sys.platform == 'win32' else '/', idle_park_s=28800.0, max_queue=16,
                 model_alias='', ping=10.0, incremental_tool_args=False, drain_s=60.0, park_s=90.0,
                 flight_dir=_config.flight_dir(), flight_cap_gb=10.0, cards=None, long_context=False)
 
@@ -264,7 +265,9 @@ def build_engine(opt, stats, log=print):
 
 def recipe(opt, log=print):
     """Resolve model/card/drafter options identically for serving and a CPU fit query."""
-    if not opt['model'] or not os.path.isfile(opt['model']):
+    model_path = opt['model']
+    has_model = bool(model_path) and (os.path.isfile(model_path) or os.path.isdir(model_path))
+    if not has_model:
         raise ValueError(f'the model GGUF {opt["model"]} does not exist: run `caminus download` (or caminus pull NAME), '
                          f'set CAMINUS_CODER (or coder in {_config.config_path()}), or pass --model')
     A = _arch.of(opt['model'])
@@ -409,6 +412,19 @@ def fit_report(argv):
     return 0
 
 
+def _win32_hip_exit(rc):
+    """On Windows ROCm 7.2, amdhip64_7.dll deadlocks inside ExitProcess DLL unload once HIP/torch has been initialized.
+    Flush stdio and terminate via os._exit(rc) after clean server shutdown so VRAM is released and exit never hangs."""
+    if sys.platform == 'win32' and ('torch' in sys.modules or 'caminus.device.hip' in sys.modules):
+        for stream in (sys.stdout, sys.stderr):
+            try:
+                stream.flush()
+            except OSError:
+                pass
+        os._exit(int(rc))
+    return rc
+
+
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else list(argv)
     if '--options-json' in argv:                 # (machine-readable options list: nothing is loaded, no GPU)
@@ -449,50 +465,74 @@ def main(argv=None):
     print(f"caminus serve: cards {pl['note']} (HIP_VISIBLE_DEVICES={pl['hip_visible']})"
           + (f", drafter on card {opt['placement']['draft_card']}" if 'draft_card' in opt['placement'] else ''), flush=True)
     from .server import K3Server, set_process_name
-    set_process_name('caminus')                  # on the main thread, before any thread starts
+    if sys.platform != 'win32':
+        set_process_name('caminus')                  # on the main thread, before any thread starts
     from .hw import HwReader
     from .stats import EngineStats
-    from .tokenizer import QwenTokenizer
-    tok = QwenTokenizer.from_gguf(opt['model'], engine=A.tokenizer)   # (the architecture's BPE: 'own' for qwen3moe)
-    # the ids that end a generation, from the model's own vocabulary: its eos (<|im_end|>) and <|endoftext|> (the Coder and
-    # Qwen3.6 / AREX-2: 248046, 248044; Qwen3-Coder-Next's 151,936-token vocabulary: 151645, 151643)
-    opt['eos_ids'] = eos_ids_of(tok)
-    opt['max_ctx'] = ctx_arg(opt['max_ctx'])     # (a config file's value too)
-    if opt['max_ctx'] == 'auto':                 # the default: as big a context as the card(s) hold (user, 11-07)
-        opt['max_ctx'] = A.auto_max_ctx(opt)
-    long_note = A.long_context(opt)              # (an explicit --max-ctx past the model's context_length: the long-context mode)
-    if long_note: print(f'caminus serve: {long_note}', flush=True)
-    opt['model_alias'] = opt['model_alias'] or _arch.default_alias(opt['model'])
-    A.set_ids(opt['model_alias'], tok)
-    # a request's defaults: the catalog's recommended sampling for this file's model, then the GGUF's general.sampling.*,
-    # then the built-in ones (a request's own fields still win)
-    from .sampler import model_defaults
-    sampling, sampling_nothink, max_output = model_defaults(opt['model'], getattr(tok.vocab, 'meta', None))
-    for label, sp in (('', sampling), (' without thinking', sampling_nothink)):
-        if sp is not None:
-            print(f'caminus serve: sampling defaults{label} temperature {sp.temperature:g}, top_p {sp.top_p:g}, top_k '
-                  f'{sp.top_k}, min_p {sp.min_p:g}, presence {sp.presence_penalty:g}, repeat {sp.repeat_penalty:g}'
-                  + (f'; recommended output up to {max_output:,} tokens' if max_output and not label else ''), flush=True)
-    stats = EngineStats(enabled=not opt['no_stats'], physics=A.physics(0))
-    hw = None
-    flight = None
-    if opt['flight_dir']:
-        from .flight import FlightRecorder
-        flight = FlightRecorder(opt['flight_dir'], cap_gb=float(opt['flight_cap_gb']))
-    srv = K3Server(LoadingSession(_arch.usable_ctx(opt['max_ctx'], A.T), eos_ids=opt['eos_ids']), tok, host=opt['host'], port=int(opt['port']),
-                   log_dir=opt['log_dir'] or None, ping_interval=float(opt['ping']), max_queue=int(opt['max_queue']),
-                   incremental_tool_args=bool(opt['incremental_tool_args']), model_path=opt['model'], hw=hw, stats=stats,
-                   loading=True, model_alias=opt['model_alias'], flight=flight, loop_guard=not opt['no_loop_guard'],
-                   kv_cache={'type': opt.get('kv') or 'f16', 'format': None},   # (the built engine's below: kv_cache_of)
-                   sampling=sampling, sampling_nothink=sampling_nothink, max_output=max_output)
-    srv.start(background=True)
-    print(f'caminus serve: http://{opt["host"]}:{srv.port} (loading)  pid={os.getpid()}', flush=True)
-    from ..device import kernels
-    print(f'caminus serve: {kernels.describe()}', flush=True)
+    srv = None
     try:
+        tok = A.load_tokenizer(opt['model'])
+        # the ids that end a generation, from the model's own vocabulary: its eos (<|im_end|>) and <|endoftext|> (the Coder and
+        # Qwen3.6 / AREX-2: 248046, 248044; Qwen3-Coder-Next's 151,936-token vocabulary: 151645, 151643)
+        opt['eos_ids'] = eos_ids_of(tok)
+        opt['max_ctx'] = ctx_arg(opt['max_ctx'])     # (a config file's value too)
+        if opt['max_ctx'] == 'auto':                 # the default: as big a context as the card(s) hold (user, 11-07)
+            opt['max_ctx'] = A.auto_max_ctx(opt)
+        long_note = A.long_context(opt)              # (an explicit --max-ctx past the model's context_length: the long-context mode)
+        if long_note: print(f'caminus serve: {long_note}', flush=True)
+        opt['model_alias'] = opt['model_alias'] or _arch.default_alias(opt['model'])
+        A.set_ids(opt['model_alias'], tok)
+        # a request's defaults: the catalog's recommended sampling for this file's model, then the GGUF's general.sampling.*,
+        # then the built-in ones (a request's own fields still win)
+        from .sampler import model_defaults
+        sampling, sampling_nothink, max_output = model_defaults(
+            None if os.path.isdir(opt['model']) else opt['model'],
+            getattr(tok.vocab, 'meta', None),
+        )
+        for label, sp in (('', sampling), (' without thinking', sampling_nothink)):
+            if sp is not None:
+                print(f'caminus serve: sampling defaults{label} temperature {sp.temperature:g}, top_p {sp.top_p:g}, top_k '
+                      f'{sp.top_k}, min_p {sp.min_p:g}, presence {sp.presence_penalty:g}, repeat {sp.repeat_penalty:g}'
+                      + (f'; recommended output up to {max_output:,} tokens' if max_output and not label else ''), flush=True)
+        stats = EngineStats(enabled=not opt['no_stats'], physics=A.physics(0))
+        hw = None
+        flight = None
+        if opt['flight_dir']:
+            from .flight import FlightRecorder
+            flight = FlightRecorder(opt['flight_dir'], cap_gb=float(opt['flight_cap_gb']))
+        srv = K3Server(LoadingSession(_arch.usable_ctx(opt['max_ctx'], A.T), eos_ids=opt['eos_ids']), tok, host=opt['host'], port=int(opt['port']),
+                       log_dir=opt['log_dir'] or None, ping_interval=float(opt['ping']), max_queue=int(opt['max_queue']),
+                       incremental_tool_args=bool(opt['incremental_tool_args']), model_path=opt['model'], hw=hw, stats=stats,
+                       proc_name=None if sys.platform == 'win32' else 'caminus',
+                       loading=True, model_alias=opt['model_alias'], flight=flight, loop_guard=not opt['no_loop_guard'],
+                       kv_cache={'type': opt.get('kv') or 'f16', 'format': None},   # (the built engine's below: kv_cache_of)
+                       sampling=sampling, sampling_nothink=sampling_nothink, max_output=max_output)
+        srv.start(background=True)
+        print(f'caminus serve: http://{opt["host"]}:{srv.port} (loading)  pid={os.getpid()}', flush=True)
+        from ..device import kernels
+        print(f'caminus serve: {kernels.describe()}', flush=True)
         sess, parts = build_engine(opt, stats)
+    except SystemExit as e:
+        if srv is not None:
+            srv.stop()
+        if sys.platform == 'win32' and ('torch' in sys.modules or 'caminus.device.hip' in sys.modules):
+            code = e.code
+            if isinstance(code, int):
+                rc = code
+            elif code is None:
+                rc = 0
+            else:
+                print(code, file=sys.stderr, flush=True)
+                rc = 1
+            _win32_hip_exit(rc)
+        raise
     except BaseException:
-        srv.stop()
+        if srv is not None:
+            srv.stop()
+        if sys.platform == 'win32' and ('torch' in sys.modules or 'caminus.device.hip' in sys.modules):
+            import traceback
+            traceback.print_exc()
+            _win32_hip_exit(1)
         raise
     srv.set_session(sess, sess.drafter)
     srv.kv_cache = parts['kv']                   # (/props caminus.kv_cache, /caminus/status server.kv_cache: what the engine holds)
@@ -521,10 +561,13 @@ def main(argv=None):
         import signal
         signal.signal(signal.SIGTERM, lambda *_: stop.set())
         signal.signal(signal.SIGINT, lambda *_: stop.set())
+        if hasattr(signal, 'SIGBREAK'):
+            signal.signal(signal.SIGBREAK, lambda *_: stop.set())
     except (ValueError, OSError):
         pass
+    wait_s = 0.5 if sys.platform == 'win32' else 3600
     try:
-        while not stop.wait(3600):
+        while not stop.wait(wait_s):
             pass
     except KeyboardInterrupt:
         pass
@@ -532,8 +575,8 @@ def main(argv=None):
         shutdown(srv, sess, parts['pc'], drain_s=float(opt['drain_s']), park_s=float(opt['park_s']))
     if srv.worker.broken:
         print(f'caminus serve: exiting {EXIT_BROKEN} (engine broken: {srv.worker.broken})', flush=True)
-        return EXIT_BROKEN
-    return 0
+        return _win32_hip_exit(EXIT_BROKEN)
+    return _win32_hip_exit(0)
 
 
 def shutdown(srv, sess, pc, drain_s=60.0, park_s=90.0, log=print):

@@ -26,7 +26,10 @@ row the first token was sampled from, and its sha256). tools/replay.py BUNDLE re
 cold), reruns the turn through the server's own session code with the same parameters and seed, and diffs the generated tokens
 and the first logits row, both bitwise. The device-accept path keeps no later logits on the host, so 'logits bitwise' is the
 first row; every later token is compared."""
-import fcntl
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
 import hashlib
 import json
 import os
@@ -54,15 +57,18 @@ def new_request_id():
 
 def _mkdir(path):
     os.makedirs(path, mode=0o700, exist_ok=True)
-    os.chmod(path, 0o700)
+    if os.name != 'nt':
+        os.chmod(path, 0o700)
 
 
 def write_private(path, data, mode='wb'):
     """a new file of mode 0600 whatever the umask (atomic: a temp name in the same directory, fsync, rename)"""
     tmp = f'{path}.tmp-{os.getpid()}-{os.urandom(3).hex()}'
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_BINARY', 0)
+    fd = os.open(tmp, flags, 0o600)
     try:
-        os.fchmod(fd, 0o600)
+        if hasattr(os, 'fchmod'):
+            os.fchmod(fd, 0o600)
         with os.fdopen(fd, mode) as f:
             f.write(data)
             f.flush()
@@ -73,7 +79,7 @@ def write_private(path, data, mode='wb'):
         except FileNotFoundError:
             pass
         raise
-    os.rename(tmp, path)
+    os.replace(tmp, path)
 
 
 def _du(path):
@@ -99,7 +105,7 @@ class FlightRecorder:
         self.cap, self.retention, self.min_free = int(cap_gb * 1e9), float(retention_days) * 86400.0, int(min_free_gb * 1e9)
         self.clock = clock
         self._lockfd = None
-        if lock:
+        if lock and fcntl is not None:
             self._lockfd = os.open(os.path.join(self.root, '.lock'), os.O_RDWR | os.O_CREAT, 0o600)
             try:
                 fcntl.flock(self._lockfd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -121,7 +127,8 @@ class FlightRecorder:
             line = (json.dumps(row, ensure_ascii=False, default=str) + '\n').encode('utf-8')
             fd = os.open(self.day_path(), os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
             try:
-                os.fchmod(fd, 0o600)
+                if hasattr(os, 'fchmod'):
+                    os.fchmod(fd, 0o600)
                 os.write(fd, line)
             finally:
                 os.close(fd)
@@ -150,8 +157,10 @@ class FlightRecorder:
         if nbytes > self.cap:
             return False
         self.enforce(incoming=nbytes)
-        vfs = os.statvfs(self.root)
-        return vfs.f_bavail * vfs.f_frsize - nbytes >= self.min_free
+        if hasattr(os, 'statvfs'):
+            vfs = os.statvfs(self.root)
+            return vfs.f_bavail * vfs.f_frsize - nbytes >= self.min_free
+        return shutil.disk_usage(self.root).free - nbytes >= self.min_free
 
     def finish_bundle(self, path, meta, first_logits=None):
         """bundle.json (+ first_logits.npy) into the bundle directory; returns the meta written"""
@@ -241,7 +250,7 @@ class FlightRecorder:
 def held(root):
     """True when a process holds the flight directory's lock (a running server)"""
     p = os.path.join(os.path.abspath(os.path.expanduser(root)), '.lock')
-    if not os.path.exists(p):
+    if fcntl is None or not os.path.exists(p):
         return False
     fd = os.open(p, os.O_RDWR)
     try:
