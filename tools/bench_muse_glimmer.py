@@ -1,9 +1,9 @@
 """Reproducible Muse-Glimmer-1.5-30B-INT4 (+ official DFlash-2 assistant) decode & serving benchmark.
 
 Races Strata's 317.5 tok/s speculative target with Muse-Glimmer's verified generation_config.json
-sampling defaults (--temperature 1.0 --top-p 0.95 --top-k 64 --block-size 16), supporting:
+sampling defaults (--temperature 1.0 --top-p 0.95 --top-k 64 --block-size 8; toggle 16 with --block-size 16), supporting:
   * plain decode baseline (T = 1 target decode)
-  * DFlash-2 speculative decode (block_size = 16 -> k = 15 drafts/round, exact Philox verification)
+  * DFlash-2 speculative decode (default block_size = 8 -> k = 7 drafts/round, toggle 16, exact Philox verification)
   * optional live HTTP /v1/chat/completions SSE benchmark (Channel/ATEM parsing + TTFT + decode tok/s)
   * --cpu-smoke: 0-GPU CI validation on synthetic target + assistant + mock HTTP server
 
@@ -494,7 +494,7 @@ def main(argv=None):
     ap.add_argument('--top-k', type=int, default=64, help='top_k cutoff (default: 64)')
     ap.add_argument('--min-p', type=float, default=0.0, help='min_p cutoff (default: 0.0)')
     ap.add_argument('--seed', type=int, default=42, help='Philox seed (default: 42)')
-    ap.add_argument('--block-size', type=int, default=16, help='DFlash-2 block size 2..16 (default: 16 -> k=15)')
+    ap.add_argument('--block-size', type=int, default=8, help='DFlash-2 block size 2..16 (default: 8 -> k=7; toggle 16 -> k=15)')
     ap.add_argument('--max-new', type=int, default=256, help='max generated tokens per run (default: 256)')
     ap.add_argument('--max-ctx', type=int, default=4096, help='engine context length (default: 4096)')
     ap.add_argument('--warmup', type=int, default=1, help='warmup runs (default: 1)')

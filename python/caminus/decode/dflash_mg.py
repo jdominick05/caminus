@@ -245,6 +245,23 @@ class MuseGlimmerDFlashDrafter:
                         return False
         return True
 
+    def __call__(self, toks, k):
+        """Draft k tokens after toks[-1] at position n0 = len(toks) - 1, or filler if window uncovered."""
+        toks = [int(t) for t in toks]
+        n0, k = len(toks) - 1, int(k)
+        self.filler = False
+        if k <= 0:
+            return []
+        k_run = min(k, self.T - 1)
+        T_d = k_run + 1
+        if self.hi > n0:
+            self.hi = n0
+        self.lo = min(self.lo, self.hi)
+        max_pos = int(getattr(self.d, 'max_pos', 1 << 30))
+        if n0 < 0 or not self._covered(n0, T_d) or n0 + T_d > max_pos:
+            self.filler = True
+            self.stats['filler'] += 1
+            return [toks[-1]] * k
         self.stats['rounds'] += 1
         out = self.draft(toks[-1], n0, k=k_run)
         if len(out) < k:
@@ -580,16 +597,16 @@ class MuseGlimmerDFlashSession:
                 j += 1
             bonus = int(out[j])
             emitted = drafts[:j] + [bonus]
+            acc_drafts = j
             stopped = False
             if stop:
                 for idx, tok in enumerate(emitted):
                     if tok in stop:
                         emitted = emitted[:idx + 1]
+                        acc_drafts = idx
+                        bonus = int(tok)
                         stopped = True
                         break
-            acc_drafts = len(emitted) - 1
-            if stopped and len(emitted) <= k_run and emitted[-1] == drafts[len(emitted) - 1]:
-                acc_drafts += 1
         else:
             if _is_gpu_target(self.target):
                 emitted = self._get_dev_sampler().sample_and_match(out, drafts, smp, self.history, stop_ids=stop)
@@ -598,8 +615,6 @@ class MuseGlimmerDFlashSession:
             stopped = bool(stop and emitted and emitted[-1] in stop)
             bonus = int(emitted[-1])
             acc_drafts = len(emitted) - 1
-            if stopped and len(emitted) <= k_run and emitted[-1] == drafts[len(emitted) - 1]:
-                acc_drafts += 1
 
         n_acc_pos = len(emitted)
         # Rewind target SWA + Global KV cleanly to n0 + n_acc_pos and inject ONLY accepted target taps!
@@ -719,11 +734,11 @@ class MuseGlimmerServeSession(EngineSession):
     candsample on GPU or Sampler on CPU), and DFlash-2 k<=15 speculative verification.
     """
 
-    def __init__(self, target, drafter=None, eos_ids=(200001, 200008), prefill_chunk=16, stats=None):
+    def __init__(self, target, drafter=None, eos_ids=(200001, 200008), prefill_chunk=16, stats=None, block_size=8):
         self.target = target
         self.dr = drafter
         self.drafter = drafter
-        self.ntok = int(getattr(drafter, 'T', 16)) if drafter is not None else 1
+        self.ntok = int(getattr(drafter, 'T', block_size)) if drafter is not None else 1
         self.max_ctx = int(getattr(target, 'max_ctx', 4096)) - max(0, self.ntok - 2)
         self.n_vocab = int(getattr(target, 'vocab', getattr(target, 'vocab_size', 202048)))
         self.eos_ids = tuple(int(x) for x in eos_ids)

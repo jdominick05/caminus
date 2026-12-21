@@ -1477,6 +1477,7 @@ class MuseGlimmer(Arch):
     reasoning_efforts = ('low', 'medium', 'high', 'xhigh')
     sampling_defaults = dict(temperature=1.0, top_p=0.95, top_k=64, min_p=0.0, presence_penalty=0.0, repeat_penalty=1.0)
     PREFILL_CHUNK = 16
+    DFLASH_T = 8
     DFLASH_MIN_CTX = 4096
 
     def load_tokenizer(self, path):
@@ -1518,9 +1519,10 @@ class MuseGlimmer(Arch):
         slot = (E.swa_ring_mib(path) + E.kv_pos_mib(path)) * 1.05 + 1.0
         dpath = self._dflash(opt)
         extra = 0.0
+        spec_T = int(opt.get('dflash_block_size') or self.DFLASH_T) if dpath is not None else self.PREFILL_CHUNK
         if dpath is not None:
             from .engine.muse_glimmer_dflash import MuseGlimmerDFlash
-            extra = MuseGlimmerDFlash.need_mib(dpath, vocab=hp.get('vocab_size'), T=self.PREFILL_CHUNK)
+            extra = MuseGlimmerDFlash.need_mib(dpath, vocab=hp.get('vocab_size'), T=spec_T)
             slot += self._dfl_win_mib(dpath)
         need = lambda c: [E.projection_mib(path, c, spec_T=self.PREFILL_CHUNK) + extra + (slots + 2) * slot]
         return n_ctx, [0], slot, need
@@ -1530,18 +1532,21 @@ class MuseGlimmer(Arch):
         from .engine.muse_glimmer import MuseGlimmerEngine as E
         from .prefill.muse_glimmer import MuseGlimmerPrefill
         dpath = self._dflash(opt)
+        spec_T = int(T or opt.get('dflash_block_size') or self.DFLASH_T)
+        if not 2 <= spec_T <= self.PREFILL_CHUNK:
+            raise ValueError(f'MuseGlimmer: DFlash block size T={spec_T} outside 2..{self.PREFILL_CHUNK}')
         extra = 0.0
         if dpath is not None:
             from .engine.muse_glimmer_dflash import MuseGlimmerDFlash
             from .decode.dflash_mg import MuseGlimmerDFlashDrafter
-            extra = MuseGlimmerDFlash.need_mib(dpath, T=self.PREFILL_CHUNK)
+            extra = MuseGlimmerDFlash.need_mib(dpath, T=spec_T)
         m = E(opt['model'], device=0, max_ctx=int(opt['max_ctx']), spec_T=self.PREFILL_CHUNK, vram_extra_mib=extra)
         df = dr = None
         if dpath is not None:
-            df = MuseGlimmerDFlash(dpath, m, T=self.PREFILL_CHUNK)
+            df = MuseGlimmerDFlash(dpath, m, T=spec_T)
             dr = MuseGlimmerDFlashDrafter(df)
             log(f'caminus serve: Muse-Glimmer DFlash-2 drafter {os.path.basename(os.path.normpath(dpath))} '
-                f'(target layers {list(df.layers_tgt)}, verify T {self.PREFILL_CHUNK}): +{df.mib:.0f} MiB', flush=True)
+                f'(target layers {list(df.layers_tgt)}, verify T {spec_T}): +{df.mib:.0f} MiB', flush=True)
         return m, MuseGlimmerPrefill(m, chunk=self.PREFILL_CHUNK), df, dr
 
     def physics(self, d=0):

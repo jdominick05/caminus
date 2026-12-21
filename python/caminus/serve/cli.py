@@ -52,7 +52,8 @@ DEFAULTS = dict(model=DEFAULT_GGUF, drafter=DEFAULT_DRAFTER, no_drafter=False, d
                 log_dir='', no_stats=False, no_side_route=False, no_loop_guard=False,
                 hw_root='' if sys.platform == 'win32' else '/', idle_park_s=28800.0, max_queue=16,
                 model_alias='', ping=10.0, incremental_tool_args=False, drain_s=60.0, park_s=90.0,
-                flight_dir=_config.flight_dir(), flight_cap_gb=10.0, cards=None, long_context=False)
+                flight_dir=_config.flight_dir(), flight_cap_gb=10.0, cards=None, long_context=False,
+                dflash_block_size=None)
 
 
 def load_config(path):
@@ -126,6 +127,8 @@ def parser():
                     'qwen3-30b-a3b\'s default)')
     ap.add_argument('--drafter', '--dflash', dest='drafter', help='the DFlash2 drafter GGUF or HF assistant directory '
                     '(default: caminus.config dflash; passing --dflash enables --draft dflash automatically on supported models)')
+    ap.add_argument('--dflash-block-size', type=int, choices=(8, 16), default=None,
+                    help='DFlash-2 draft block size for Muse-Glimmer (default: 8 for stochastic sampling; toggle 16)')
     ap.add_argument('--no-drafter', action='store_true', default=None, help='no DFlash drafter (plain decode)')
     ap.add_argument('--draft', choices=('off', 'mtp', 'dflash'), default=None, help='speculative decoding: off (plain '
                     'decode), dflash (the DFlash2 drafter: the Coder\'s sidecar, needs --drafter; swift-1.5 / thinkingcap / the '
