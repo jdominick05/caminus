@@ -1476,7 +1476,8 @@ class MuseGlimmer(Arch):
     parser_format = 'muse_glimmer'
     reasoning_efforts = ('low', 'medium', 'high', 'xhigh')
     sampling_defaults = dict(temperature=1.0, top_p=0.95, top_k=64, min_p=0.0, presence_penalty=0.0, repeat_penalty=1.0)
-    PREFILL_CHUNK = 16
+    PREFILL_CHUNK = 256
+    VERIFY_T = 16
     DFLASH_T = 8
     DFLASH_MIN_CTX = 4096
 
@@ -1513,35 +1514,38 @@ class MuseGlimmer(Arch):
     def auto_need(self, opt, slots, cards=None):
         self.kv_check(opt)
         from .engine.muse_glimmer import MuseGlimmerEngine as E
+        from .prefill import muse_glimmer as pf_mg
         path = opt['model']
         hp = meta(path)['hp']
         n_ctx = int(hp.get('max_position_embeddings') or hp.get('context_length') or 131072)
         slot = (E.swa_ring_mib(path) + E.kv_pos_mib(path)) * 1.05 + 1.0
         dpath = self._dflash(opt)
         extra = 0.0
-        spec_T = int(opt.get('dflash_block_size') or self.DFLASH_T) if dpath is not None else self.PREFILL_CHUNK
+        spec_T = int(opt.get('dflash_block_size') or self.DFLASH_T) if dpath is not None else self.VERIFY_T
         if dpath is not None:
             from .engine.muse_glimmer_dflash import MuseGlimmerDFlash
             extra = MuseGlimmerDFlash.need_mib(dpath, vocab=hp.get('vocab_size'), T=spec_T)
             slot += self._dfl_win_mib(dpath)
-        need = lambda c: [E.projection_mib(path, c, spec_T=self.PREFILL_CHUNK) + extra + (slots + 2) * slot]
+        pf_mib = pf_mg.buffer_need_mib(path, chunk=self.PREFILL_CHUNK, n_taps=5 if dpath is not None else 0)
+        need = lambda c: [E.projection_mib(path, c, spec_T=self.VERIFY_T) + extra + pf_mib + (slots + 2) * slot]
         return n_ctx, [0], slot, need
 
     def build(self, opt, log=print, T=None):
         self.kv_check(opt)
         from .engine.muse_glimmer import MuseGlimmerEngine as E
-        from .prefill.muse_glimmer import MuseGlimmerPrefill
+        from .prefill.muse_glimmer import MuseGlimmerPrefill, buffer_need_mib
         dpath = self._dflash(opt)
         extra = 0.0
         spec_T = None
         if dpath is not None:
             spec_T = int(T or opt.get('dflash_block_size') or self.DFLASH_T)
-            if not 2 <= spec_T <= self.PREFILL_CHUNK:
-                raise ValueError(f'MuseGlimmer: DFlash block size T={spec_T} outside 2..{self.PREFILL_CHUNK}')
+            if not 2 <= spec_T <= self.VERIFY_T:
+                raise ValueError(f'MuseGlimmer: DFlash block size T={spec_T} outside 2..{self.VERIFY_T}')
             from .engine.muse_glimmer_dflash import MuseGlimmerDFlash
             from .decode.dflash_mg import MuseGlimmerDFlashDrafter
             extra = MuseGlimmerDFlash.need_mib(dpath, T=spec_T)
-        m = E(opt['model'], device=0, max_ctx=int(opt['max_ctx']), spec_T=self.PREFILL_CHUNK, vram_extra_mib=extra)
+        pf_mib = buffer_need_mib(opt['model'], chunk=self.PREFILL_CHUNK, n_taps=5 if dpath is not None else 0)
+        m = E(opt['model'], device=0, max_ctx=int(opt['max_ctx']), spec_T=self.VERIFY_T, vram_extra_mib=extra + pf_mib)
         df = dr = None
         if dpath is not None:
             df = MuseGlimmerDFlash(dpath, m, T=spec_T)
