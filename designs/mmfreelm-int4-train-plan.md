@@ -15,7 +15,7 @@
 Caminus ships a growing RDNA3 (`gfx1100`) low-bit training foundation (`python/caminus/train/`, `kernels/train_*.hip`, and `kernels/pf_gemm.hip`'s native `v_wmma_i32_16x16x16_iu4` GEMMs) alongside its persistent K3 inference engine. On `main` today, however:
 
 1. **No end-to-end MMfreeLM (`HGRNBitForCausalLM`) trainer exists.** Existing modules in `python/caminus/train/` target an earlier S1 architecture: `train/gdn.py` implements Gated DeltaNet's matrix-state recurrence (not HGRN's diagonal vector recurrence), `train/headloss.py` implements an adaptive hot/tail head (not a flat-vocabulary `BitLinear` LM head), and `train/qlinear.py` / `train/actq.py` implement 4-bit Hadamard-rotated weights and activations rather than MMfreeLM's per-layer `RMSNorm` + ternary `{-1, 0, +1}` `BitLinear`.
-2. **4-bit activation training is unverified for ternary HGRN models.** Upstream `ridger/MMfreeLM-2.7B` trains with ternary weights and 8-bit activations. On RDNA3 `gfx1100`, `v_wmma_i32_16x16x16_iu8` executes at the **same 32-cycle rate as BF16 WMMA** (103 TOPS on RX 7900 XT), whereas **`v_wmma_i32_16x16x16_iu4` executes in 16 cycles (2x rate, 206 TOPS)** with half the activation bandwidth. Exploiting native INT4 WMMA without gradient collapse or SwiGLU outlier degradation requires an explicit forward/backward precision split, scale granularity study, and stability contract.
+2. **4-bit activation training is unverified for ternary HGRN models.** Upstream `ridger/MMfreeLM-2.7B` trains with ternary weights and 8-bit activations. On RDNA3 `gfx1100`, AMD's published INT8 WMMA (`v_wmma_i32_16x16x16_iu8`) shares BF16 WMMA's **1x** peak matrix throughput (`103 TOPS` / `103 TFLOPS` on RX 7900 XT), whereas **`v_wmma_i32_16x16x16_iu4` reaches 2x peak matrix throughput (`206 TOPS` on RX 7900 XT; `145–167 TOPS` already measured on Caminus's `pf_gemm.hip::gemm_tn_iu4` on RX 7900 XTX in `python/caminus/train/qlinear.py`)** with half the activation bandwidth. Exploiting native INT4 WMMA without gradient collapse or SwiGLU outlier degradation requires an explicit forward/backward precision split, scale granularity study, and stability contract.
 3. **Checkpoint and serving alignment must be exact before coding.** Naive export of dequantized ternary weights (`alpha * Q_W`) silently shrinks every layer's scale by `mean(|Q_W|) ≈ 0.6` when reloaded through ternary absmean quantization (`repack_ternary`), and training with optional Hadamard rotations or per-group activation scales changes the decode math contract required by `caminus serve`.
 
 ### 1.2 Goal
@@ -62,7 +62,10 @@ Every training op and numerical oracle follows the exact `ridger/MMfreeLM-2.7B` 
 2. **I2 — FP32 Latent Master Weights:** All trainable parameters (every `BitLinear` weight matrix, embedding table, `lower_bounds`, and RMSNorm scale vector) are stored and updated in **FP32** by the optimizer. BF16-only master weights are forbidden because small updates underflow near ternary switching thresholds ($\pm 0.5\alpha_W$).
 3. **I3 — Exact Integer Accumulation in `iu4` Forward GEMMs:** For ternary weights $Q_W \in \{-1, 0, +1\}$ and signed 4-bit activations $Q_X \in [-8, +7]$, each per-element product satisfies $|q_x q_w| \le 8$. For any $K \le 65{,}536$, the accumulated dot product satisfies $|P| \le 8K \le 524{,}288 < 2^{24}$, making `int32` WMMA accumulation overflow-free, order-invariant within every scale group, and lossless upon `(float)acc` conversion.
 4. **I4 — Exact HGRN Gate Ordering:** `RMSNorm(g; g_norm) * silu(h_t)` is invariant across reference, HIP forward, HIP backward, and inference. Every kernel test asserts both match against the correct order and separation (`> 1e-1`) against the swapped order `RMSNorm(h_t) * silu(g)`.
-5. **I5 — Non-Display GPU Isolation & Pre-Allocation VRAM Guard:** Training defaults to a single non-display GPU (`HIP_VISIBLE_DEVICES=1` on dual-GPU RX 7900 XTX + XT systems), projects static + activation + workspace VRAM via `caminus.device.capacity` **before allocating tensors**, refuses configurations exceeding the card's usable ceiling (`<= 18.0 GiB` default on a 20 GiB RX 7900 XT, respecting the 97% guard line and 512 MiB display reserve if ever permitted on a display card), and aborts before `optimizer.step()` on non-finite loss or gradients.
+5. **I5 — Non-Display GPU Isolation & Two-Layer Pre-Allocation VRAM Guard:** Training defaults to a single non-display GPU (`HIP_VISIBLE_DEVICES=1` on dual-GPU RX 7900 XTX + XT systems) and enforces two distinct VRAM checks **before allocating GPU tensors**:
+   - *Layer 1 (pure-arithmetic trainer projector, CPU-testable in Slice A CI):* projects static + activation + workspace bytes from config/flags alone against a trainer-chosen usable ceiling `--max-vram-gib` (default **`18.0 GiB`** on a 20 GiB RX 7900 XT, subtracting `512 MiB` display reserve if `--allow-display-gpu` is enabled).
+   - *Layer 2 (live GPU capacity guard, runtime only):* calls `caminus.device.capacity.check` against the live card's guard line (`19,850 MiB` / `19.38 GiB` on RX 7900 XT minus `MARGIN_MIB` ≈ `19.1 GiB`, minus any live resident VRAM).
+   Training also aborts before `optimizer.step()` on non-finite loss or gradients.
 6. **I6 — K3 Persistent Decode Code-Object Isolation:** Training kernels live exclusively in `kernels/train_*.hip` (plus unchanged reuse of `kernels/pf_gemm.hip`). No training slice may modify `kernels/dec_*.hip` or `kernels/ops_hgrn_bit.h`, verified by `python -I tools/gates/objcheck.py`.
 7. **I7 — Lossless HF Checkpoint Serving Contract:** Inference checkpoints are plain HuggingFace directories (`model.safetensors` or sharded index + `config.json` + tokenizer assets) whose weight export passes an automated `repack_ternary` round-trip check. Optimizer and FP32 master-weight resume state lives strictly in a separate `trainer_state/` subdirectory.
 8. **I8 — Clean-Room & Cross-OS Hygiene:** All CLI/test invocations run with `python -I`; paths flow only through `caminus.config` or explicit CLI flags; `python -I tools/release/privacy_scan.py .` passes cleanly; both Linux ROCm (`build.sh`) and Windows 11 ROCm (`tools/build_win.ps1 -Train`) compile the same `.hip` sources into runtime-neutral `gfx1100` `.hsaco` objects.
@@ -126,16 +129,18 @@ Each `BitLinear` executes three GEMMs:
 
 **Explicit Backward Quantization Ablation Knobs (`bwd_dtype in {bf16, int8_sr, int4_sr}`):**
 - **`bf16` (default, mandatory for Slices A–C):** Proven stable STE numerics (matching existing `caminus.train.qlinear.CodesLinear`). Even with only forward GEMMs on `iu4`, activation checkpointing runs **both** the forward pass and the backward recompute pass on `iu4`, accelerating **50% of all GEMM ops** by ~2x!
-- **`int8_sr` (documented negative / bandwidth-only control):** On `gfx1100`, `v_wmma_i32_16x16x16_iu8` executes at the same 32-cycle rate as BF16 WMMA (103 TOPS = 103 TFLOPS on XT), so INT8 backward yields no compute speedup on RDNA3.
+- **`int8_sr` (documented negative / bandwidth-only control):** On `gfx1100`, `v_wmma_i32_16x16x16_iu8` shares BF16 WMMA's 1x peak matrix throughput (`103 TOPS` = `103 TFLOPS` on XT), so INT8 backward yields no compute speedup on RDNA3.
 - **`int4_sr` (Slice D experimental knob, off by default):** Quantizes $dY$ per-128-group along the output dimension $N$ using **unbiased Stochastic Rounding** (`q = clip(floor(v / s + u), -7, 7)`, $u \sim \text{Uniform}(0, 1)$ from a stateless Philox4x32 counter PRNG seeded by `(step, layer, row, col)`) for $dX = dY_{\text{int4\_sr}} \cdot Q_W$ via `v_wmma_i32_16x16x16_iu4` (never deterministic rounding, and never on $dW$). Promoted only if Slice D proves `<= 1.0%` validation perplexity degradation vs `bwd_dtype=bf16` at 374M scale.
 
 ### 3.4 Compatibility with `MMfreeLM-2.7B` Inference (`HGRNBitEngine`)
 
-| Trained Config (`caminus_quant`) | Serving via #507 `HGRNBitEngine` (INT8 `v_dot4_i32_iu8`) | Future Native INT4 Serving (`v_dot8_i32_iu4` decode + `iu4` WMMA prefill) |
+**Ownership boundary:** Issue #507 targets upstream `ridger/MMfreeLM-2.7B` (which carries no `caminus_quant` key) and does **not** own `caminus_quant` validation. **Slice E (`serve/hgrn-quant-guard`, Section 8.1)** is the single named owner of the `caminus_quant` refusal and `--allow-act-upcast` gate (implemented in `python/caminus/arch.py` config routing — mirroring `Arch.rope_refusal` so `caminus serve`, `caminus fit`, and `caminus start` refuse before GPU allocation — plus a defensive check in `HGRNBitEngine.__init__`). No `caminus_quant` checkpoint is advertised as servable via `caminus serve` until both #507 and Slice E have merged.
+
+| Trained Config (`caminus_quant`) | Serving via #507 + Slice E Guard (`v_dot4_i32_iu8` INT8 decode) | Future Native A4 Serving (post-Slice D follow-up: A4 decode + `iu4` WMMA prefill) |
 |---|---|---|
-| `act_bits=8`, `group=null`, `hadamard=false` | **Bit-compatible out of the box** (same math as `ridger/MMfreeLM-2.7B`) | Upcast / INT8 path |
-| `act_bits=4`, `group=null`, `hadamard=false` | **Loads directly in INT8 activation mode** (higher serve-time activation precision; logs advisory unless `--allow-act-upcast`; PPL parity verified in Slice D) | Direct native INT4 decode (`v_dot8_i32_iu4`, 2x fewer dot ops + 2x smaller activation scratch) & 2x faster batched prefill (`pf_gemm::gemm_tn_iu4`) |
-| `act_bits=4`, `group=128` or `hadamard=true` | **Explicitly refused** by #507's unrotated per-token `HGRNBitEngine` (prevents silent logit corruption) | Supported once the follow-up serving slice adds `OP_BIT_QUANT_I4_G128` / `fwht128` to `ops_hgrn_bit.h` |
+| `act_bits=8`, `group=null`, `hadamard=false`, `weight_scale=per_tensor` | **Accepted directly** (bit-compatible with upstream `ridger/MMfreeLM-2.7B`) | Standard INT8 path |
+| `act_bits=4`, `group=null`, `hadamard=false`, `weight_scale=per_tensor` | **Refused by Slice E unless `--allow-act-upcast`** (which logs an explicit advisory and serves via INT8 activation quantization; PPL parity verified in Slice D) | Native A4 decode feeding **sign-extended A4 codes into `v_dot4_i32_iu8`** (per `docs/dev/engine-design.md` C7: exact 4-bit numerics at proven `dot4` speed) + **~2x faster batched prefill** via `pf_gemm::gemm_tn_iu4` |
+| `group != null`, `hadamard=true`, or `weight_scale != per_tensor` | **Always refused by Slice E** (`ValueError` naming the unsupported `caminus_quant` key; prevents silent logit corruption) | Supported only after a dedicated follow-up serving slice adds matching `OP_BIT_QUANT_I4_G128` / `fwht128` decode & prefill ops |
 
 ---
 
@@ -143,15 +148,15 @@ Each `BitLinear` executes three GEMMs:
 
 ### 4.1 `gfx1100` Hardware & ISA Mapping
 
-Target card **AMD Radeon RX 7900 XT (`gfx1100`, Navi 31)**: **84 CUs (42 WGPs)**, 4 SIMD32/WGP, Wave32 native, **128 KiB LDS/WGP**, **80 MiB L3 Infinity Cache**, **20 GiB GDDR6** (320-bit, 800 GB/s peak / ~774 GB/s measured streaming in `arch.py::CARD_BW['XT']`), **103 TFLOPS BF16 WMMA**, **206 TOPS INT4 WMMA**. (For reference, `qlinear.py` already measured **145–167 TOPS** on `pf_gemm.hip::gemm_tn_iu4` on the 96-CU RX 7900 XTX — 60–68% of its 246 TOPS peak, projecting **~120–140 TOPS** sustained on the 84-CU RX 7900 XT.)
+Target card **AMD Radeon RX 7900 XT (`gfx1100`, Navi 31)**: **84 CUs (42 WGPs)**, 4 SIMD32/WGP, Wave32 native, **128 KiB LDS/WGP**, **80 MiB L3 Infinity Cache**, **20 GiB GDDR6** (320-bit, 800 GB/s peak / ~774 GB/s measured streaming in `arch.py::CARD_BW['XT']`), AMD published peak **103 TFLOPS BF16 WMMA** and **206 TOPS INT4 WMMA** (2:1 INT4:BF16 peak matrix ratio). Grounded in-repo basis: `python/caminus/train/qlinear.py` measured **145–167 TOPS** on `pf_gemm.hip::gemm_tn_iu4` on the 96-CU RX 7900 XTX (`59–68%` of its 246 TOPS peak), projecting **~120–140 TOPS** sustained on the 84-CU RX 7900 XT.
 
-| `gfx1100` Instruction | `amdclang++` Builtin | Wave32 Operand & Accumulator Layout | Rate / SIMD32 | Peak on RX 7900 XT | Training Role |
+| `gfx1100` Instruction | `amdclang++` Builtin | Wave32 Operand & Accumulator Layout | Peak Ratio / Measured Basis | Peak on RX 7900 XT | Role |
 |---|---|---|---|---|---|
-| `v_wmma_i32_16x16x16_iu4` | `__builtin_amdgcn_wmma_i32_16x16x16_iu4_w32` | `A, B`: `i32x2` (2 VGPRs = 16 signed nibbles/lane, low nibble first; lane `l` holds row/col `l % 16`, lanes 16–31 duplicate 0–15). `C/D`: `i32x8` (VGPR `r` of lane `l` holds `D[2r + l/16][l % 16]`). | **16 cycles** (512 ops/cyc; **2x BF16**) | **206 TOPS** | Forward `BitLinear` GEMMs (per-token & `g128`), optional `int4_sr` `dX` |
-| `v_wmma_f32_16x16x16_bf16` | `__builtin_amdgcn_wmma_f32_16x16x16_bf16_w32` | `A, B`: `s16x16` (8 VGPRs = 16 bf16/lane; lanes 16–31 duplicate 0–15). `C/D`: `f32x8` (`D[2r + l/16][l % 16]`). | **32 cycles** (256 FLOP/cyc; **1x**) | **103 TFLOPS** | Default `dX` and `dW` backward GEMMs; BF16 baseline |
-| `v_wmma_i32_16x16x16_iu8` | `__builtin_amdgcn_wmma_i32_16x16x16_iu8_w32` | `A, B`: `i32x4` (4 VGPRs = 16 int8/lane). `C/D`: `i32x8`. | **32 cycles** (**1x BF16**) | **103 TOPS** | Optional `act_bits=8` baseline (same compute rate as BF16, 2x less operand traffic) |
-| `v_dot8_i32_iu4` | VOP3P packed 8x4-bit dot | 8 nibbles/lane/dword accumulated into `i32` on VALU | **1 cycle** (512 ops/cyc) | **206 TOPS** | Future `T = 1` / small-M 4-bit decode & eval matvec |
-| `v_dot4_i32_iu8` | `__builtin_amdgcn_sudot4` | 4 bytes/lane/dword accumulated into `i32` on VALU | **1 cycle** (256 ops/cyc) | **103 TOPS** | Existing #507 `dec_hgrn_bit.hsaco` 8-bit decode (untouched) |
+| `v_wmma_i32_16x16x16_iu4` | `__builtin_amdgcn_wmma_i32_16x16x16_iu4_w32` | `A, B`: `i32x2` (2 VGPRs = 16 signed nibbles/lane, low nibble first; lane `l` holds row/col `l % 16`, lanes 16–31 duplicate 0–15). `C/D`: `i32x8` (VGPR `r` of lane `l` holds `D[2r + l/16][l % 16]`). | **2x BF16 peak** (measured `145–167 TOPS` on XTX in `qlinear.py`) | **206 TOPS** | Forward `BitLinear` GEMMs (per-token & `g128`), optional `int4_sr` `dX`, future batched prefill |
+| `v_wmma_f32_16x16x16_bf16` | `__builtin_amdgcn_wmma_f32_16x16x16_bf16_w32` | `A, B`: `s16x16` (8 VGPRs = 16 bf16/lane; lanes 16–31 duplicate 0–15). `C/D`: `f32x8` (`D[2r + l/16][l % 16]`). | **1x baseline** (measured via `training/tools/bench_gemm.py`) | **103 TFLOPS** | Default `dX` and `dW` backward GEMMs; BF16 baseline |
+| `v_wmma_i32_16x16x16_iu8` | `__builtin_amdgcn_wmma_i32_16x16x16_iu8_w32` | `A, B`: `i32x4` (4 VGPRs = 16 int8/lane). `C/D`: `i32x8`. | **1x BF16 peak** (AMD spec; 2x less operand traffic than BF16) | **103 TOPS** | Optional `act_bits=8` baseline (no WMMA compute speedup over BF16) |
+| `v_dot4_i32_iu8` | `__builtin_amdgcn_sudot4` | 4 bytes/lane/dword accumulated into `i32` on VALU | **Proven decode path** (`docs/dev/engine-design.md` C7: beat `dot8_iu4` in kill test) | Bandwidth-bound at `T = 1` | Existing #507 `dec_hgrn_bit.hsaco` INT8 decode; also recommended future A4 decode via sign-extended A4 codes |
+| `v_dot8_i32_iu4` | VOP3P packed 8x4-bit dot | 8 nibbles/lane/dword accumulated into `i32` on VALU | **Unbenchmarked in repo; deprioritized vs `dot4_iu8` per C7** | Unverified on `dec_hgrn_bit` | Optional future microbench only; not assumed for decode speedup |
 
 ### 4.2 Reuse vs Extension vs New Kernels
 
@@ -173,6 +178,7 @@ Target card **AMD Radeon RX 7900 XT (`gfx1100`, Navi 31)**: **84 CUs (42 WGPs)**
   - Add `BitLinearInt4` autograd op extending the `CodesLinear` pattern (wiring `bit_rms_actq`, `ternary_pack_iu4`, `gemm_tn_iu4` / `gemm_tn_iu4_ag128`, BF16 `dX`/`dW` backward, `STATS` counters, and `--strict-iu4` refusal on untiled fallbacks).
 - `python/caminus/train/headloss.py`:
   - Add `bitlinear_chunked_ce` driving `BitLinearInt4` LM-head forward + `lse_gather` + `softmax_grad_` + immediate `dX`/`dW` accumulation in $R$-row chunks (`R = 512` default on XT, `32 MiB` transient logit tile vs `256–512 MiB` unchunked), supporting `ignore_index = -100`.
+  - **Pinned global valid-token mean reduction:** Pre-count $N_{\text{valid}} = \sum_{m=0}^{M-1} \mathbb{1}[y_m \neq \text{ignore\_index}]$ once across the full microbatch (`M = B * T`) before looping over chunks (never per-chunk means). If $N_{\text{valid}} == 0$, return exact `0.0` loss and zero gradients without launching chunk kernels; otherwise for each chunk $c$, pass `cols[r, 0] = target[r]` if valid else `-1` and `coef[r, 0] = total[r] = (-1.0 / N_valid)` if valid else `0.0` into `head_lse_gather_bf16` and `head_softmax_grad_bf16`, summing `loss = -sum_{m \in \text{valid}} (gath[m] - lse[m]) / N_valid` across all chunks. This matches `F.cross_entropy(..., ignore_index=-100, reduction='mean')` regardless of chunk size, uneven tail chunks, or non-uniform `ignore_index` distribution.
 
 #### Explicitly Not Reused (Untouched)
 - `kernels/train_gdn.hip` / `python/caminus/train/gdn.py` (Gated DeltaNet matrix recurrence; unrelated math).
@@ -228,9 +234,12 @@ All four configurations use `vocab_size = 32,000`, `hidden_ratio = 4`, `use_lowe
 
 *(Parameter check: $P = 2VD + L(4D^2 + 3FD + 9D + F) + 2D$; $P_{\text{mat}} = VD + L(4D^2 + 3FD)$ counts `lm_head` + all layer `BitLinear` matrices.)*
 
-### 5.2 Single-Card RX 7900 XT (20 GiB) VRAM Budget (`<= 18.0 GiB` Usable Target)
+### 5.2 Single-Card RX 7900 XT (20 GiB) VRAM Budget (`<= 18.0 GiB` Trainer Ceiling)
 
-Guard kill line on a 20 GiB RX 7900 XT is `19.4 GiB` (97%); targeting **`<= 18.0 GiB`** leaves `>= 1.4 GiB` for PyTorch HIP caching allocator fragmentation and workspaces.
+Three distinct ceilings govern safety on a 20 GiB RX 7900 XT:
+1. **Hardware guard kill line:** `19,850 MiB` (`19.38 GiB`, 97% of 20 GiB).
+2. **`caminus.device.capacity.check` live line:** guard minus `MARGIN_MIB` (`≈ 19.1 GiB`), checked against live resident VRAM immediately before GPU tensor allocation.
+3. **Trainer projector default ceiling (`--max-vram-gib = 18.0`):** pure-arithmetic pre-check (CPU-testable in Slice A CI; subtracts `512 MiB` if `--allow-display-gpu` is enabled), leaving `>= 1.1 GiB` below `capacity.check` for PyTorch HIP caching allocator fragmentation and workspaces.
 
 | Preset | Optimizer & Grad Mode | Batch × Seq ($M$) | Act Ckpt | Master Weights (FP32) | Grads | Optimizer States | Saved + Active Activations | Chunked Head + Runtime | **Projected Peak VRAM** | Fits 18 GiB XT? |
 |---|---|---|---|---|---|---|---|---|---|---|
@@ -265,9 +274,9 @@ Roofline projection grounded in `qlinear.py`'s measured `145–167 TOPS` `iu4` G
 
 ## 6. Checkpoint, Evaluation & Serving Contract
 
-### 6.1 HuggingFace `safetensors` Tensor Table
+### 6.1 HuggingFace `safetensors` Tensor Table & Tokenizer Bundle
 
-Every exported inference checkpoint directory contains `config.json`, `model.safetensors` (or `model-00001-of-NNNNN.safetensors` + `model.safetensors.index.json` when `> 4 GiB`), and the tokenizer assets (`tokenizer.json`, `tokenizer_config.json`). Every tensor name and shape matches `ridger/MMfreeLM-2.7B` and #507's `HGRNBitEngine._load()` verbatim:
+Every servable inference checkpoint directory contains `config.json`, `model.safetensors` (or `model-00001-of-NNNNN.safetensors` + `model.safetensors.index.json` when `> 4 GiB`), and the tokenizer assets (`tokenizer.json`, `tokenizer_config.json`, plus optional `special_tokens_map.json`). **Slice A (`mmfreelm_ckpt.py` and `mmfreelm.py`) owns tokenizer bundling:** `--tokenizer-dir <path>` copies those tokenizer files into the exported checkpoint directory and validates `vocab_size` alignment with `config.json`; `--export-servable` without a valid `--tokenizer-dir` is refused up front (Refusal #8), while `--dataset synthetic` smoke runs without `--tokenizer-dir` record `"servable_bundle": false` in `caminus_quant`. Every tensor name and shape matches `ridger/MMfreeLM-2.7B` and #507's `HGRNBitEngine._load()` verbatim:
 
 | Tensor Name | Shape | Saved Dtype | Semantics |
 |---|---|---|---|
@@ -336,7 +345,8 @@ $$\alpha_{\text{reload}} = \max\!\left(\operatorname{mean}(|W_{\text{saved}}|),\
     "activation_clip": 1.0,
     "activation_hadamard": false,
     "activation_round": "rne",
-    "export_weights": "exact_ternary_bf16"
+    "export_weights": "exact_ternary_bf16",
+    "servable_bundle": true
   }
 }
 ```
@@ -346,19 +356,23 @@ $$\alpha_{\text{reload}} = \max\!\left(\operatorname{mean}(|W_{\text{saved}}|),\
 - `optimizer.safetensors` (8-bit or FP32 optimizer moments + block scales),
 - `meta.json` (global step, tokens seen, scheduler state, PRNG seed/offset, config digest, validation PPL log).
 
-### 6.4 Serving Gap & Integration Dependency on #507
+### 6.4 Serving Gap, Sequencing & Dependency on #507 and Slice E
 
-On `main` today (`d4f73b3`), `caminus serve` (`python/caminus/arch.py`) routes only GGUF files; HuggingFace `safetensors` + `config.json` directory serving for `HGRNBitForCausalLM` (`arch.HGRNBit`, `HGRNBitEngine`, `HFTokenizer`, `dec_hgrn_bit.hsaco`) is being landed in parallel by **Issue #507**.
-- **Slices A–D** do **not** block on #507 to develop and validate training math, HIP kernels, or checkpoint export (`repack_ternary` round-trip is pure-PyTorch testable on CPU in Slice A).
-- Once #507 merges to `main`, any Slice A–D checkpoint with `activation_hadamard = false, activation_group_size = null` serves immediately via `caminus serve --model <checkpoint_dir>` on `HGRNBitEngine` (in 8-bit activation mode), and a dedicated follow-up serving slice (out of scope for Slices A–D) adds native 4-bit decode (`OP_BIT_QUANT_I4` + `v_dot8_i32_iu4`) and `pf_gemm::gemm_tn_iu4` batched prefill once Slice D locks the winning 4-bit recipe.
+On `main` today (`d4f73b3`), `caminus serve` (`python/caminus/arch.py`) routes only GGUF files; HuggingFace `safetensors` + `config.json` directory serving for upstream `ridger/MMfreeLM-2.7B` (`arch.HGRNBit`, `HGRNBitEngine`, `HFTokenizer`, `dec_hgrn_bit.hsaco`, plus `tools/build_win.ps1`) is being landed in parallel by **Issue #507**. Because #507's scope covers upstream INT8 inference only (no `caminus_quant` validation), sequencing is strictly explicit:
+
+- **Unblocked today (no #507 dependency):** Slice A (pure-PyTorch CPU/GPU reference trainer, `repack_ternary` round-trip check, pure-arithmetic VRAM projector, tokenizer bundling) and **Linux ROCm (`./build.sh`)** builds and tests of Slices B–D.
+- **Depends on #507 merging first:** Slice B's Windows `-Train` extension to `tools/build_win.ps1` (which #507 introduces on `main`).
+- **Depends on both #507 AND Slice E (`serve/hgrn-quant-guard`) merging first:** Advertising or serving any trained `caminus_quant` checkpoint via `caminus serve`. **Slice E** is the single owner of `caminus_quant` validation in `python/caminus/arch.py` (`HGRNBit.quant_refusal` / `HGRNBit.build`, mirroring `Arch.rope_refusal` so every serving entry point refuses before GPU allocation, plus a defensive check in `HGRNBitEngine.__init__`) and `--allow-act-upcast` handling.
+- **Post-Slice D serving follow-up (out of scope for Slices A–E):** Native A4 decode (`OP_BIT_QUANT_I4` feeding sign-extended A4 codes into `v_dot4_i32_iu8`, per `docs/dev/engine-design.md` C7) and `pf_gemm::gemm_tn_iu4` batched prefill once Slice D ablations lock the winning 4-bit recipe.
 
 ### 6.5 CLI & Evaluation Surface
 
 - **Training driver (Slices A–D):** `python -I -m caminus.train.mmfreelm` (and thin `caminus train` entry in `python/caminus/__main__.py` in Slice D only).
 - **Required modes:**
   - `--dataset synthetic` (seeded deterministic token stream with learnable n-gram structure so loss drops reproducibly in `< 10 s` on CPU or GPU), and `--dataset <tokens.bin>` (memory-mapped `uint16`/`uint32` packed token shards).
+  - `--tokenizer-dir <path>` + `--export-servable` (copies `tokenizer.json` / `tokenizer_config.json`, validates `vocab_size`, sets `servable_bundle: true`; refused if missing under `--export-servable`).
   - `--eval-split` reporting exact token-level NLL and perplexity (`exp(mean_nll)`).
-  - `--verify-export` running the `repack_ternary` round-trip parity check (and, when `HGRNBitEngine` is present on GPU, comparing greedy next-token logits against the served engine).
+  - `--verify-export` running the `repack_ternary` round-trip parity check (and, once #507 + Slice E merge, comparing greedy next-token logits against `HGRNBitEngine` on GPU).
 
 ---
 
@@ -374,7 +388,8 @@ On `main` today (`d4f73b3`), `caminus serve` (`python/caminus/arch.py`) routes o
 | **Naive Python `for t in range(T)` HGRN recurrence in production training** | Issues `O(L * T)` tiny kernel launches (~65k/step at 2.7B, $T=2048$) and retains `O(L * B * T * D)` intermediates. Retained strictly as Slice A's pure-PyTorch oracle; replaced in Slice B by chunked `kernels/train_hgrn.hip`. |
 | **Baking training kernels into `kernels/dec_hgrn_bit.hip` / `ops_hgrn_bit.h`** | Threatens persistent `k3_run`'s `<= 144` VGPR / 0-spill budget and couples decode `objcheck.py` digests to training work. Training lives strictly in `kernels/train_*.hip`. |
 | **Replacing `train/gdn.py` or `train/headloss.py::AdaptiveCE` in-place** | Existing GDN and S1 adaptive-head modules serve different math; we preserve them intact and add HGRN and flat-vocab `bitlinear_chunked_ce` cleanly alongside them (reusing `train_headloss.hip`'s row kernels). |
-| **Using `v_wmma_i32_16x16x16_iu8` expecting a 2x RDNA3 compute speedup** | On `gfx1100`, `iu8` WMMA runs at 32 cycles/tile (same 103 TOPS rate as BF16 WMMA); only `iu4` runs at 16 cycles/tile (206 TOPS). |
+| **Using `v_wmma_i32_16x16x16_iu8` expecting a 2x RDNA3 compute speedup** | On `gfx1100`, AMD's published `iu8` WMMA shares BF16 WMMA's 1x peak throughput (`103 TOPS` on XT); only `iu4` WMMA reaches 2x (`206 TOPS`, measured `145–167 TOPS` on XTX in `qlinear.py`). |
+| **Promising a 2x `T = 1` decode speedup via `v_dot8_i32_iu4`** | `docs/dev/engine-design.md` C7 recorded that `v_dot4_i32_iu8` beat `v_dot8_i32_iu4` in Caminus's kill test; future A4 decode feeds sign-extended A4 codes into `v_dot4_i32_iu8` instead, while `iu4` WMMA accelerates batched prefill and training. |
 | **Exporting raw `alpha_W * Q_W` to `model.safetensors`** | Silently rescales every `BitLinear` by `mean(|Q_W|) ≈ 0.6` when `k3.repack_ternary` reloads it (Section 6.2). |
 
 ### 7.2 Explicit Refusal Cases
@@ -384,10 +399,11 @@ Every refusal fails deterministically **before GPU allocation or weight corrupti
 1. **Unsupported model geometry:** `hidden_size % 64 != 0`, `intermediate_size % 64 != 0`, `vocab_size % 64 != 0`, `num_heads != 1`, `expand_ratio != 1`, or `use_short_conv == True` -> `ValueError` at config construction.
 2. **Untiled `iu4` GEMM under `--strict-iu4`:** Any `BitLinear` invocation where `K % 128 != 0`, `M % 64 != 0`, or `N % 64 != 0` raises `ValueError` under `--strict-iu4` (in default mode, falls back to BF16 STE and increments `STATS['fallback']` so fallback counts are always auditable).
 3. **Non-`gfx1100` GPU or missing training `.hsaco`:** Device arch check (`gcnArchName` must begin with `gfx1100`) and `caminus.device.kernels.refusal` check each required module in `TRAIN_SET` before launch -> exit 2 naming the missing `.hsaco` and build command (`./build.sh` or `tools/build_win.ps1 -Train`), no Python traceback.
-4. **Display-card & VRAM guard refusal:** Running without non-display GPU isolation on a multi-GPU host when targeting GPU 0 (unless `--allow-display-gpu` is passed explicitly) OR projecting VRAM above the card's usable cap (`caminus.device.capacity`, default `<= 18.0 GiB` on 20 GiB RX 7900 XT) raises `CapacityError` before tensor allocation, printing exact breakdown (`master`, `grads`, `opt`, `acts`) and remediation (`--grad-ckpt`, `--optimizer adamw8bit|adafactor`, or smaller `--micro-batch`).
+4. **Display-card & two-layer VRAM refusal:** Targeting GPU 0 on a multi-GPU host without `--allow-display-gpu` is refused before allocation. Next, Layer 1 (`mmfreelm_vram_budget`, pure-arithmetic CPU-testable projector) refuses whenever `projected_gib > max_vram_gib` (default `18.0 GiB` on a 20 GiB RX 7900 XT, minus `0.5 GiB` display reserve if `--allow-display-gpu`), printing the exact breakdown (`master`, `grads`, `opt`, `acts`) and remediation (`--grad-ckpt`, `--optimizer adamw8bit|adafactor`, or smaller `--micro-batch`). At GPU runtime, Layer 2 (`caminus.device.capacity.check`) independently enforces the live card's guard line minus margin (`≈ 19.1 GiB` on RX 7900 XT minus live resident VRAM).
 5. **Non-finite loss or gradient (`NaN`/`Inf`):** Checked before `optimizer.step()`. Refuses the parameter update, logs step, loss, and first offending layer/parameter name, and exits with code **75** (`NumericalFailure`) once non-finite skips exceed `--max-nonfinite-skips` (default `0` in smoke/CI tests, `3` in long training runs).
-6. **Serving contract mismatch:** Loading a checkpoint whose `caminus_quant` specifies `activation_hadamard: true`, `activation_group_size != null`, or `weight_scale_granularity != "per_tensor"` into #507's unrotated per-token `HGRNBitEngine` raises `ValueError` naming the unsupported field rather than serving corrupted logits.
+6. **Serving contract mismatch (owned by Slice E in `arch.py` + `HGRNBitEngine`):** Loading a checkpoint whose `caminus_quant` has `servable_bundle: false`, `activation_hadamard: true`, `activation_group_size != null`, or `weight_scale_granularity != "per_tensor"` raises `ValueError` naming the unsupported field before GPU allocation; `activation_bits: 4` with per-token unrotated weights is refused unless `--allow-act-upcast` is passed explicitly.
 7. **Checkpoint clobber protection:** Writing to an existing non-empty `--out` directory without `--resume` or `--overwrite` raises `FileExistsError` before training starts.
+8. **Missing tokenizer assets on servable export (owned by Slice A):** Running with `--export-servable` without `--tokenizer-dir` (or with a directory missing `tokenizer.json`, or whose vocab size disagrees with `config.json`) raises `FileNotFoundError` / `ValueError` up front instead of writing an unservable checkpoint.
 
 ---
 
@@ -395,15 +411,15 @@ Every refusal fails deterministically **before GPU allocation or weight corrupti
 
 ### 8.1 Ordered Implementation Slices
 
-Implementation splits into four sequential, small, independently verifiable slices (each its own PR into `main` with `Demo:`, `Reuses:`, `Removes:` evidence):
+Implementation splits into four training slices (A–D) plus one prerequisite serving-guard slice (E, sequenced right after #507 merges, before advertising any `caminus_quant` checkpoint as servable). Each slice lands as its own PR into `main` with `Demo:`, `Reuses:`, `Removes:` evidence:
 
 1. **Slice A — Pure-PyTorch Reference Trainer & HF Checkpoint Round-Trip (`train/hgrn-ref-trainer`)**
-   - *Goal:* Establish the CPU- and GPU-runnable pure-PyTorch `HGRNBitForCausalLM` oracle, configurable quantization knobs (`act_bits`, `act_range`, `act_group_size`, `act_clip`, `act_hadamard`, `bwd_dtype`), VRAM projector, deterministic synthetic dataset, HF `safetensors` + `config.json` exporter (with `exact_ternary_bf16` / `master_bf16` `repack_ternary` self-check), and separate `trainer_state/` resume.
-   - *Oracle & Verification:* CPU suite `tests/train/test_hgrn_bit_ref_cpu.py` (wired into `tests/ci_cpu.py` so GitHub Actions `linux-check` and `windows-check` run it on every PR!): finite-difference STE `gradcheck` on tiny shapes, exact `RMSNorm(g)*silu(h)` order asymmetry check, `repack_ternary` scale/code round-trip check, refusal tests (geometry, VRAM over-budget, non-finite abort, clobber), and 20-step deterministic loss drop on synthetic data.
+   - *Goal:* Establish the CPU- and GPU-runnable pure-PyTorch `HGRNBitForCausalLM` oracle, configurable quantization knobs (`act_bits`, `act_range`, `act_group_size`, `act_clip`, `act_hadamard`, `bwd_dtype`), pure-arithmetic VRAM projector (`mmfreelm_vram_budget`, default `18.0 GiB` ceiling), deterministic synthetic dataset, HF `safetensors` + `config.json` + tokenizer-asset exporter (`--tokenizer-dir` / `--export-servable` with `exact_ternary_bf16` / `master_bf16` `repack_ternary` self-check), and separate `trainer_state/` resume.
+   - *Oracle & Verification:* CPU suite `tests/train/test_hgrn_bit_ref_cpu.py` (wired into `tests/ci_cpu.py` so GitHub Actions `linux-check` and `windows-check` run it on every PR!): finite-difference STE `gradcheck` on tiny shapes, exact `RMSNorm(g)*silu(h)` order asymmetry check, `repack_ternary` scale/code round-trip check, refusal tests (geometry, Layer-1 pure-arithmetic VRAM over-budget, missing tokenizer under `--export-servable`, non-finite abort, clobber), and 20-step deterministic loss drop on synthetic data.
    - *Demo:* `python -I tests/train/test_hgrn_bit_ref_cpu.py --scratch <dir>` -> `RESULT PASS`; `HIP_VISIBLE_DEVICES=1 python -I -m caminus.train.mmfreelm --preset tiny-smoke --steps 20 --out <dir>` -> loss decreases monotonically + HF checkpoint passes export check.
 
 2. **Slice B — Fused HGRN Recurrence & `RMSNormSwishGate` HIP Kernels (`train/hgrn-hip-kernels`)**
-   - *Goal:* Add `kernels/train_hgrn.hip` (chunked 2-pass `CT = 32` HGRN recurrence fwd/bwd in FP32 + fused `RMSNormSwishGate` fwd/bwd) and `python/caminus/train/hgrn.py`; add `-Train` build mode to `tools/build_win.ps1`.
+   - *Goal:* Add `kernels/train_hgrn.hip` (chunked 2-pass `CT = 32` HGRN recurrence fwd/bwd in FP32 + fused `RMSNormSwishGate` fwd/bwd) and `python/caminus/train/hgrn.py`; add `-Train` build mode to `tools/build_win.ps1` (once #507 lands `tools/build_win.ps1`; Linux `./build.sh` compiles `kernels/train_hgrn.hip` with zero edits).
    - *Oracle & Verification:* `tests/train/test_hgrn_kernels.py` on RX 7900 XT (`HIP_VISIBLE_DEVICES=1`): compares forward + backward (`di, df, dg, dlb, dh0, d_g_norm_w`) against Slice A's pure-PyTorch oracle across `B in {1, 4}`, `T in {1, 31, 32, 33, 64, 512, 2048}`, `D in {256, 768, 1024, 2560}`, `use_lb in {False, True}`; asserts `RMSNorm(g)*silu(h)` asymmetry; `objcheck.py` proves 0 byte changes to `dec_*` and `pf_*` and 0 VGPR spills in `train_hgrn.hsaco`.
 
 3. **Slice C — 4-Bit Activation Quant + Ternary Packer + `iu4` WMMA `BitLinearInt4` (`train/int4-bitlinear`)**
@@ -411,8 +427,12 @@ Implementation splits into four sequential, small, independently verifiable slic
    - *Oracle & Verification:* `tests/train/test_bitlinear_int4.py` on RX 7900 XT: bit-exact `int32` dot parity vs `int64` reference for both per-token and `g128`, forward/backward parity vs Slice A's `BitLinearRef`, 50-step loss-curve parity (`|loss_hip - loss_ref| < 1e-2`) on a 4-layer tiny HGRNBit model, `--strict-iu4` refusal test, `objcheck.py` proving 0 changes to `dec_*` and `pf_gemm`, and 0 VGPR spills in changed/new objects.
 
 4. **Slice D — Fused Chunked `BitLinear` LM-Head CE, CLI Wiring & RX 7900 XT Ablation Harness (`train/headloss-bench-ablation`)**
-   - *Goal:* Add `bitlinear_chunked_ce` to `python/caminus/train/headloss.py` (reusing unchanged `kernels/train_headloss.hip::head_lse_gather_bf16` and `head_softmax_grad_bf16`), add `TRAIN_SET` to `device/kernels.py`, add thin `caminus train` dispatch in `python/caminus/__main__.py`, add 8-bit AdamW / factored-Adafactor fused-layer-step support for `1.36b` / `2.7b`, and add `experiments/mmfreelm_int4/` benchmark & ablation suite.
-   - *Oracle & Verification:* `tests/train/test_bitlinear_ce.py` (exact loss + `dh`, `dw`, `d_lm_norm_w` parity vs FP32 `F.cross_entropy`, `ignore_index = -100`, all-ignored chunk safety, peak VRAM `<= 64 MiB` transient), plus RX 7900 XT benchmark & ablation report comparing `(act_bits={4,8,16}, act_group_size={null,128}, act_clip={0.9,1.0}, act_hadamard={false,true}, bwd_dtype={bf16,int4_sr})` at `163m` and `374m`, plus `1.36b` VRAM fit verification and end-to-end `caminus serve` smoke against #507's `HGRNBitEngine`.
+   - *Goal:* Add `bitlinear_chunked_ce` (global valid-token mean reduction) to `python/caminus/train/headloss.py` (reusing unchanged `kernels/train_headloss.hip::head_lse_gather_bf16` and `head_softmax_grad_bf16`), add `TRAIN_SET` to `device/kernels.py`, add thin `caminus train` dispatch in `python/caminus/__main__.py`, add 8-bit AdamW / factored-Adafactor fused-layer-step support for `1.36b` / `2.7b`, and add `experiments/mmfreelm_int4/` benchmark & ablation suite.
+   - *Oracle & Verification:* `tests/train/test_bitlinear_ce.py` (exact loss + `dh`, `dw`, `d_lm_norm_w` parity vs FP32 `F.cross_entropy(..., ignore_index=-100, reduction='mean')` specifically including an **uneven tail chunk with non-uniform `ignore_index` rows across chunks** and an all-ignored chunk, plus peak VRAM `<= 64 MiB` transient), plus RX 7900 XT benchmark & ablation report comparing `(act_bits={4,8,16}, act_group_size={null,128}, act_clip={0.9,1.0}, act_hadamard={false,true}, bwd_dtype={bf16,int4_sr})` at `163m` and `374m`, plus `1.36b` VRAM fit verification.
+
+5. **Slice E — Serving `caminus_quant` Guard & Upcast Advisory (`serve/hgrn-quant-guard`, sequenced after #507)**
+   - *Goal:* Sole owner of Refusal #6 and `--allow-act-upcast` before any `caminus_quant` checkpoint is advertised as servable via `caminus serve`. Adds `HGRNBit.quant_refusal(path, allow_act_upcast=...)` in `python/caminus/arch.py` (wired into `HGRNBit.build` and `caminus serve` CLI `--allow-act-upcast` flag, mirroring `Arch.rope_refusal`) plus a defensive `caminus_quant` check in `HGRNBitEngine.__init__`.
+   - *Oracle & Verification:* CPU suite `tests/engine/test_hgrn_bit_quant_guard_cpu.py` (registered in `tests/ci_cpu.py`) verifying: upstream/8-bit checkpoint accepted; `activation_bits=4` refused unless `--allow-act-upcast`; `activation_group_size=128`, `activation_hadamard=true`, `weight_scale_granularity=per_channel`, and `servable_bundle=false` always refused before GPU allocation; plus E2E GPU `caminus serve` smoke of a Slice A/D exported checkpoint with `--allow-act-upcast`.
 
 ### 8.2 Exact File-Touch Matrix
 
@@ -420,10 +440,10 @@ Implementation splits into four sequential, small, independently verifiable slic
 |---|---|---|---|
 | `designs/mmfreelm-int4-train-plan.md` | **RFC (#508)** | Create | This approved 0-CPU design RFC (sole file in this PR) |
 | `python/caminus/train/mmfreelm_model.py` | **Slice A** | Create | `HGRNBitConfig`, pure-PyTorch `HGRNBitForCausalLM` oracle, `BitLinearRef`, quantization config |
-| `python/caminus/train/mmfreelm_ckpt.py` | **Slice A** | Create | HF `safetensors` + `config.json` export (`exact_ternary_bf16` / `master_bf16`), `repack_ternary` self-check, `trainer_state/` resume |
-| `python/caminus/train/mmfreelm.py` | **Slice A** | Create | Training loop, VRAM projector, non-finite abort, synthetic/bin datasets, eval PPL (`python -I -m caminus.train.mmfreelm`) |
-| `tests/train/test_hgrn_bit_ref_cpu.py` | **Slice A** | Create | CPU oracle, STE gradcheck, export round-trip, refusal tests, 20-step synthetic smoke |
-| `tests/ci_cpu.py` | **Slice A** | Modify | Register `hgrn_bit_ref` CPU suite |
+| `python/caminus/train/mmfreelm_ckpt.py` | **Slice A** | Create | HF `safetensors` + `config.json` + tokenizer-asset export (`--tokenizer-dir`, `--export-servable`, `exact_ternary_bf16` / `master_bf16`), `repack_ternary` self-check, `trainer_state/` resume |
+| `python/caminus/train/mmfreelm.py` | **Slice A** | Create | Training loop, Layer-1 pure-arithmetic VRAM projector + Layer-2 `capacity.check`, non-finite abort, synthetic/bin datasets, eval PPL (`python -I -m caminus.train.mmfreelm`) |
+| `tests/train/test_hgrn_bit_ref_cpu.py` | **Slice A** | Create | CPU oracle, STE gradcheck, export & tokenizer-bundle round-trip, refusal tests, 20-step synthetic smoke |
+| `tests/ci_cpu.py` | **Slice A, E** | Modify | Register `hgrn_bit_ref` (Slice A) and `hgrn_bit_quant_guard` (Slice E) CPU suites |
 | `kernels/train_hgrn.hip` | **Slice B** | Create | Chunked HGRN recurrence fwd/bwd (`CT = 32`) + fused `RMSNormSwishGate` fwd/bwd |
 | `python/caminus/train/hgrn.py` | **Slice B** | Create | PyTorch `autograd.Function` wrappers for `train_hgrn.hsaco` |
 | `tools/build_win.ps1` | **Slice B** | Modify | Add opt-in `-Train` switch compiling `pf_gemm` + `train_*` (after #507 lands `build_win.ps1`) |
@@ -436,15 +456,20 @@ Implementation splits into four sequential, small, independently verifiable slic
 | `python/caminus/device/gemm.py` | **Slice C** | Modify | Add `gemm_tn_iu4_ag128` launcher loading `train_iu4_gemm` |
 | `python/caminus/train/qlinear.py` | **Slice C** | Modify | Add `BitLinearInt4` autograd op (`iu4` fwd, BF16 bwd, `--strict-iu4` refusal) |
 | `tests/train/test_bitlinear_int4.py` | **Slice C** | Create | `int64` dot exactness, forward/backward parity, 50-step tiny-model loss-curve parity |
-| `python/caminus/train/headloss.py` | **Slice D** | Modify | Add `bitlinear_chunked_ce` reusing `lse_gather` / `softmax_grad_` |
+| `python/caminus/train/headloss.py` | **Slice D** | Modify | Add `bitlinear_chunked_ce` (global valid-token mean) reusing `lse_gather` / `softmax_grad_` |
 | `python/caminus/device/kernels.py` | **Slice D** | Modify | Add `TRAIN_SET` tuple (leaving `RUNTIME_SET` untouched) |
 | `python/caminus/__main__.py` | **Slice D** | Modify | Add thin `train` command dispatch forwarding to `caminus.train.mmfreelm` |
 | `experiments/mmfreelm_int4/run_ablation.py` | **Slice D** | Create | Single-card RX 7900 XT throughput benchmark + 4-bit/8-bit/BF16 ablation runner |
-| `tests/train/test_bitlinear_ce.py` | **Slice D** | Create | Chunked LM-head CE numerical parity, `ignore_index` edge cases, VRAM ceiling check |
+| `tests/train/test_bitlinear_ce.py` | **Slice D** | Create | Chunked LM-head CE numerical parity (uneven tail + non-uniform `ignore_index`), VRAM ceiling check |
+| `python/caminus/arch.py` | **Slice E** | Modify | Add `HGRNBit.quant_refusal` / `--allow-act-upcast` routing gate (after #507 merges) |
+| `python/caminus/engine/hgrn_bit.py` | **Slice E** | Modify | Add defensive `caminus_quant` check in `HGRNBitEngine.__init__` (after #507 merges) |
+| `python/caminus/serve/cli.py` | **Slice E** | Modify | Wire `--allow-act-upcast` CLI option to `arch.HGRNBit` (after #507 merges) |
+| `tests/engine/test_hgrn_bit_quant_guard_cpu.py` | **Slice E** | Create | CPU tests proving refusal of grouped/rotated/non-servable checkpoints and `--allow-act-upcast` gating |
 
-**Explicitly Untouched Across All Slices A–D (Disjointness Guarantee vs #507 and Production Inference):**
+**Explicitly Untouched Across Training Slices A–D (Disjointness Guarantee vs #507 and Production Inference):**
 - `kernels/dec_*.hip`, `kernels/ops_*.h` (including `kernels/ops_hgrn_bit.h`, `kernels/dec_hgrn_bit.hip`), `kernels/pf_*.hip` (including `kernels/pf_gemm.hip`), `kernels/train_gdn.hip`, `kernels/train_fuse.hip`, `kernels/train_attn.hip`, `kernels/train_core.hip`, `kernels/train_headloss.hip`, `build.sh`.
 - `python/caminus/engine/*`, `python/caminus/arch.py`, `python/caminus/prefill/*`, `python/caminus/decode/*`, `python/caminus/serve/*`, `python/caminus/cache/*`, `python/caminus/train/gdn.py`, `python/caminus/train/fuse.py`, `python/caminus/train/linear.py`.
+*(Slice E runs strictly after #507 merges and touches only `arch.py`, `engine/hgrn_bit.py`, `serve/cli.py`, `tests/ci_cpu.py`, and its own CPU test — zero kernel edits.)*
 
 ### 8.3 Formal-Soundness & Numerical-Oracle Checklist
 
@@ -457,7 +482,8 @@ Before each implementation slice merges, its test suite must verify every applic
 - [ ] **HGRN recurrence boundaries:** Verified at $T \in \{1, 31, 32, 33, 64, 512, 2048\}$ (covering single-token, sub-chunk, exact-chunk, and multi-chunk boundaries), $\ell = 0$ (`lb = None`) vs $\ell > 0$ (`lb` near $0.999$), non-zero $h_0$ and $dh_T$, and FP32 state accumulation stability.
 - [ ] **`RMSNormSwishGate` order invariant:** Forward and backward tests explicitly assert `max|out - ref_correct| < 1e-4` AND `max|out - ref_swapped| > 1e-1` (`RMSNorm(g) * silu(h)` vs `RMSNorm(h) * silu(g)`).
 - [ ] **`iu4` GEMM exactness:** `gemm_tn_iu4` and `gemm_tn_iu4_ag128` match `int64` / `float64`-FMA references bit-for-bit on extreme codes (`a = -8, b = -8` and ternary `a = ±7, b = ±1`) and verify `STATS['fallback'] == 0` on all MMfreeLM preset shapes.
-- [ ] **Chunked CE edge cases:** Exact parity with `F.cross_entropy` under `ignore_index = -100`, non-multiple-of-$R$ tail chunks, and an all-ignored chunk (`valid_tokens == 0`, zero loss and zero grad without NaN).
-- [ ] **Checkpoint `repack_ternary` round-trip:** Exported `model.safetensors` reloaded through `repack_ternary` recovers exact ternary codes (`100%` and $|\alpha_{\text{reload}} - \alpha_W| / \alpha_W \le 4 \times 10^{-3}$ in `exact_ternary_bf16`; `>= 99%` and $|\alpha_{\text{reload}} - \alpha_W| / \alpha_W < 10^{-3}$ in `master_bf16`), proving zero $p \approx 0.6\times$ scale shrinkage.
+- [ ] **Chunked CE edge cases:** Exact parity with `F.cross_entropy(..., ignore_index=-100, reduction='mean')` under **an uneven tail chunk combined with non-uniform `ignore_index` rows across chunks** (proving global valid-token mean rather than per-chunk mean), plus an all-ignored batch (`N_valid == 0`, exact `0.0` loss and zero grad without NaN).
+- [ ] **Checkpoint `repack_ternary` & tokenizer round-trip:** Exported `model.safetensors` reloaded through `repack_ternary` recovers exact ternary codes (`100%` and $|\alpha_{\text{reload}} - \alpha_W| / \alpha_W \le 4 \times 10^{-3}$ in `exact_ternary_bf16`; `>= 99%` and $|\alpha_{\text{reload}} - \alpha_W| / \alpha_W < 10^{-3}$ in `master_bf16`), proving zero $p \approx 0.6\times$ scale shrinkage; `--export-servable` copies and verifies tokenizer assets and refuses missing `--tokenizer-dir`.
+- [ ] **Serving `caminus_quant` guard (Slice E):** CPU tests confirm `arch.HGRNBit` and `HGRNBitEngine` accept upstream/8-bit checkpoints, refuse `activation_bits=4` unless `--allow-act-upcast`, and unconditionally refuse `activation_group_size != null`, `activation_hadamard=true`, `weight_scale_granularity != "per_tensor"`, and `servable_bundle=false` before GPU allocation.
 - [ ] **End-to-end loss-curve parity:** 50-step training run of a 4-layer tiny HGRNBit model with fused HIP kernels (Slices B+C+D) tracks Slice A's pure-PyTorch oracle loss curve within `|loss_hip - loss_ref| < 1e-2` with zero non-finite steps.
 - [ ] **Hardware & privacy gates:** `objcheck.py` confirms 0 unintended `.hsaco` changes and 0 VGPR spills; `privacy_scan.py --self-test` and `privacy_scan.py .` exit `0`; `ci_cpu.py` passes on Linux and Windows.
