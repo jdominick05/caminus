@@ -134,6 +134,31 @@ class SamplingParams:
         return cls(**kw)
 
     @classmethod
+    def from_generation_config(cls, path, fallback=None):
+        """Defaults from an HF model directory's generation_config.json (if present) over optional fallback dict."""
+        kw = {}
+        if isinstance(fallback, dict):
+            for k in REC_FIELDS:
+                if fallback.get(k) is not None:
+                    kw[k] = fallback[k]
+        gpath = os.path.join(path, 'generation_config.json') if path and os.path.isdir(path) else None
+        if gpath and os.path.isfile(gpath):
+            import json
+            with open(gpath, encoding='utf-8') as f:
+                gc = json.load(f)
+            for gk, name, typ in (
+                ('temperature', 'temperature', float),
+                ('top_p', 'top_p', float),
+                ('top_k', 'top_k', int),
+                ('min_p', 'min_p', float),
+                ('repetition_penalty', 'repeat_penalty', float),
+                ('presence_penalty', 'presence_penalty', float),
+            ):
+                if gc.get(gk) is not None and not isinstance(gc[gk], bool):
+                    kw[name] = typ(gc[gk])
+        return cls(**kw)
+
+    @classmethod
     def from_recommended(cls, rec, meta):
         """the catalog's recommendation rec (caminus.models.Sampling, or None) over the GGUF metadata's general.sampling.*,
         over the built-in defaults: a field rec leaves None keeps the GGUF's value, then the built-in one"""
@@ -177,10 +202,16 @@ PENALTY_FIELDS = {'presence_penalty': 0.0, 'repeat_penalty': 1.0, 'frequency_pen
 
 
 def model_defaults(path, meta):
-    """caminus serve's request defaults for the GGUF at path with header metadata meta (caminus.serve.vocab.Vocab.meta):
-    (SamplingParams with thinking on, SamplingParams with thinking off or None: the same set, max_output or None). The
-    served model is found in the catalog by its file (caminus.models.sampling_of: name and size, the same identification
-    as arch.default_alias), so no architecture is named here"""
+    """caminus serve's request defaults for the GGUF or HF model directory at path with header metadata meta
+    (caminus.serve.vocab.Vocab.meta): (SamplingParams with thinking on, SamplingParams with thinking off or None:
+    the same set, max_output or None). Catalog GGUF models use caminus.models.sampling_of; HF model directories
+    read generation_config.json over their Arch.sampling_defaults."""
+    if path and os.path.isdir(path):
+        from .. import arch
+        fallback = None
+        if os.path.isfile(os.path.join(path, 'config.json')):
+            fallback = getattr(arch.of(path), 'sampling_defaults', None)
+        return SamplingParams.from_generation_config(path, fallback=fallback), None, None
     from .. import models
     rec = models.sampling_of(path) if path else None
     if rec is None:

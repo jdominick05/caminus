@@ -249,6 +249,8 @@ class FlightRecorder:
 
 def held(root):
     """True when a process holds the flight directory's lock (a running server)"""
+    if fcntl is None:
+        return False
     p = os.path.join(os.path.abspath(os.path.expanduser(root)), '.lock')
     if fcntl is None or not os.path.exists(p):
         return False

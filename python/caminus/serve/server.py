@@ -91,7 +91,7 @@ from .side_question import is_side_question, SIDE_QUESTION_MAX_NEW
 from .sampler import SamplingParams, greedy_defaults
 from .stats import ENGINE, STATUS_VERSION, EngineStats, build_info
 from .template import MODEL_PROFILES, PromptBuilder
-from .toolparse import OutputParser, ToolSet
+from .toolparse import ToolSet, detect_parser_format, make_output_parser
 from .flight import new_request_id
 from .worker import BundleJob, EngineBroken, EngineWorker, Job, QueueFull
 
@@ -344,11 +344,12 @@ class K3Server:
                  max_queue=16, incremental_tool_args=False, drafter=None, sampling=None, model_path=None,
                  builder=None, stats=None, physics=None, hw=None, hw_interval=1.0, proc_name='caminus',
                  loading=False, model_alias='k3-coder', flight=None, loop_guard=True, kv_cache=None, max_output=None,
-                 sampling_nothink=None):
+                 sampling_nothink=None, parser_format=None):
         self.sess = session
         self.flight = flight        # serve.flight.FlightRecorder or None (the per-request JSONL line, replay bundles)
         self.loop_guard = bool(loop_guard)
         self.tok = tokenizer
+        self.parser_format = parser_format or detect_parser_format(tokenizer)
         self.stats = stats or session.stats or EngineStats(physics=physics)
         session.stats = self.stats
         self.hw = hw
@@ -376,7 +377,8 @@ class K3Server:
         self.think_end_id = tokenizer.special.get(THINK_END)
         self.tool_open_id = tokenizer.special.get(TOOL_OPEN)
         self.worker = EngineWorker(session, tokenizer, max_queue=max_queue, tool_open_id=self.tool_open_id,
-                                   stats=self.stats, think_end_id=self.think_end_id, flight=flight)
+                                   stats=self.stats, think_end_id=self.think_end_id, flight=flight,
+                                   parser_format=self.parser_format)
         self.worker.model_path = model_path
         self.log = RequestLog(log_dir)
         self.counts = {}
@@ -473,6 +475,18 @@ class K3Server:
         return room if max_tokens is None else min(max_tokens, room)
 
     def _force(self, name, thinking):
+        if self.parser_format == 'muse_glimmer':
+            import html as _html
+            if name:
+                safe_to = name.replace('<|', '< |').replace('\r', ' ').replace('\n', ' ')
+                esc_name = _html.escape(safe_to, quote=True)
+                body = f' to={safe_to}<|message|><atem:function_calls>\n<atem:invoke name="{esc_name}">\n'
+            else:
+                body = ' to=tool<|message|><atem:function_calls>\n<atem:invoke name="'
+            eom_id = self.tok.special.get('<|eom|>')
+            if thinking and eom_id is not None:
+                return (eom_id, self.tok.encode('<|start|>assistant' + body)), ''
+            return None, body
         text = TOOL_OPEN + '\n' + (f'<function={name}>\n' if name else '')
         if thinking:
             return (self.think_end_id, self.tok.encode('\n\n' + text)), ''
@@ -497,7 +511,7 @@ class K3Server:
         except RequestError as e:
             raise HttpError(400, str(e)) from None
         tools = norm['tools']
-        names = [t['function']['name'] for t in tools or ()]
+        names = list(ToolSet(tools).params)
         parse_tools, force_name, required, parallel = True, None, False, True
         if api == 'openai':
             for k in ('n', 'best_of'):
@@ -1158,8 +1172,8 @@ class K3Handler(BaseHTTPRequestHandler):
         return ''.join(parts), None
 
     def _parser(self, spec):
-        p = OutputParser(ToolSet(spec.tools), thinking=spec.thinking, parse_tools=spec.parse_tools,
-                         parallel=spec.parallel, think_open=spec.think_open)
+        p = make_output_parser(self.server_obj.parser_format, ToolSet(spec.tools), thinking=spec.thinking,
+                               parse_tools=spec.parse_tools, parallel=spec.parallel, think_open=spec.think_open)
         pre = p.feed(spec.prefix_text) if spec.prefix_text else []
         return p, pre
 

@@ -122,8 +122,12 @@ def host_kv_room():
             return st.ullAvailPhys / MIB, None
         return None, None
     ma = None
-    for l in open('/proc/meminfo'):
-        if l.startswith('MemAvailable:'): ma = int(l.split()[1]) / 1024
+    try:
+        with open('/proc/meminfo') as f:
+            for l in f:
+                if l.startswith('MemAvailable:'): ma = int(l.split()[1]) / 1024
+    except OSError:
+        return None, None
     try: lim = int(open('/sys/module/ttm/parameters/pages_limit').read()) * 4096 / MIB
     except OSError: lim = None
     return ma, lim

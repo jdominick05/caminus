@@ -291,8 +291,19 @@ def gguf_shards(path):
 
 
 def file_fingerprint(path, head=16 << 20, samples=64, sample=4096):
-    """a file's identity without reading it whole: its size, its first `head` bytes (a GGUF's header, metadata and tensor
-    table) and `samples` blocks spread over it (a re-quantization with the same layout changes them)"""
+    """a file's (or HF model directory's) identity without reading it whole: its size, its first `head` bytes (a GGUF's
+    header, metadata and tensor table) and `samples` blocks spread over it (a re-quantization with the same layout changes them)"""
+    if os.path.isdir(path):
+        h = hashlib.sha256(b'hf-dir:')
+        for fn in ('config.json', 'generation_config.json', 'model.safetensors.index.json'):
+            p = os.path.join(path, fn)
+            if os.path.isfile(p):
+                with open(p, 'rb') as f:
+                    h.update(fn.encode() + b'\0' + f.read())
+        for p in sorted(glob.glob(os.path.join(path, '*.safetensors'))):
+            st = os.stat(p)
+            h.update(os.path.basename(p).encode() + b'\0' + str(st.st_size).encode() + b'\0')
+        return h.hexdigest()
     size = os.stat(path).st_size
     h = hashlib.sha256(str(size).encode())
     with open(path, 'rb', buffering=0) as f:
@@ -625,6 +636,8 @@ class DiskStore:
     def __init__(self, root=None, cap_gb=DEFAULT_CAP_GB, retention_days=DEFAULT_RETENTION_DAYS, min_free_gb=DEFAULT_MIN_FREE_GB,
                  clock=time.time, staging=None, protect=None, budget_root=None, keep_per_root=DEFAULT_KEEP_PER_ROOT,
                  disk_share=DEFAULT_DISK_SHARE):
+        if fcntl is None or not hasattr(os, 'O_DIRECT'):
+            raise CacheError('promptcache: disk tier requires POSIX fcntl/O_DIRECT (pass --no-disk-cache on Windows)')
         self.root = os.path.abspath(os.path.expanduser(root or DEFAULT_DIR))
         os.makedirs(self.root, mode=0o700, exist_ok=True)
         if os.name != 'nt': os.chmod(self.root, 0o700)
@@ -1029,15 +1042,15 @@ class PromptCache:
         self.spill_min_gap = int(every if spill_min_gap is None else spill_min_gap)
         self.df = getattr(draft, 'df', None)
         if draft is not None and (self.df is None or not hasattr(draft, 'window_state')
-                                  or getattr(self.df, 'kind', 'dflash') not in ('dflash', 'mtp', 'dflash35')):
+                                  or getattr(self.df, 'kind', 'dflash') not in ('dflash', 'mtp', 'dflash35', 'dflash_mg')):
             raise CacheError(f'promptcache: drafter {type(draft).__name__}: the DFlash K3 drafter (DFlashK3Drafter), '
-                             f'a host-accept drafter (kind mtp / dflash35), or none')
+                             f'a host-accept drafter (kind mtp / dflash35 / dflash_mg), or none')
         if pf.m is not m: raise CacheError('promptcache: the prefill belongs to another engine')
         if self.df is not None and getattr(self.df, 'tgt', None) is not m:
             raise CacheError('promptcache: the drafter belongs to another engine (extend() reads its target\'s launch epoch)')
-        # (an MTP session's passes are the T = spec_T verify passes: the tail rows and the commit bounds cover that many)
+        # (an MTP / DFlash host-accept session's passes are the T = spec_T verify passes: the tail rows and the commit bounds cover that many)
         T = int(m.ntok)
-        if self.df is not None and getattr(self.df, 'kind', None) in ('mtp', 'dflash35'):
+        if self.df is not None and getattr(self.df, 'kind', None) in ('mtp', 'dflash35', 'dflash_mg'):
             T = int(getattr(m, 'spec_T', 1))
         self.T, self.every, self.auto_park_min = T, int(every), auto_park_min
         self.layout = L = Layout(m, self.df, T=T)
@@ -1540,7 +1553,7 @@ class PromptCache:
             self.stats['inject_gaps'] += 1; self.stats['inject_gap_positions'] += int(first) - have
 
     def _host_accept(self):
-        return self.df is not None and getattr(self.df, 'kind', None) in ('mtp', 'dflash35')
+        return self.df is not None and getattr(self.df, 'kind', None) in ('mtp', 'dflash35', 'dflash_mg')
 
     def settle_commit(self, ids, i0, commit):
         """a host-accept drafter's state (i0, commit) with commit > 1 -> (i0, 1), as a plain server has it: one decode-tape
@@ -1594,7 +1607,11 @@ class PromptCache:
             f = T if s is None else min(T, s - i0)
             if hv: f = min(f, n - 1 - i0)
             seq = ids[:i0 + f] + [ids[i0 + f - 1]] * (T - f)
-            if self.df is not None and getattr(self.df, 'kind', None) in ('mtp', 'dflash35'):
+            if self.df is not None and getattr(self.df, 'kind', None) == 'dflash_mg':
+                _, taps = m.verify_t(list(seq[i0:i0 + f]), pos0=i0, commit=commit, want_argmax=False)
+                if taps is not None:
+                    self.draft.inject_taps(i0, taps[:f])
+            elif self.df is not None and getattr(self.df, 'kind', None) in ('mtp', 'dflash35'):
                 # the prompt tail's passes are the T-wide verify passes (T = spec_T); the MTP drafter takes the pass's
                 # h rows (its ring and the block rows i0 + 1 .. i0 + T filled from them), the DFlash 35 drafter its
                 # exported features
