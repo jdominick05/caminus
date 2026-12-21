@@ -60,8 +60,8 @@ Q35MOE_OWN = ('dec_q35m', 'dec_q35m_kvq8', 'pf_q35m', 'pf_q35m_kvq8', 'pf_gg_att
 # The XTX's objects of the own decode modules: build.sh's <name>_w4 (a 4-workgroups-per-WGP grid, VGPR cap 192 instead of
 # the XT's 144: kernels/dec_core.hip K3_PER_WGP); caminus.engine.k3.card_object loads one on a card whose grid is 4 per WGP
 # (build.sh makes them for the 30B's own modules and for dec_q35m and dec_q35m_kvq8)
-# Muse-Glimmer-1.5-30B-INT4 own decode, verify, and official DFlash-2 drafter objects.
-MUSE_GLIMMER = ('dec_muse_glimmer', 'dec_muse_glimmer_ver', 'dec_mg_dflash')
+# Muse-Glimmer-1.5-30B-INT4 own decode, verify, official DFlash-2 drafter, and batched prefill objects.
+MUSE_GLIMMER = ('dec_muse_glimmer', 'dec_muse_glimmer_ver', 'dec_mg_dflash', 'pf_muse_glimmer')
 CARD_W4 = tuple(n + '_w4' for n in Q3_OWN + Q35MOE_OWN if n.startswith('dec_q3m') or n in ('dec_q35m', 'dec_q35m_kvq8'))
 RUNTIME_SET = K3 + PREFILL + Q3_OWN + DENSE35_OWN + CARD_W4 + Q35MOE_OWN + MUSE_GLIMMER + ('samp_topk', 'smoke')
 
