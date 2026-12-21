@@ -637,11 +637,6 @@ def shutdown(srv, sess, pc, drain_s=60.0, park_s=90.0, log=print):
         except Exception as e:                   # noqa: BLE001 - shutting down: logged, the rest still runs
             say(f'caminus serve: shutdown: closing the flight recorder failed: {type(e).__name__}: {e}')
     say(f'caminus serve: stopped in {time.time() - t0:.2f} s')
-    for stream in (sys.stdout, sys.stderr):
-        try:
-            stream.flush()
-        except OSError:
-            pass
     return res
 
 

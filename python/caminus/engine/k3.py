@@ -1878,6 +1878,7 @@ class Engine:
             s8 = D_branch // 8
             base = (s8 // tpb) * 8
             rem = s8 % tpb
+            assert tpb < 32768 and rem < 65536, f'bit_mv3 balanced: tpb={tpb} rem={rem} overflow c_int pad2'
             self.segs.append(Seg(OP_BIT_MV3, 3 * tpb, dep, base,
                                  None, None, None, None, None, 0.0, N_tot, K, 1, 1, -1, D_branch, (tpb << 16) | rem, 0, desc.data_ptr()))
         else:

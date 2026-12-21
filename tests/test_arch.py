@@ -47,8 +47,8 @@ def main():
     from caminus import arch, config, models
 
     # ---- the registry's entries
-    check(sorted(arch.ARCHS) == ['qwen35', 'qwen35-own', 'qwen35-own-tp', 'qwen35moe', 'qwen35moe-own', 'qwen3moe', 'qwen3moe-tp', 'qwen3next', 'qwen4exp'],
-          f'archs: the served entries, the dense own line\'s, the qwen35moe own path\'s and Qwen3-30B-A3B\'s two-card forms ({sorted(arch.ARCHS)})')
+    check(sorted(arch.ARCHS) == ['hgrn_bit', 'qwen35', 'qwen35-own', 'qwen35-own-tp', 'qwen35moe', 'qwen35moe-own', 'qwen3moe', 'qwen3moe-tp', 'qwen3next', 'qwen4exp'],
+          f'archs: the served entries, the dense own line\'s, the qwen35moe own path\'s, Qwen3-30B-A3B\'s two-card forms and hgrn_bit ({sorted(arch.ARCHS)})')
     check(arch.ARCHS['qwen35-own'].variant(2) is arch.ARCHS['qwen35-own-tp'] and arch.ARCHS['qwen35-own'].variant(1) is arch.ARCHS['qwen35-own']
           and arch.ARCHS['qwen35-own'].variant(None) is arch.ARCHS['qwen35-own']
           and arch.TWO_CARD == {'qwen35-own': 'qwen35-own-tp', 'qwen3moe': 'qwen3moe-tp'},
@@ -84,7 +84,8 @@ def main():
     check(shape == {'qwen4exp': ('coder', 2, 4, 'dflash'), 'qwen35moe': ('one-card', 1, 1, None), 'qwen35': ('one-card', 1, 1, None),
                     'qwen3moe': ('one-card', 1, 1, None), 'qwen35-own': ('one-card', 1, 1, 'mtp'), 'qwen35moe-own': ('one-card', 1, 1, 'off'),
                     'qwen3next': ('tp', 2, 1, None),
-                    'qwen35-own-tp': ('tp', 2, 1, 'mtp'), 'qwen3moe-tp': ('tp', 2, 1, None)},
+                    'qwen35-own-tp': ('tp', 2, 1, 'mtp'), 'qwen3moe-tp': ('tp', 2, 1, None),
+                    'hgrn_bit': ('one-card', 1, 1, None)},
           f'archs: kind, cards, T, drafter ({shape})')
     check(arch.ARCHS['qwen35-own'].tokenizer == 'own' and arch.ARCHS['qwen35'].tokenizer == 'hf',
           'archs: the own-code qwen35 entry takes the own tokenizer, AREX-2\'s entry keeps its own')
@@ -188,10 +189,11 @@ def main():
           and all(v.format(arch='a')[2:] in arch.ROPE_KEYS for n, v in vars(gguf.Keys.Rope).items() if n.startswith('SCALING_')),
           'rope keys: meta keeps every rope.scaling.* key the vendored gguf-py names')
     yarn = {'rope.scaling.type': 'yarn', 'rope.scaling.factor': 4.0, 'rope.scaling.original_context_length': 32768}
+    hf_only = {'hgrn_bit'}   # HuggingFace safetensors directory entry (never reads a GGUF header)
     by_header = {'qwen4exp': 'qwen4exp', 'qwen35moe': 'qwen35moe', 'qwen35': 'qwen35', 'qwen3moe': 'qwen3moe',
                  'qwen35-own': 'qwen35', 'qwen35moe-own': 'qwen35moe', 'qwen3next': 'qwen3next', 'qwen35-own-tp': 'qwen35',
                  'qwen3moe-tp': 'qwen3moe'}
-    check(sorted(by_header) == sorted(arch.ARCHS), 'rope keys: every entry has a header architecture below')
+    check(sorted(set(by_header) | hf_only) == sorted(arch.ARCHS), 'rope keys: every entry has a header architecture or is explicitly HF-only below')
 
     def rope_file(a, kv, tag):
         p = os.path.join(S, f'rope-{tag}-{a}.gguf')
@@ -199,6 +201,10 @@ def main():
                    [('blk.0.ffn_up.weight', 32, 32)])
         return p
     for name, ent in arch.ARCHS.items():
+        if name in hf_only:
+            check(ent.rope_refusal(rope_file('qwen3moe', yarn, 'hf-skip')) is None,
+                  f'rope keys: {name} skipped (HF-only directory entry, never reads a GGUF header)')
+            continue
         h = by_header[name]
         why = ent.rope_refusal(rope_file(h, yarn, 'yarn'))
         plain = ent.rope_refusal(rope_file(h, {}, 'none'))
@@ -269,9 +275,9 @@ def main():
           and (F['qwen35-own'].native_ctx, F['qwen35-own'].card_factors, F['qwen35-own'].shipped) == (262144, (2.0, 4.0), None)
           and (F['qwen4exp'].native_ctx, F['qwen4exp'].card_kind, F['qwen4exp'].shipped, F['qwen4exp'].shipped_factor)
           == (262144, 'yarn', 'ntk', arch.LONG_NTK)
-          and all(F[n] is None for n in ('qwen35moe', 'qwen35', 'qwen3next')),
+          and all(F[n] is None for n in ('qwen35moe', 'qwen35', 'qwen3next', 'hgrn_bit')),
           'rope facts: Qwen3-30B-A3B native 32,768 (YaRN x2 / x4 on its card; x4 shipped as the opt-in long-context mode), the dense 27B line 262,144, the Coder '
-          'ships NTK x4 where its card names YaRN x4; the paused entries have none')
+          'ships NTK x4 where its card names YaRN x4; the paused and HF-only entries have none')
 
     # ---- caminus serve's options: --model-alias '' = the model's own id
     from caminus.serve import cli
@@ -295,7 +301,8 @@ def main():
           and q8s == {'qwen4exp': (('f16',), 'q8_0'), 'qwen35moe': (('f16',), 'q8_0'), 'qwen35': (('f16',), 'q8_0'),
                       'qwen3moe': (('f16', 'q8'), None), 'qwen35-own': (('f16',), None), 'qwen35moe-own': (('f16', 'q8'), None),
                       'qwen3next': (('f16',), 'q8_0'),
-                      'qwen35-own-tp': (('f16',), None), 'qwen3moe-tp': (('f16', 'q8'), None)}
+                      'qwen35-own-tp': (('f16',), None), 'qwen3moe-tp': (('f16', 'q8'), None),
+                      'hgrn_bit': (('f16',), 'recurrent')}
           and q8_default('flashnext_tp.py', 'FlashNextTP') is True and q8_default('qwen35_one.py', 'Qwen35One') is True
           and q8_default('qwen3next_tp.py', 'Qwen3NextTP') is True
           and q8_default('q3moe_one.py', 'Q3MoEOne') is False and q8_default('q3moe_tp.py', 'Q3MoETP') is False
@@ -384,7 +391,8 @@ def main():
         names = {n: x.engine_class().__name__ for n, x in arch.ARCHS.items()}
         check(names == {'qwen4exp': 'FlashNextTP', 'qwen35moe': 'Qwen35One', 'qwen35': 'Qwen35One', 'qwen3moe': 'Q3MoEOne', 'qwen35-own': 'Dense35Own',
                         'qwen35moe-own': 'Moe35Own',
-                        'qwen3next': 'Qwen3NextTP', 'qwen35-own-tp': 'Dense35TP', 'qwen3moe-tp': 'Q3MoETP'},
+                        'qwen3next': 'Qwen3NextTP', 'qwen35-own-tp': 'Dense35TP', 'qwen3moe-tp': 'Q3MoETP',
+                        'hgrn_bit': 'HGRNBitEngine'},
               f'engine_class: every entry\'s engine imports ({names})')
         # the pass methods K3Session calls on every engine (the device sampler's launch / finish pair among them: Swift's
         # engine served greedy requests without them and failed its first sampled one on the card)

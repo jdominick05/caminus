@@ -16,7 +16,7 @@ PARENT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file_
 
 
 def under_guard():
-    return sys.platform == 'win32' or bool(os.environ.get('CAMINUS_GUARD'))
+    return bool(os.environ.get('CAMINUS_GUARD'))
 
 
 def command(name, argv, log, secs):

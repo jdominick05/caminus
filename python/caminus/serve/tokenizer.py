@@ -355,14 +355,15 @@ class HFTokenizer:
 
         def resolve_id(id_key, tok_key):
             i = _tok_id(tok_cfg.get(id_key))
-            if i is not None:
+            if i is not None and 0 <= i < n_vocab:
                 return i
             s = _tok_str(tok_cfg.get(tok_key))
             if s is not None:
                 i = tk.token_to_id(s)
-                if i is not None and i >= 0:
+                if i is not None and 0 <= i < n_vocab:
                     return int(i)
-            return _tok_id(model_cfg.get(id_key))
+            i = _tok_id(model_cfg.get(id_key))
+            return i if (i is not None and 0 <= i < n_vocab) else None
 
         bos_id = resolve_id('bos_token_id', 'bos_token')
         eos_id = resolve_id('eos_token_id', 'eos_token')
