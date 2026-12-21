@@ -1,4 +1,4 @@
-# Build gfx1100 code objects (smoke, samp_topk, dec_hgrn_bit, dec_muse_glimmer{,_ver}) on Windows using ROCm 7.2 clang++.
+# Build gfx1100 code objects (smoke, samp_topk, dec_hgrn_bit, dec_muse_glimmer{,_ver}, dec_mg_dflash) on Windows using ROCm 7.2 clang++.
 param(
     [string]$RocmPath = "C:\Program Files\AMD\ROCm\7.2",
     [string]$Arch = "gfx1100"
@@ -56,9 +56,10 @@ Build-Hsaco -Name "samp_topk" -Source "samp_topk.hip" -Std "c++20"
 Build-Hsaco -Name "dec_hgrn_bit" -Source "dec_hgrn_bit.hip" -Std "c++17" -ExtraArgs @("-mllvm", "-amdgpu-sched-strategy=max-ilp")
 Build-Hsaco -Name "dec_muse_glimmer" -Source "dec_muse_glimmer.hip" -Std "c++17" -ExtraArgs @("-mllvm", "-amdgpu-sched-strategy=max-ilp")
 Build-Hsaco -Name "dec_muse_glimmer_ver" -Source "dec_muse_glimmer.hip" -Std "c++17" -ExtraArgs @("-DK3_MG_VER", "-mllvm", "-amdgpu-sched-strategy=max-ilp")
+Build-Hsaco -Name "dec_mg_dflash" -Source "dec_mg_dflash.hip" -Std "c++17" -ExtraArgs @("-mllvm", "-amdgpu-sched-strategy=max-ilp")
 
 # Inspect AMDGPU metadata notes for persistent K3 decode modules and enforce register / scratch budgets on k3_run.
-foreach ($decName in @("dec_hgrn_bit", "dec_muse_glimmer", "dec_muse_glimmer_ver")) {
+foreach ($decName in @("dec_hgrn_bit", "dec_muse_glimmer", "dec_muse_glimmer_ver", "dec_mg_dflash")) {
     $decPath = Join-Path $BuildDir "$decName.hsaco"
     Write-Host "`nInspecting $decPath via llvm-readobj --notes..."
     $notes = & $ReadObj --notes $decPath

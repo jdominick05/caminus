@@ -498,6 +498,26 @@ MG_KV_ROW_BYTES = 320     # = sizeof(MgKvFq4Row) in kernels/quant_fq4.h
 MG_MAX_VER_T = 16         # = MG_MAX_VER_T in kernels/quant_fq4.h
 _CAPS_MG = frozenset({('MG', n) for n in MG_OP_NAMES.values()})
 MODULE_CAPS.update({m: _CAPS_MG for m in MG_MODULES})
+
+# Muse-Glimmer-1.5-30B-INT4 official DFlash-2 speculative drafter ops (kernels/ops_mg_dflash.h, kernels/dec_mg_dflash.hip):
+# ops 90..97 (disjoint from dec_core 0..57, HGRNBit 60..71, and target-only 81..87) + shared OP_MG_EMB (80) & OP_MG_FQ4_MV16 (88).
+OP_MGDF_RMS_NORM, OP_MGDF_BF16_MV, OP_MGDF_CONV, OP_MGDF_QK_ROPE_RING = 90, 91, 92, 93
+OP_MGDF_ATTN_RING, OP_MGDF_SWIGLU_BF16, OP_MGDF_TOPK, OP_MGDF_SELECT = 94, 95, 96, 97
+MGDF_OP_NAMES = {
+    OP_MGDF_RMS_NORM: 'RMS_NORM', OP_MGDF_BF16_MV: 'BF16_MV', OP_MGDF_CONV: 'CONV',
+    OP_MGDF_QK_ROPE_RING: 'QK_ROPE_RING', OP_MGDF_ATTN_RING: 'ATTN_RING',
+    OP_MGDF_SWIGLU_BF16: 'SWIGLU_BF16', OP_MGDF_TOPK: 'TOPK', OP_MGDF_SELECT: 'SELECT',
+}
+MGDF_OPS = frozenset(MGDF_OP_NAMES) | {OP_NOP, OP_MG_EMB, OP_MG_FQ4_MV16}
+MGDF_MODULES = ('dec_mg_dflash', 'dec_mg_dflash_trace')
+MGDF_CHUNK = 4096         # = MGDF_CHUNK in kernels/ops_mg_dflash.h
+MGDF_MERGE_MAX = 1024     # = MGDF_LDS_INTS // 2 in kernels/ops_mg_dflash.h
+MGDF_MAX_K = 15           # block_size = 16 -> up to 15 drafted tokens
+MGDF_MAX_KC = 16          # selector_top_k <= 16
+MGDF_MAX_RANK = 1536      # MGDF_LDS_INTS - 512
+_CAPS_MGDF = frozenset({('MG', 'EMB'), ('MG', 'FQ4_MV16')} | {('MGDF', n) for n in MGDF_OP_NAMES.values()})
+MODULE_CAPS.update({m: _CAPS_MGDF for m in MGDF_MODULES})
+
 # whitelisted pairs whose device code is not built yet: tapes using them build, runs refuse (an unknown op is a nop on the
 # device). Empty since S2 (OP_BF16_MV)
 PENDING = {}
@@ -529,6 +549,7 @@ def seg_kind(sg):
     if sg.op in ATTN_SPLIT_OPS: return ('ATTN', ATTN_SPLIT_OPS[sg.op])
     if sg.op in HGRN_BIT_OP_NAMES: return ('HGRN_BIT', HGRN_BIT_OP_NAMES[sg.op])
     if sg.op in MG_OP_NAMES: return ('MG', MG_OP_NAMES[sg.op])
+    if sg.op in MGDF_OP_NAMES: return ('MGDF', MGDF_OP_NAMES[sg.op])
     return None
 
 
@@ -2215,6 +2236,165 @@ class Engine:
                              int(ffn), int(ffn), 1, 0, team, 0, 0, 0, meta_out.data_ptr()))
         return len(self.segs) - 1
 
+    # ---- Muse-Glimmer-1.5-30B-INT4 official DFlash-2 drafter ops (kernels/ops_mg_dflash.h, dec_mg_dflash) ----
+    def mgdf_rms_norm(self, x, w, D, eps=1e-5, out_f32=None, out_bf16=None, dep=-1, team=-1):
+        """OP_MGDF_RMS_NORM: Standard Qwen3 RMSNorm (* w, NOT 1+w, eps=1e-5) -> optional fp32 and/or bf16."""
+        if out_f32 is None and out_bf16 is None:
+            raise ValueError('mgdf_rms_norm: at least one of out_f32 or out_bf16 must be provided')
+        assert x.dtype == torch.float32 and x.numel() >= self.T * D and w.dtype == torch.float32 and w.numel() == D
+        if out_f32 is not None:
+            assert out_f32.dtype == torch.float32 and out_f32.numel() >= self.T * D
+        if out_bf16 is not None:
+            assert out_bf16.dtype == torch.bfloat16 and out_bf16.numel() >= self.T * D and out_bf16.data_ptr() % 16 == 0
+        self.keep += [x, w] + ([out_f32] if out_f32 is not None else []) + ([out_bf16] if out_bf16 is not None else [])
+        self.segs.append(Seg(OP_MGDF_RMS_NORM, self.T, dep, 1, w.data_ptr(),
+                             None if out_bf16 is None else out_bf16.data_ptr(),
+                             x.data_ptr(), None, None if out_f32 is None else out_f32.data_ptr(),
+                             float(eps), int(D), int(D), 1, 0, team, 0, 0))
+        return len(self.segs) - 1
+
+    def mgdf_bf16_mv(self, w_bf16, x, out, N, K, rows_per_task=16, dep=-1, team=-1):
+        """OP_MGDF_BF16_MV: unquantized BF16 weight [N, K] x fp32 act [T, K] -> fp32 [T, N] (T = 1..16)."""
+        if K % 2 != 0 or N < 1 or rows_per_task < 1:
+            raise ValueError(f'mgdf_bf16_mv: invalid shape N={N}, K={K}, rows_per_task={rows_per_task}')
+        assert w_bf16.dtype in (torch.bfloat16, torch.uint16, torch.int16) and w_bf16.numel() == N * K and w_bf16.data_ptr() % 4 == 0
+        assert x.dtype == torch.float32 and x.numel() >= self.T * K
+        assert out.dtype == torch.float32 and out.numel() >= self.T * N
+        self.keep += [w_bf16, x, out]
+        self.segs.append(Seg(OP_MGDF_BF16_MV, (int(N) + int(rows_per_task) - 1) // int(rows_per_task), dep,
+                             int(rows_per_task), w_bf16.data_ptr(), None, x.data_ptr(), None, out.data_ptr(),
+                             0.0, int(N), int(K), 1, 0, team, 0, 0))
+        return len(self.segs) - 1
+
+    def mgdf_conv(self, h, dyn, base, out, C, side, ks, gs, res=None, out_bf16=None, dep=-1, rpt=1024, team=-1):
+        """OP_MGDF_CONV: DFlash-2 dynamic depthwise short conv over h [T, C] (+ optional residual & BF16 copy)."""
+        if C % gs != 0 or rpt % 256 != 0:
+            raise ValueError(f'mgdf_conv: C={C} must be divisible by gs={gs} and rpt={rpt} by 256')
+        assert h.dtype == torch.float32 and h.numel() == self.T * C and out.dtype == torch.float32 and out.numel() == self.T * C
+        assert dyn.dtype == torch.float32 and dyn.numel() == self.T * 2 * ks * (C // gs)
+        assert base.dtype == torch.float32 and base.numel() == 2 * ks * C
+        if res is not None:
+            assert res.dtype == torch.float32 and res.numel() == self.T * C
+        if out_bf16 is not None:
+            assert out_bf16.dtype == torch.bfloat16 and out_bf16.numel() == self.T * C and out_bf16.data_ptr() % 16 == 0
+        self.keep += [h, dyn, base, out] + ([res] if res is not None else []) + ([out_bf16] if out_bf16 is not None else [])
+        self.segs.append(Seg(OP_MGDF_CONV, (self.T * C + rpt - 1) // rpt, dep, int(rpt),
+                             base.data_ptr(), dyn.data_ptr(), h.data_ptr(),
+                             None if out_bf16 is None else out_bf16.data_ptr(), out.data_ptr(),
+                             0.0, int(self.T * C), int(C), 1, int(ks), team, int(side), int(gs),
+                             0, None if res is None else res.data_ptr()))
+        return len(self.segs) - 1
+
+    def mgdf_qk_rope_ring(self, qkv, k_norm, rope_inv_freq, pos, ring, nh, nkv, hd, qkv_stride,
+                          ring_mask=4095, q_norm=None, eps=1e-5, dep=-1, team=-1):
+        """OP_MGDF_QK_ROPE_RING: Standard Q/K RMSNorm (* q_norm / * k_norm) + HF rotate_half RoPE + BF16 ring append."""
+        if hd != 128 or (nh > 0 and nh % nkv != 0):
+            raise ValueError(f'mgdf_qk_rope_ring: requires hd=128 and nh % nkv == 0 (nh={nh}, nkv={nkv}, hd={hd})')
+        if (ring_mask + 1) & ring_mask != 0:
+            raise ValueError(f'mgdf_qk_rope_ring: ring_mask={ring_mask} must be power-of-two minus 1')
+        if nh > 0 and (q_norm is None or q_norm.numel() != hd):
+            raise ValueError('mgdf_qk_rope_ring: nh > 0 requires q_norm[128]')
+        assert k_norm.dtype == torch.float32 and k_norm.numel() == hd
+        assert rope_inv_freq.dtype == torch.float32 and rope_inv_freq.numel() >= hd // 2
+        assert pos.dtype == torch.int32 and pos.numel() >= 1
+        assert ring.dtype in (torch.bfloat16, torch.uint16, torch.int16) and ring.numel() == (ring_mask + 1) * 2 * nkv * hd
+        self.keep += [qkv, k_norm, rope_inv_freq, pos, ring] + ([q_norm] if q_norm is not None else [])
+        self.segs.append(Seg(OP_MGDF_QK_ROPE_RING, self.T, dep, 1,
+                             None if q_norm is None else q_norm.data_ptr(), k_norm.data_ptr(),
+                             qkv.data_ptr(), pos.data_ptr(), ring.data_ptr(), float(eps),
+                             int(nh), int(hd), int(qkv_stride), 0, team, int(nkv), int(ring_mask),
+                             0, rope_inv_freq.data_ptr()))
+        return len(self.segs) - 1
+
+    def mgdf_attn_ring(self, qkv, ring, pos, nh, nkv, hd, qkv_stride, window=2048, ring_mask=4095,
+                       scale=None, out_f32=None, out_bf16=None, dep=-1, team=-1):
+        """OP_MGDF_ATTN_RING: non-causal sliding-window attention [max(0, p-W+1), pos0+T-1] over BF16 ring."""
+        if hd != 128 or nh % nkv != 0:
+            raise ValueError(f'mgdf_attn_ring: requires hd=128 and nh % nkv == 0')
+        if (ring_mask + 1) & ring_mask != 0 or (ring_mask + 1) < int(window) + self.T:
+            raise ValueError(f'mgdf_attn_ring: ring {ring_mask + 1} must be power-of-two >= window({window}) + T({self.T})')
+        if out_f32 is None and out_bf16 is None:
+            raise ValueError('mgdf_attn_ring: at least one of out_f32 or out_bf16 must be provided')
+        if scale is None:
+            scale = 1.0 / (float(hd) ** 0.5)
+        assert ring.dtype in (torch.bfloat16, torch.uint16, torch.int16) and ring.numel() == (ring_mask + 1) * 2 * nkv * hd
+        if out_f32 is not None:
+            assert out_f32.dtype == torch.float32 and out_f32.numel() >= self.T * nh * hd
+        if out_bf16 is not None:
+            assert out_bf16.dtype == torch.bfloat16 and out_bf16.numel() >= self.T * nh * hd and out_bf16.data_ptr() % 16 == 0
+        self.keep += [qkv, ring, pos] + ([out_f32] if out_f32 is not None else []) + ([out_bf16] if out_bf16 is not None else [])
+        self.segs.append(Seg(OP_MGDF_ATTN_RING, self.T * int(nh), dep, 1,
+                             ring.data_ptr(), None if out_bf16 is None else out_bf16.data_ptr(),
+                             qkv.data_ptr(), pos.data_ptr(), None if out_f32 is None else out_f32.data_ptr(),
+                             float(scale), int(nh), int(hd), int(qkv_stride), int(ring_mask), team,
+                             int(nkv), int(window)))
+        return len(self.segs) - 1
+
+    def mgdf_swiglu_bf16(self, gu_out, out_bf16, ffn, rows_per_task=1024, dep=-1, team=-1):
+        """OP_MGDF_SWIGLU_BF16: to_bf16(silu(gate) * up) from fused [T, 2*ffn] fp32."""
+        if ffn < 1 or rows_per_task < 256:
+            raise ValueError(f'mgdf_swiglu_bf16: invalid ffn={ffn}, rows_per_task={rows_per_task}')
+        N = self.T * int(ffn)
+        assert gu_out.dtype == torch.float32 and gu_out.numel() >= 2 * N
+        assert out_bf16.dtype == torch.bfloat16 and out_bf16.numel() >= N and out_bf16.data_ptr() % 16 == 0
+        self.keep += [gu_out, out_bf16]
+        self.segs.append(Seg(OP_MGDF_SWIGLU_BF16, (N + int(rows_per_task) - 1) // int(rows_per_task), dep,
+                             int(rows_per_task), None, None, gu_out.data_ptr(), None, out_bf16.data_ptr(),
+                             0.0, int(N), int(ffn), 1, 0, team, 0, 0))
+        return len(self.segs) - 1
+
+    def mgdf_topk_scan(self, logits, row_len, col0, ncols, row0, out, K, dep=-1, team=-1):
+        """OP_MGDF_TOPK work 0: top K of columns [col0, col0+ncols) of rows row0..T-1 of logits [T, row_len]."""
+        nch = (int(ncols) + MGDF_CHUNK - 1) // MGDF_CHUNK
+        nr = self.T - int(row0)
+        if not 1 <= int(K) <= MGDF_MAX_KC or int(ncols) < int(K):
+            raise ValueError(f'mgdf_topk_scan: need 1 <= K({K}) <= {MGDF_MAX_KC} and ncols({ncols}) >= K')
+        if nch * int(K) > MGDF_MERGE_MAX:
+            raise ValueError(f'mgdf_topk_scan: nch*K={nch * int(K)} > MGDF_MERGE_MAX={MGDF_MERGE_MAX}')
+        if int(col0) < 0 or int(col0) + int(ncols) > int(row_len) or int(row_len) >= (1 << 24):
+            raise ValueError(f'mgdf_topk_scan: col span [{col0}, {col0 + ncols}) outside row_len={row_len} (< 2^24)')
+        assert logits.dtype == torch.float32 and out.dtype == torch.int32 and out.numel() >= nr * nch * int(K) * 2
+        self.keep += [logits, out]
+        self.segs.append(Seg(OP_MGDF_TOPK, nr * nch, dep, 1, None, None,
+                             logits.data_ptr() + int(col0) * 4, None, out.data_ptr(),
+                             0.0, int(ncols), int(K), int(row_len), 0, team, int(nch), int(row0),
+                             0, int(col0)))
+        return len(self.segs) - 1, nch
+
+    def mgdf_topk_merge(self, pairs, nrows, n, out, K, dep=-1, parts=4, team=-1):
+        """OP_MGDF_TOPK work 1: merge n (key, id) int pairs per row -> top K (val, float(id)) float pairs."""
+        if not 1 <= int(n) <= MGDF_MERGE_MAX or not 1 <= int(K) <= MGDF_MAX_KC or int(parts) < 1:
+            raise ValueError(f'mgdf_topk_merge: n={n} (<= {MGDF_MERGE_MAX}), K={K}, parts={parts}')
+        assert pairs.dtype == torch.int32 and pairs.numel() >= int(nrows) * int(n) * 2
+        assert out.dtype == torch.float32 and out.numel() >= int(nrows) * int(K) * 2
+        self.keep += [pairs, out]
+        self.segs.append(Seg(OP_MGDF_TOPK, int(nrows) * int(parts), dep, 1, None, None,
+                             pairs.data_ptr(), None, out.data_ptr(),
+                             0.0, int(n), int(K), 1, 1, team, int(parts), 0))
+        return len(self.segs) - 1
+
+    def mgdf_select(self, cand, halves, sel_prev, sel_next, gate, anchor, out, rank, kc, vocab, dep=-1, team=-1):
+        """OP_MGDF_SELECT: merge H candidate halves + BF16 predecessor/successor codebook walk for k = T-1 <= 15."""
+        k = self.T - 1
+        if not 1 <= k <= MGDF_MAX_K or not 1 <= int(kc) <= MGDF_MAX_KC or not 1 <= int(halves) <= 3:
+            raise ValueError(f'mgdf_select: k={k} (1..{MGDF_MAX_K}), kc={kc} (1..{MGDF_MAX_KC}), halves={halves} (1..3)')
+        if not 1 <= int(rank) <= MGDF_MAX_RANK or not 0 < int(vocab) < (1 << 24):
+            raise ValueError(f'mgdf_select: rank={rank} (1..{MGDF_MAX_RANK}), vocab={vocab} (< 2^24)')
+        if 2 * k * int(kc) + int(kc) + 1 > 512 or 512 + 2 * k * int(halves) * int(kc) > 2048:
+            raise ValueError(f'mgdf_select: LDS overflow for k={k}, halves={halves}, kc={kc}')
+        assert cand.dtype == torch.float32 and cand.numel() >= int(halves) * k * int(kc) * 2
+        assert gate.dtype == torch.float32 and gate.numel() >= self.T * int(rank)
+        assert anchor.dtype == torch.int32 and anchor.numel() >= 1
+        assert out.dtype == torch.int32 and out.numel() >= k + 3 * k * int(kc)
+        assert sel_prev.dtype in (torch.bfloat16, torch.uint16, torch.int16) and sel_prev.numel() == int(vocab) * int(rank)
+        assert sel_next.dtype in (torch.bfloat16, torch.uint16, torch.int16) and sel_next.numel() == int(vocab) * int(rank)
+        self.keep += [cand, sel_prev, sel_next, gate, anchor, out]
+        self.segs.append(Seg(OP_MGDF_SELECT, 1, dep, 1, sel_prev.data_ptr(), sel_next.data_ptr(),
+                             cand.data_ptr(), anchor.data_ptr(), out.data_ptr(), 0.0,
+                             int(k), int(rank), int(vocab), 0, team, int(halves), int(kc),
+                             0, gate.data_ptr()))
+        return len(self.segs) - 1
+
     def inventory(self):
         """{(op, format): segment count} of the formatted segments"""
         inv = {}
@@ -2280,6 +2460,12 @@ class Engine:
             for i, sg in enumerate(self.segs):
                 if sg.op not in MG_OPS:
                     raise ValueError(f'k3: module {self.module} has no op {sg.op} (segment {i}): runs only {sorted(MG_OPS)}')
+        if self.module in MGDF_MODULES:
+            if not 1 <= self.T <= MG_MAX_VER_T:
+                raise ValueError(f'k3: module {self.module} requires 1 <= T <= {MG_MAX_VER_T} (got T={self.T})')
+            for i, sg in enumerate(self.segs):
+                if sg.op not in MGDF_OPS:
+                    raise ValueError(f'k3: module {self.module} has no op {sg.op} (segment {i}): runs only {sorted(MGDF_OPS)}')
         if self.module in Q35_MODULES + Q35MOE_MODULES:   # (as the lean qwen3moe module: an op outside its dispatch would run as a no-op)
             for i, sg in enumerate(self.segs):
                 ops = Q35MOE_OPS if self.module in Q35MOE_MODULES else Q35TM_OPS if self.module in Q35TM_MODULES else Q35M_OPS if self.module in Q35M_MODULES else Q35DF_OPS if self.module in Q35DF_ALL else Q35S_OPS

@@ -83,6 +83,7 @@ SUITES = [
     ('layout_kv_rows', ['tests/cache/test_layout_kv_rows.py', '--scratch', '{scratch}'], {'torch', 'linux'}),
     ('dflash_ring_fuzz', ['tests/decode/test_dflash_ring_fuzz.py'], {'torch'}),
     ('muse_glimmer', ['tests/engine/test_muse_glimmer.py', '--cpu'], {'torch'}),
+    ('muse_glimmer_dflash', ['tests/engine/test_muse_glimmer_dflash.py', '--cpu'], {'torch'}),
     ('prefill_driver', ['tests/prefill/test_prefill_driver.py'], {'torch', 'linux'}),
     ('prefill_feed', ['tests/prefill/test_prefill_feed.py', '{coder}', '--cpu'], {'torch', 'coder'}),
     ('prefill_safety', ['tests/prefill/test_prefill_safety.py', '{coder}', 'cpu'], {'torch', 'coder'}),
