@@ -78,13 +78,37 @@ jobs:
           python -I tools/release/verify_release.py dist --tag "$TAG" --no-kernels
           python -m twine check --strict dist/caminus-*.whl dist/caminus-*.tar.gz
 
-      - name: Install-and-help smoke test in fresh venv
+      - name: Install, help, and kernel-refusal smoke test in fresh venv
         run: |
           python -m venv "$RUNNER_TEMP/release-smoke"
-          "$RUNNER_TEMP/release-smoke/bin/python" -m pip install --no-deps dist/caminus-*.whl
-          "$RUNNER_TEMP/release-smoke/bin/python" -I -m caminus --help
-          "$RUNNER_TEMP/release-smoke/bin/python" -I -m caminus serve --help > /dev/null
-          "$RUNNER_TEMP/release-smoke/bin/python" -I -m caminus version
+          vpy="$RUNNER_TEMP/release-smoke/bin/python"
+          "$vpy" -m pip install --no-deps dist/caminus-*.whl
+          "$vpy" -I -m caminus --help
+          "$vpy" -I -m caminus serve --help > /dev/null
+          "$vpy" -I -m caminus version
+          "$vpy" -I - <<'PY'
+          import subprocess, sys
+          vpy = sys.executable
+          def expect_refused(argv, rocm_stub=False):
+              if rocm_stub:
+                  code = ('import sys, types; t = types.ModuleType("torch"); '
+                          't.__version__ = "2.14.1+rocm7.2"; '
+                          't.version = types.SimpleNamespace(hip="7.2", cuda=None); '
+                          'sys.modules["torch"] = t; '
+                          'from caminus.__main__ import main; sys.exit(main(sys.argv[1:]))')
+                  cmd = [vpy, '-I', '-c', code, *argv]
+              else:
+                  cmd = [vpy, '-I', '-m', 'caminus', *argv]
+              r = subprocess.run(cmd, capture_output=True, text=True)
+              assert r.returncode == 2, (argv, r.returncode, r.stdout, r.stderr)
+              assert 'code object' in r.stderr and 'CAMINUS_KERNEL_DIR' in r.stderr, (argv, r.stderr)
+              assert 'Traceback' not in r.stdout + r.stderr, (argv, r.stdout, r.stderr)
+          expect_refused(['start', 'thinkingcap'])
+          expect_refused(['doctor', '--gpu'])
+          expect_refused(['serve', '--model', 'missing.gguf'], rocm_stub=True)
+          expect_refused(['replay', 'missing-bundle'], rocm_stub=True)
+          print('PASS release wheel GPU entry-point kernel refusals')
+          PY
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

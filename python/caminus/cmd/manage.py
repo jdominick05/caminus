@@ -29,6 +29,7 @@ import shlex
 import shutil
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import time
@@ -564,8 +565,9 @@ def card_fit(m, entry, ctx=None, kv=None, long_context=False):
 
 
 # pair_fits's "can't run here": the model file missing (OSError), no torch (ImportError), a header it can't read or a
-# refused form or mode (ValueError, the own reader's GGUFError; KeyError, a header without the keys the registry reads)
-CANT_RUN_HERE = (OSError, ImportError, ValueError, KeyError)
+# refused form or mode (ValueError, the own reader's GGUFError; KeyError, a header without the keys the registry reads;
+# TypeError / IndexError / struct.error, corrupt or truncated header fields)
+CANT_RUN_HERE = (OSError, ImportError, ValueError, KeyError, TypeError, IndexError, struct.error)
 
 
 def pair_fits(m, entry, ctx=None, cards=None, kv=None, long_context=False):

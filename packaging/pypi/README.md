@@ -14,9 +14,16 @@ library for native Linux and Windows ROCm.
 
 You need Python 3.12, PyTorch's ROCm build, and at least one AMD RDNA3 (`gfx1100`) GPU (RX 7900 XTX or XT tested).
 
+The PyPI wheel is **pure Python (`py3-none-any`)** and does not bundle prebuilt `gfx1100` `.hsaco` code objects. Build
+the code objects from a source checkout (`./build.sh`) and point `CAMINUS_KERNEL_DIR` (or `kernel_dir` in
+`~/.config/caminus/config.toml`) at `<checkout>/build` before running GPU commands (`serve`, `start`, `replay`,
+`doctor --gpu`); without compiled code objects those commands refuse up front with exit 2 and the build hint.
+
 ```bash
 pip install torch --index-url https://download.pytorch.org/whl/rocm7.2   # PyTorch for AMD cards (not on PyPI)
 pip install caminus
+git clone https://github.com/jdominick05/caminus.git && (cd caminus && ./build.sh)
+export CAMINUS_KERNEL_DIR="$PWD/caminus/build"
 caminus doctor
 caminus models
 caminus pull thinkingcap
@@ -24,8 +31,8 @@ caminus start thinkingcap
 ```
 
 See the [quickstart](https://github.com/jdominick05/caminus/blob/main/docs/quickstart.md) and
-[building from source](https://github.com/jdominick05/caminus/blob/main/docs/dev/building.md) to compile `gfx1100`
-`.hsaco` code objects locally.
+[building from source](https://github.com/jdominick05/caminus/blob/main/docs/dev/building.md) for toolchain details
+and editable source installs.
 
 ## Models
 

@@ -45,21 +45,35 @@
 ## Get started
 
 You need Python 3.12, PyTorch's ROCm build, and at least one AMD RDNA3 (`gfx1100`) GPU (RX 7900 XTX or RX 7900 XT
-tested). Install from PyPI or a source checkout and build your local `gfx1100` code objects
-([quickstart](docs/quickstart.md), [building from source](docs/dev/building.md)):
+tested).
+
+> [!NOTE]
+> The PyPI `caminus` wheel is a **pure-Python (`py3-none-any`) distribution** (CLI, HTTP server, engine host code,
+> training modules, and vendored GGUF reader); it does **not** bundle prebuilt `gfx1100` `.hsaco` code objects.
+> Compile the `.hsaco` code objects locally from a source checkout with `./build.sh` — GPU entry points (`serve`,
+> `start`, `restart`, `replay`, `doctor --gpu`) refuse up front with exit 2 and the build hint if no code objects are
+> present.
+
+**Recommended (source checkout + local kernel build):**
 
 ```bash
 pip install torch --index-url https://download.pytorch.org/whl/rocm7.2   # PyTorch for AMD cards (not on PyPI)
-pip install caminus
+git clone https://github.com/jdominick05/caminus.git && cd caminus
+./build.sh                                                             # compiles gfx1100 .hsaco objects into build/
+pip install --no-deps --no-build-isolation -e .
 caminus doctor
 caminus models
 caminus pull thinkingcap
 caminus start thinkingcap
 ```
 
-Or run the HTTP server directly in the foreground against any supported GGUF model:
+Or install the pure-Python wheel from PyPI and point `CAMINUS_KERNEL_DIR` (or `kernel_dir` in
+`~/.config/caminus/config.toml`) at your built `<checkout>/build` directory ([quickstart](docs/quickstart.md),
+[building from source](docs/dev/building.md)):
 
 ```bash
+pip install caminus
+export CAMINUS_KERNEL_DIR=/path/to/caminus/build
 caminus serve --model /path/to/model.gguf --port 8092
 caminus serve --help
 ```

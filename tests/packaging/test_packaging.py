@@ -293,9 +293,24 @@ def stage_kernels(S):
     try:
         d, where = K.kernel_dir()
         check('kernels: a checkout reads its own build/', (d, where) == (os.path.join(ROOT, 'build'), 'checkout'), f'{d} {where}')
-        os.environ['CAMINUS_KERNEL_DIR'] = os.path.join(S, 'kdir')
+        kdir = os.path.join(S, 'kdir')
+        os.environ['CAMINUS_KERNEL_DIR'] = kdir
         d, where = K.kernel_dir()
-        check('kernels: CAMINUS_KERNEL_DIR first', (d, where) == (os.path.join(S, 'kdir'), 'env CAMINUS_KERNEL_DIR'), f'{d} {where}')
+        check('kernels: CAMINUS_KERNEL_DIR first', (d, where) == (kdir, 'env CAMINUS_KERNEL_DIR'), f'{d} {where}')
+        msg = K.refusal('caminus serve')
+        check('kernels: refusal when kernel_dir is missing or empty', msg is not None and 'code object smoke.hsaco not found' in msg, msg)
+        os.makedirs(kdir, exist_ok=True)
+        check('kernels: refusal when kernel_dir has no .hsaco objects', K.refusal('caminus start') is not None, '')
+        open(os.path.join(kdir, 'other.hsaco'), 'wb').close()
+        check('kernels: refusal clears when a .hsaco exists; named object still checked',
+              K.refusal('caminus serve') is None and K.refusal('caminus doctor --gpu', name='smoke') is not None, '')
+        open(os.path.join(kdir, 'smoke.hsaco'), 'wb').close()
+        check('kernels: named refusal clears when smoke.hsaco exists', K.refusal('caminus doctor --gpu', name='smoke') is None, '')
+        pkg_msg = K.missing_message('smoke', K.PACKAGE_DIR, 'package')
+        extra_msg = K.missing_message('dec_q3m_trace', K.PACKAGE_DIR, 'package')
+        check('kernels: package missing_message distinguishes pure-Python wheel runtime objects from trace builds',
+              'pure-Python wheel' in pkg_msg and 'CAMINUS_KERNEL_DIR' in pkg_msg
+              and 'not part of the installed runtime set' in extra_msg, f'{pkg_msg} | {extra_msg}')
     finally:
         if keep is None: os.environ.pop('CAMINUS_KERNEL_DIR', None)
         else: os.environ['CAMINUS_KERNEL_DIR'] = keep

@@ -13,24 +13,30 @@ Anthropic-compatible HTTP API. It takes a few minutes plus the model download (1
 - On Linux: your user in the `render` and `video` groups (`sudo usermod -aG render,video $USER`, then log out and back
   in).
 
-## 1. Install Caminus
+## 1. Install Caminus and build `gfx1100` code objects
 
-Install PyTorch's ROCm build first (PyPI's default `torch` wheel is CUDA-only), then install Caminus:
+Install PyTorch's ROCm build first (PyPI's default `torch` wheel is CUDA-only). Because PyPI releases ship as a
+pure-Python (`py3-none-any`) wheel without prebuilt `.hsaco` objects, compile the `gfx1100` code objects locally with
+`./build.sh` ([building from source](dev/building.md)):
 
 ```bash
 python3.12 -m venv ~/caminus-venv && source ~/caminus-venv/bin/activate
 pip install torch --index-url https://download.pytorch.org/whl/rocm7.2
-pip install caminus
-```
-
-To build `gfx1100` `.hsaco` code objects locally from source (recommended for kernel work or if your release wheel does
-not bundle prebuilt code objects), see [building from source](dev/building.md):
-
-```bash
 git clone https://github.com/jdominick05/caminus.git && cd caminus
 ./build.sh
 pip install --no-deps --no-build-isolation -e .
 ```
+
+If you prefer installing the released wheel from PyPI instead of an editable checkout, point `CAMINUS_KERNEL_DIR` (or
+`kernel_dir` in `~/.config/caminus/config.toml`) at your built `<checkout>/build` directory:
+
+```bash
+pip install caminus
+export CAMINUS_KERNEL_DIR=/path/to/caminus/build
+```
+
+Without compiled code objects, GPU entry points (`caminus serve`, `start`, `restart`, `replay`, `doctor --gpu`) refuse
+up front with exit 2 and the build hint.
 
 ## 2. Check your machine and pick a model
 

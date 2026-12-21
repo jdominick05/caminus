@@ -384,6 +384,10 @@ def main(argv=None):
     ap.add_argument('--gpu', action='store_true', help='also launch the smoke kernel on each gfx1100 card (under the guard)')
     a = ap.parse_args(argv)
     if a.gpu:
+        kmsg = kernels.refusal('caminus doctor --gpu', name='smoke')
+        if kmsg:
+            print(kmsg, file=sys.stderr)
+            return 2
         from .guarded import under_guard, run_guarded
         if not under_guard():
             return run_guarded('doctor', list(argv if argv is not None else sys.argv[1:]), 300)

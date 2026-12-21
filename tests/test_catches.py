@@ -5,10 +5,12 @@ need numpy and torch (CI installs them) and are skipped without them.
 
   python -I tests/test_catches.py --scratch DIR      RESULT PASS"""
 import argparse
+import ast
 import contextlib
 import importlib.util
 import io
 import os
+import struct
 import sys
 import time
 import types
@@ -99,7 +101,7 @@ from caminus import models  # noqa: E402
 from caminus.cmd import manage  # noqa: E402
 m = next(x for x in models.ALL if x.arch in _arch.TWO_CARD)
 entry = dict(path=os.path.join(S, 'missing.gguf'))
-for exc in (OSError, ImportError, ValueError, KeyError):
+for exc in (OSError, ImportError, ValueError, KeyError, TypeError, IndexError, struct.error):
     with patched(_arch, 'of', boom(exc, 'no')):
         check(manage.pair_fits(m, entry, cards=2) is None, f'manage: pair_fits is None when the registry raises {exc.__name__}')
 with patched(_arch, 'of', boom()):
@@ -147,6 +149,13 @@ serve_cli.shutdown(srv, NS(shutdown_park=lambda: 'unchanged'), pc, drain_s=1, pa
 check(any('stopping the HTTP server failed: OSError: socket' in s for s in said)
       and any('closing the cache failed: RuntimeError: spill dir' in s for s in said), 'serve cli: a failing stop and close at shutdown are logged')
 
+closed = []
+fl_close = NS(close=lambda: closed.append('flight'))
+srv2 = NS(drain=lambda s: True, worker=None, stop=boom(OSError, 'socket'), flight=fl_close)
+pc2 = NS(close=lambda: closed.append('pc'), last_park=None)
+serve_cli.shutdown(srv2, NS(shutdown_park=lambda: 'unchanged'), pc2, drain_s=1, park_s=1, log=boom(OSError, 'broken pipe'))
+check(closed == ['pc', 'flight'], 'serve cli: an OSError from shutdown logging does not skip pc.close() or flight.close()')
+
 if HAVE_TORCH:
     from caminus.serve import worker as _worker
     from caminus.errors import NonFiniteLogits
@@ -163,6 +172,14 @@ if HAVE_TORCH:
               and ('device lost' in err.getvalue()) == (reset_error is not None),
               'worker: a failed abort resets; ' + ('a failed reset is logged, the request still gets its error' if reset_error
                                                     else 'a working reset logs nothing more'))
+    sess = NS(idle_s=None, plan=boom(), abort=boom(RuntimeError, 'abort'), reset=boom(RuntimeError, 'device lost'))
+    W = _worker.EngineWorker(sess, tokenizer=None)
+    job = _worker.Job([1, 2, 3], None, 4)
+    with contextlib.redirect_stderr(FullDisk()):
+        W._run(job)
+    tag, *rest = job.events.get_nowait()
+    check(tag == 'error' and rest[0] == 'internal' and W.stats['resets'] == 1,
+          'worker: a failed abort + failed reset with unwritable stderr (OSError) still completes and notifies the job')
     calls, died = [], []
     sess = NS(idle_s=0.01, idle=lambda: (calls.append(1), boom(RuntimeError, 'spill dir gone')())[1])
     with patched(_worker.threading, 'Thread', lambda **k: NS(start=lambda: None)):
@@ -208,6 +225,61 @@ if HAVE_TORCH:
         print('SKIP k3_session: POSIX fcntl is not available on this platform')
 else:
     print('SKIP serve worker / k3_session: numpy or torch is not installed')
+
+# ---- ratchet (#485): no new undocumented silent broad catches in python/caminus/ (outside _vendor/)
+# Existing engine/prefill/decode cleanup sites kept untouched; any new silent broad catch must carry
+# `# noqa: BLE001` (or `# silent:`) and stay at or below the frozen ceiling.
+_FROZEN_SILENT_FILES = {
+    'python/caminus/decode/dflash.py',
+    'python/caminus/engine/flashnext.py',
+    'python/caminus/engine/k3.py',
+    'python/caminus/prefill/feed.py',
+    'python/caminus/prefill/graph.py',
+    'python/caminus/prefill/xchg.py',
+}
+
+
+def _is_broad(handler):
+    if handler.type is None:
+        return True
+    if isinstance(handler.type, ast.Name) and handler.type.id in ('Exception', 'BaseException'):
+        return True
+    if isinstance(handler.type, ast.Tuple):
+        return any(isinstance(e, ast.Name) and e.id in ('Exception', 'BaseException') for e in handler.type.elts)
+    return False
+
+
+def _is_silent(handler):
+    if len(handler.body) != 1:
+        return False
+    s = handler.body[0]
+    if isinstance(s, (ast.Pass, ast.Continue, ast.Break)):
+        return True
+    if isinstance(s, ast.Return):
+        return s.value is None or isinstance(s.value, (ast.Constant, ast.Dict, ast.List, ast.Tuple))
+    return False
+
+
+silent_total, silent_bad = [], []
+for d, ds, fs in os.walk(os.path.join(ROOT, 'python', 'caminus')):
+    ds[:] = [x for x in ds if x not in ('_vendor', '__pycache__')]
+    for f in sorted(fs):
+        if not f.endswith('.py'):
+            continue
+        p = os.path.join(d, f)
+        rel = os.path.relpath(p, ROOT).replace(os.sep, '/')
+        src = open(p, encoding='utf-8').read()
+        lines = src.splitlines()
+        for node in ast.walk(ast.parse(src, filename=rel)):
+            if isinstance(node, ast.ExceptHandler) and _is_broad(node) and _is_silent(node):
+                line = lines[node.lineno - 1] if 0 < node.lineno <= len(lines) else ''
+                silent_total.append(f'{rel}:{node.lineno}')
+                if 'noqa: BLE001' not in line and '# silent:' not in line and rel not in _FROZEN_SILENT_FILES:
+                    silent_bad.append(f'{rel}:{node.lineno}: {line.strip()}')
+
+check(not silent_bad and len(silent_total) <= 12,
+      f'ratchet: silent broad catches in python/caminus/ stay <= 12 ({len(silent_total)}) with zero untagged additions'
+      + (f' (unexpected: {silent_bad})' if silent_bad else ''))
 
 print('RESULT PASS' if not FAILS else f'RESULT FAIL ({len(FAILS)})')
 sys.exit(0 if not FAILS else 1)

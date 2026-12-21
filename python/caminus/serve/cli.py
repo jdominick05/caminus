@@ -30,9 +30,8 @@ title calls, run in the prompt cache's side slot and never displace it); --no-si
 
 Then (M7 ops): the hardware reader on the engine's own cards and the clock check (logged, in /caminus/status; read only).
 Idle: the live conversation is parked in the background after --idle-park-s (8 h) without a request, when it gained >= 4096
-positions since its last park. Shutdown (SIGTERM / SIGINT / systemctl --user stop caminus): stop accepting, cancel the
-running job at its next pass boundary, wait for the engine thread (--drain-s), park the live conversation when it changed
-(--park-s), release the cache (shutdown()). packaging/systemd/caminus.service runs this under tools/guard.sh."""
+positions since its last park. Shutdown (SIGTERM / SIGINT): stop accepting, cancel the running job at its next pass boundary,
+wait for the engine thread (--drain-s), park the live conversation when it changed (--park-s), release the cache (shutdown())."""
 import argparse
 import json
 import os
@@ -74,7 +73,7 @@ def load_config(path):
 
 
 # the exit code after a terminal numerical failure (non-finite logits or a refused KV encoding), distinct from the guard's
-# 99 / 98 (GPU faults, never restarted): the systemd unit (RestartForceExitStatus) and caminus start reload once on it
+# 99 / 98 (GPU faults, never restarted): caminus start reloads once on it
 EXIT_BROKEN = 75
 
 
@@ -84,7 +83,7 @@ SHOWN_DEFAULTS = {'kv': 'f16'}
 
 
 def options_json():
-    """every option caminus serve accepts, for caminus panel's options editor (and scripts): flag, dest, type (int / float /
+    """every option caminus serve accepts, for scripts and tooling: flag, dest, type (int / float /
     str / bool / ctx), the default caminus serve uses, the help text; read from the parser itself, so it never drifts"""
     out = []
     for act in parser()._actions:
@@ -412,7 +411,7 @@ def fit_report(argv):
 
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else list(argv)
-    if '--options-json' in argv:                 # (caminus panel's options editor: nothing is loaded, no GPU)
+    if '--options-json' in argv:                 # (machine-readable options list: nothing is loaded, no GPU)
         import json
         print(json.dumps(options_json()))
         return 0
@@ -428,6 +427,11 @@ def main(argv=None):
         A = recipe(opt)
     except ValueError as exc:
         print(f'caminus serve: {exc}', file=sys.stderr)
+        return 2
+    from ..device import kernels as _kernels
+    kmsg = _kernels.refusal('caminus serve')
+    if kmsg:
+        print(kmsg, file=sys.stderr)
         return 2
     # the cards, chosen before the GPU runtime starts (D-292; caminus.device.host): by PCI address, the bigger card first for a
     # two-card model; HIP_VISIBLE_DEVICES, when given, limits the choice and is rewritten into the engine's order
@@ -533,24 +537,28 @@ def main(argv=None):
 
 
 def shutdown(srv, sess, pc, drain_s=60.0, park_s=90.0, log=print):
-    """a clean shutdown (SIGTERM / SIGINT / a systemd stop), each part bounded: the HTTP server stops accepting and the
+    """a clean shutdown (SIGTERM / SIGINT), each part bounded: the HTTP server stops accepting and the
     running job is cancelled at its next pass (or prefill chunk) boundary, the engine thread exits (at most drain_s); then
     the live conversation is parked when it changed since its last park (K3Session.shutdown_park, at most park_s: a 262K
     conversation writes ~7 GiB in a few seconds; past the bound the process exits anyway and the next start reaps the
-    temp file); then the cache's spill files are dropped and its directory released (pc.close). The systemd unit's
-    TimeoutStopSec covers drain_s + park_s. Returns the park's result"""
+    temp file); then the cache's spill files are dropped and its directory released (pc.close). Returns the park's result"""
+    def say(msg):
+        try:
+            log(msg, flush=True)
+        except OSError:
+            pass                                 # (a broken stderr/stdout never skips stop/close during shutdown)
+
     t0 = time.time()
     res = None
     try:
         ok = srv.drain(drain_s)
     except Exception as e:                       # noqa: BLE001 - shutting down
         ok = False
-        log(f'caminus serve: shutdown: drain failed: {type(e).__name__}: {e}', flush=True)
+        say(f'caminus serve: shutdown: drain failed: {type(e).__name__}: {e}')
     if not ok:
-        log(f'caminus serve: shutdown: the engine thread did not stop within {drain_s:.0f} s: no park (the state is not known)', flush=True)
+        say(f'caminus serve: shutdown: the engine thread did not stop within {drain_s:.0f} s: no park (the state is not known)')
     elif getattr(getattr(srv, 'worker', None), 'broken', None):
-        log('caminus serve: shutdown: the engine is broken (terminal numerical failure): no park (its state must not reach the disk cache)',
-            flush=True)
+        say('caminus serve: shutdown: the engine is broken (terminal numerical failure): no park (its state must not reach the disk cache)')
     elif park_s > 0:
         box = {}
 
@@ -561,28 +569,31 @@ def shutdown(srv, sess, pc, drain_s=60.0, park_s=90.0, log=print):
         t = threading.Thread(target=run, name='caminus-shutdown-park', daemon=True)
         tp = time.time(); t.start(); t.join(park_s)
         if t.is_alive():
-            log(f'caminus serve: shutdown: the park did not finish within {park_s:.0f} s: exiting without it', flush=True)
+            say(f'caminus serve: shutdown: the park did not finish within {park_s:.0f} s: exiting without it')
             return None
         res = box.get('r')
         if 'e' in box:
-            log(f'caminus serve: shutdown: park failed: {type(box["e"]).__name__}: {box["e"]}', flush=True)
+            say(f'caminus serve: shutdown: park failed: {type(box["e"]).__name__}: {box["e"]}')
         else:
             lp = getattr(pc, 'last_park', None) or {}
-            log(f'caminus serve: shutdown: park {res!r} in {time.time() - tp:.2f} s'
+            say(f'caminus serve: shutdown: park {res!r} in {time.time() - tp:.2f} s'
                 + (f' ({lp.get("bytes", 0) / 2**30:.2f} GiB)' if res not in (None, 'unchanged') else '')
-                + (f'; {pc.park_error}' if res is None and getattr(pc, 'park_error', None) else ''), flush=True)
+                + (f'; {pc.park_error}' if res is None and getattr(pc, 'park_error', None) else ''))
     try:
         srv.stop()
     except Exception as e:                       # noqa: BLE001 - shutting down: logged, the rest still runs
-        log(f'caminus serve: shutdown: stopping the HTTP server failed: {type(e).__name__}: {e}', flush=True)
+        say(f'caminus serve: shutdown: stopping the HTTP server failed: {type(e).__name__}: {e}')
     try:
         pc.close()
     except Exception as e:                       # noqa: BLE001 - shutting down: logged, the rest still runs
-        log(f'caminus serve: shutdown: closing the cache failed: {type(e).__name__}: {e}', flush=True)
+        say(f'caminus serve: shutdown: closing the cache failed: {type(e).__name__}: {e}')
     fl = getattr(srv, 'flight', None)
     if fl is not None:
-        fl.close()
-    log(f'caminus serve: stopped in {time.time() - t0:.2f} s', flush=True)
+        try:
+            fl.close()
+        except Exception as e:                   # noqa: BLE001 - shutting down: logged, the rest still runs
+            say(f'caminus serve: shutdown: closing the flight recorder failed: {type(e).__name__}: {e}')
+    say(f'caminus serve: stopped in {time.time() - t0:.2f} s')
     return res
 
 

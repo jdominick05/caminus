@@ -51,13 +51,19 @@ def main(argv=None):
 
 def dispatch(cmd, rest):
     from .cmd import guarded
+    help_only = any(a in ('-h', '--help', '--options-json') for a in rest)   # (no torch, no guard: nothing is loaded)
     if cmd in MANAGE:
+        if cmd in ('start', 'restart') and not help_only:
+            from .device import kernels
+            kmsg = kernels.refusal(f'caminus {cmd}')
+            if kmsg:
+                print(kmsg, file=sys.stderr)
+                return 2
         from .cmd import manage
         return getattr(manage, MANAGE[cmd])(rest)
     if cmd == 'fit':
         from .serve.cli import fit_report
         return fit_report(rest)
-    help_only = any(a in ('-h', '--help', '--options-json') for a in rest)   # (no torch, no guard: nothing is loaded)
     if cmd in ('serve', 'replay') and not help_only:
         from .device.torchcheck import prepare_runtime
         prepare_runtime()                         # before the pre-guard torch check imports its profiling hooks
@@ -68,6 +74,17 @@ def dispatch(cmd, rest):
         msg = refusal(f'caminus {cmd}')
         if msg:
             print(msg, file=sys.stderr)
+            return 2
+        from .device import kernels
+        kmsg = kernels.refusal(f'caminus {cmd}')
+        if kmsg:
+            print(kmsg, file=sys.stderr)
+            return 2
+    if cmd == 'doctor' and '--gpu' in rest and not help_only:
+        from .device import kernels
+        kmsg = kernels.refusal('caminus doctor --gpu', name='smoke')
+        if kmsg:
+            print(kmsg, file=sys.stderr)
             return 2
     if cmd == 'serve':
         if not guarded.under_guard() and not help_only:

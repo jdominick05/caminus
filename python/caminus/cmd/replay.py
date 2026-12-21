@@ -78,6 +78,11 @@ def main(argv=None):
     if msg:
         print(msg, file=sys.stderr)
         return 2
+    from ..device import kernels as _kernels
+    kmsg = _kernels.refusal('caminus replay')
+    if kmsg:
+        print(kmsg, file=sys.stderr)
+        return 2
     import numpy as np
     bdir = os.path.abspath(a.bundle)
     B = json.load(open(os.path.join(bdir, 'bundle.json')))

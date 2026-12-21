@@ -11,7 +11,7 @@ the branch `release`; `main` stays what the user runs.
 | Distribution | `caminus` (first release 0.1.0; the version is `python/caminus/__init__.py`'s), AGPL-3.0-or-later, Python >= 3.12 | 3.12 is the only version tested; `tomllib` alone would allow 3.11 |
 | Wheel tag | **`py3-none-any`** (`setup.py`'s `WHEEL_TAG`) | Pure Python package (`caminus`, vendored `gguf`, `guard.sh`, chat templates), installable on both Linux and Windows. No Python extension module or compiled host binary ships: the engine reaches HIP through `ctypes` on PyTorch's loaded HIP runtime (`caminus.device.hip`). Local ROCm builds can still stage prebuilt `gfx1100` `.hsaco` objects (`CAMINUS_REQUIRE_KERNELS=1`), validated by `setup.py`'s `check_staged`. |
 | Python package | `python/caminus` (with `caminus.serve`, `caminus.cmd`, the vendored `caminus._vendor.gguf`) | the package |
-| GPU code | the **prebuilt gfx1100 runtime set** as package data (`caminus/hsaco/gfx1100/*.hsaco`) plus `provenance.json` | see "Code objects" |
+| GPU code | Optional local staging (`caminus/hsaco/gfx1100/*.hsaco` + `provenance.json`); Option A PyPI wheels ship Python-only and users build locally with `./build.sh` (`CAMINUS_KERNEL_DIR`) | see "Code objects" and [releasing](releasing.md) |
 | Guard | `caminus/share/guard.sh` (`tools/guard.sh` is a symlink to it) | `caminus serve` runs under it; see "Guard" |
 | Console script | `caminus` with the subcommands `caminus --help` lists ([cli](../cli.md)) | one entry point; the old `tools/replay.py`, `tools/flight.py`, `tools/kv_cache.py` stay as thin wrappers of the same code |
 

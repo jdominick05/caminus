@@ -67,8 +67,9 @@ jobs:
           python -m build --outdir "$RUNNER_TEMP/dist" .
           python -m twine check --strict "$RUNNER_TEMP"/dist/*
           python -m venv "$RUNNER_TEMP/smoke-venv"
-          "$RUNNER_TEMP/smoke-venv/bin/python" -m pip install --no-deps "$RUNNER_TEMP"/dist/caminus-*.whl
-          help_out=$("$RUNNER_TEMP/smoke-venv/bin/python" -I -m caminus --help)
+          vpy="$RUNNER_TEMP/smoke-venv/bin/python"
+          "$vpy" -m pip install --no-deps "$RUNNER_TEMP"/dist/caminus-*.whl
+          help_out=$("$vpy" -I -m caminus --help)
           echo "$help_out"
           for removed in ember panel wizard advisor qwen-code; do
             if grep -Eq "(^|[[:space:]])$removed([[:space:]]|$)" <<< "$help_out"; then
@@ -76,7 +77,32 @@ jobs:
               exit 1
             fi
           done
-          "$RUNNER_TEMP/smoke-venv/bin/python" -I -m caminus serve --help > /dev/null
+          "$vpy" -I -m caminus serve --help > /dev/null
+          "$vpy" -I -m caminus version
+          # Pure-Python wheel without staged kernels must refuse GPU entry points up front (exit 2 + build hint, no traceback).
+          "$vpy" -I - <<'PY'
+          import subprocess, sys
+          vpy = sys.executable
+          def expect_refused(argv, rocm_stub=False):
+              if rocm_stub:
+                  code = ('import sys, types; t = types.ModuleType("torch"); '
+                          't.__version__ = "2.14.1+rocm7.2"; '
+                          't.version = types.SimpleNamespace(hip="7.2", cuda=None); '
+                          'sys.modules["torch"] = t; '
+                          'from caminus.__main__ import main; sys.exit(main(sys.argv[1:]))')
+                  cmd = [vpy, '-I', '-c', code, *argv]
+              else:
+                  cmd = [vpy, '-I', '-m', 'caminus', *argv]
+              r = subprocess.run(cmd, capture_output=True, text=True)
+              assert r.returncode == 2, (argv, r.returncode, r.stdout, r.stderr)
+              assert 'code object' in r.stderr and 'CAMINUS_KERNEL_DIR' in r.stderr, (argv, r.stderr)
+              assert 'Traceback' not in r.stdout + r.stderr, (argv, r.stdout, r.stderr)
+          expect_refused(['start', 'thinkingcap'])
+          expect_refused(['doctor', '--gpu'])
+          expect_refused(['serve', '--model', 'missing.gguf'], rocm_stub=True)
+          expect_refused(['replay', 'missing-bundle'], rocm_stub=True)
+          print('PASS installed wheel GPU entry-point kernel refusals')
+          PY
 
       - name: Verify vendored gguf-py and ggml MMQ
         run: |
@@ -136,6 +162,34 @@ jobs:
             }
           }
           & $vpy -I -m caminus serve --help | Out-Null
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $vpy -I -m caminus version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # Pure-Python wheel without staged kernels must refuse GPU entry points up front (exit 2 + build hint, no traceback).
+          $probe = @'
+          import subprocess, sys
+          vpy = sys.executable
+          def expect_refused(argv, rocm_stub=False):
+              if rocm_stub:
+                  code = ('import sys, types; t = types.ModuleType("torch"); '
+                          't.__version__ = "2.14.1+rocm7.2"; '
+                          't.version = types.SimpleNamespace(hip="7.2", cuda=None); '
+                          'sys.modules["torch"] = t; '
+                          'from caminus.__main__ import main; sys.exit(main(sys.argv[1:]))')
+                  cmd = [vpy, '-I', '-c', code, *argv]
+              else:
+                  cmd = [vpy, '-I', '-m', 'caminus', *argv]
+              r = subprocess.run(cmd, capture_output=True, text=True)
+              assert r.returncode == 2, (argv, r.returncode, r.stdout, r.stderr)
+              assert 'code object' in r.stderr and 'CAMINUS_KERNEL_DIR' in r.stderr, (argv, r.stderr)
+              assert 'Traceback' not in r.stdout + r.stderr, (argv, r.stdout, r.stderr)
+          expect_refused(['start', 'thinkingcap'])
+          expect_refused(['doctor', '--gpu'])
+          expect_refused(['serve', '--model', 'missing.gguf'], rocm_stub=True)
+          expect_refused(['replay', 'missing-bundle'], rocm_stub=True)
+          print('PASS installed wheel GPU entry-point kernel refusals')
+          '@
+          $probe | & $vpy -I -
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
   privacy:
