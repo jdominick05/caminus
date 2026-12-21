@@ -252,6 +252,8 @@ __device__ __forceinline__ void fq4_mv_w4a8_t1(const MgGU32 * W, const MgGU32 * 
     const int g1 = G, g2 = G * 2, g3 = G * 3;
 
     // 1. 4 rows per wave (32 rows per pass across 8 waves), software-pipelined across groups g.
+    // Exact per-group int32 reduction using precomputed meta->sum_qa[g] (matches WMMA & CPU ref to ~1e-7!).
+    const __attribute__((address_space(1))) int32_t * sum_qa = (const __attribute__((address_space(1))) int32_t *)(uintptr_t)meta->sum_qa;
     for (; base_r + 32 <= r1; base_r += 32) {
         const int row = base_r + wave * 4;
         const MgGU32 * wb = W + (size_t)row * (size_t)K8;
@@ -260,39 +262,38 @@ __device__ __forceinline__ void fq4_mv_w4a8_t1(const MgGU32 * W, const MgGU32 * 
         int2 cur_a = qa2[lane];
         uint32_t cw0 = wb[lane], cw1 = wb[s1 + lane], cw2 = wb[s2 + lane], cw3 = wb[s3 + lane];
         uint32_t cs0 = sb[0], cs1 = sb[g1], cs2 = sb[g2], cs3 = sb[g3];
+        float csa = (float)sum_qa[0];
         for (int g = 1; g < G; g++) {
             const int kl = g * 32 + lane;
             const int2 nxt_a = qa2[kl];
             const uint32_t nw0 = wb[kl], nw1 = wb[s1 + kl], nw2 = wb[s2 + kl], nw3 = wb[s3 + kl];
             const uint32_t ns0 = sb[g], ns1 = sb[g1 + g], ns2 = sb[g2 + g], ns3 = sb[g3 + g];
-            const float sa = (float)fq4_sum8_i32(cur_a);
+            const float nsa = (float)sum_qa[g];
             float sc, off;
             fq4_unpack_so(cs0, sc, off);
-            acc0 = __builtin_fmaf(sc, __builtin_fmaf(off, sa, (float)fq4_dot8_i32(cur_a, cw0, mask0f)), acc0);
+            acc0 = __builtin_fmaf(sc, __builtin_fmaf(off, csa, (float)fq4_wsum_i32(fq4_dot8_i32(cur_a, cw0, mask0f))), acc0);
             fq4_unpack_so(cs1, sc, off);
-            acc1 = __builtin_fmaf(sc, __builtin_fmaf(off, sa, (float)fq4_dot8_i32(cur_a, cw1, mask0f)), acc1);
+            acc1 = __builtin_fmaf(sc, __builtin_fmaf(off, csa, (float)fq4_wsum_i32(fq4_dot8_i32(cur_a, cw1, mask0f))), acc1);
             fq4_unpack_so(cs2, sc, off);
-            acc2 = __builtin_fmaf(sc, __builtin_fmaf(off, sa, (float)fq4_dot8_i32(cur_a, cw2, mask0f)), acc2);
+            acc2 = __builtin_fmaf(sc, __builtin_fmaf(off, csa, (float)fq4_wsum_i32(fq4_dot8_i32(cur_a, cw2, mask0f))), acc2);
             fq4_unpack_so(cs3, sc, off);
-            acc3 = __builtin_fmaf(sc, __builtin_fmaf(off, sa, (float)fq4_dot8_i32(cur_a, cw3, mask0f)), acc3);
+            acc3 = __builtin_fmaf(sc, __builtin_fmaf(off, csa, (float)fq4_wsum_i32(fq4_dot8_i32(cur_a, cw3, mask0f))), acc3);
             cur_a = nxt_a;
             cw0 = nw0; cw1 = nw1; cw2 = nw2; cw3 = nw3;
             cs0 = ns0; cs1 = ns1; cs2 = ns2; cs3 = ns3;
+            csa = nsa;
         }
         {
-            const float sa = (float)fq4_sum8_i32(cur_a);
             float sc, off;
             fq4_unpack_so(cs0, sc, off);
-            acc0 = __builtin_fmaf(sc, __builtin_fmaf(off, sa, (float)fq4_dot8_i32(cur_a, cw0, mask0f)), acc0);
+            acc0 = __builtin_fmaf(sc, __builtin_fmaf(off, csa, (float)fq4_wsum_i32(fq4_dot8_i32(cur_a, cw0, mask0f))), acc0);
             fq4_unpack_so(cs1, sc, off);
-            acc1 = __builtin_fmaf(sc, __builtin_fmaf(off, sa, (float)fq4_dot8_i32(cur_a, cw1, mask0f)), acc1);
+            acc1 = __builtin_fmaf(sc, __builtin_fmaf(off, csa, (float)fq4_wsum_i32(fq4_dot8_i32(cur_a, cw1, mask0f))), acc1);
             fq4_unpack_so(cs2, sc, off);
-            acc2 = __builtin_fmaf(sc, __builtin_fmaf(off, sa, (float)fq4_dot8_i32(cur_a, cw2, mask0f)), acc2);
+            acc2 = __builtin_fmaf(sc, __builtin_fmaf(off, csa, (float)fq4_wsum_i32(fq4_dot8_i32(cur_a, cw2, mask0f))), acc2);
             fq4_unpack_so(cs3, sc, off);
-            acc3 = __builtin_fmaf(sc, __builtin_fmaf(off, sa, (float)fq4_dot8_i32(cur_a, cw3, mask0f)), acc3);
+            acc3 = __builtin_fmaf(sc, __builtin_fmaf(off, csa, (float)fq4_wsum_i32(fq4_dot8_i32(cur_a, cw3, mask0f))), acc3);
         }
-        acc0 = fq4_wsum_f32(acc0); acc1 = fq4_wsum_f32(acc1);
-        acc2 = fq4_wsum_f32(acc2); acc3 = fq4_wsum_f32(acc3);
         if (lane == 0) {
             out[row + 0] = fq4_epilogue(acc0, total_scale, softcap);
             out[row + 1] = fq4_epilogue(acc1, total_scale, softcap);
@@ -310,30 +311,30 @@ __device__ __forceinline__ void fq4_mv_w4a8_t1(const MgGU32 * W, const MgGU32 * 
         int2 cur_a = qa2[lane];
         uint32_t cw0 = wb[lane], cw1 = wb[s1 + lane];
         uint32_t cs0 = sb[0], cs1 = sb[g1];
+        float csa = (float)sum_qa[0];
         for (int g = 1; g < G; g++) {
             const int kl = g * 32 + lane;
             const int2 nxt_a = qa2[kl];
             const uint32_t nw0 = wb[kl], nw1 = wb[s1 + kl];
             const uint32_t ns0 = sb[g], ns1 = sb[g1 + g];
-            const float sa = (float)fq4_sum8_i32(cur_a);
+            const float nsa = (float)sum_qa[g];
             float sc, off;
             fq4_unpack_so(cs0, sc, off);
-            acc0 = __builtin_fmaf(sc, __builtin_fmaf(off, sa, (float)fq4_dot8_i32(cur_a, cw0, mask0f)), acc0);
+            acc0 = __builtin_fmaf(sc, __builtin_fmaf(off, csa, (float)fq4_wsum_i32(fq4_dot8_i32(cur_a, cw0, mask0f))), acc0);
             fq4_unpack_so(cs1, sc, off);
-            acc1 = __builtin_fmaf(sc, __builtin_fmaf(off, sa, (float)fq4_dot8_i32(cur_a, cw1, mask0f)), acc1);
+            acc1 = __builtin_fmaf(sc, __builtin_fmaf(off, csa, (float)fq4_wsum_i32(fq4_dot8_i32(cur_a, cw1, mask0f))), acc1);
             cur_a = nxt_a;
             cw0 = nw0; cw1 = nw1;
             cs0 = ns0; cs1 = ns1;
+            csa = nsa;
         }
         {
-            const float sa = (float)fq4_sum8_i32(cur_a);
             float sc, off;
             fq4_unpack_so(cs0, sc, off);
-            acc0 = __builtin_fmaf(sc, __builtin_fmaf(off, sa, (float)fq4_dot8_i32(cur_a, cw0, mask0f)), acc0);
+            acc0 = __builtin_fmaf(sc, __builtin_fmaf(off, csa, (float)fq4_wsum_i32(fq4_dot8_i32(cur_a, cw0, mask0f))), acc0);
             fq4_unpack_so(cs1, sc, off);
-            acc1 = __builtin_fmaf(sc, __builtin_fmaf(off, sa, (float)fq4_dot8_i32(cur_a, cw1, mask0f)), acc1);
+            acc1 = __builtin_fmaf(sc, __builtin_fmaf(off, csa, (float)fq4_wsum_i32(fq4_dot8_i32(cur_a, cw1, mask0f))), acc1);
         }
-        acc0 = fq4_wsum_f32(acc0); acc1 = fq4_wsum_f32(acc1);
         if (lane == 0) {
             out[row + 0] = fq4_epilogue(acc0, total_scale, softcap);
             out[row + 1] = fq4_epilogue(acc1, total_scale, softcap);
@@ -350,71 +351,115 @@ __device__ __forceinline__ void fq4_mv_w4a8_t1(const MgGU32 * W, const MgGU32 * 
             float acc = 0.0f;
             for (int g = 0; g < G; g++) {
                 const int kl = g * 32 + lane;
-                const int2 a = qa2[kl];
-                const float sa = (float)fq4_sum8_i32(a);
+                const float sa = (float)sum_qa[g];
                 float sc, off;
                 fq4_unpack_so(sb[g], sc, off);
-                acc = __builtin_fmaf(sc, __builtin_fmaf(off, sa, (float)fq4_dot8_i32(a, wb[kl], mask0f)), acc);
+                acc = __builtin_fmaf(sc, __builtin_fmaf(off, sa, (float)fq4_wsum_i32(fq4_dot8_i32(qa2[kl], wb[kl], mask0f))), acc);
             }
-            acc = fq4_wsum_f32(acc);
             if (lane == 0) out[row] = fq4_epilogue(acc, total_scale, softcap);
         }
     }
 }
 
-// ---- W4A8 fractional_q4 g=256 multi-token GEMM (T = 1..16, single weight read, bitwise T=1) ----
+// ---- W4A8 fractional_q4 g=256 multi-token GEMM via RDNA3 WMMA (T = 2..16, single weight read) ----
+// Uses __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32 directly on the existing repack_fq4_sudot4 weight layout
+// with ZERO repacking changes and exact per-group int32 accumulation (16 K-steps = 1 exact 256-col group!).
+// Verified bijection on gfx1100: lane l outputs (row = 2*i + (l>>4), tok = l & 15) for i = 0..7.
+// 8 waves in a workgroup K-split groups g = wave, wave+8, ... across each 16-row tile, then merge once via MG_LDS.
+typedef int32_t fq4_i32x4 __attribute__((ext_vector_type(4)));
+typedef int32_t fq4_i32x8 __attribute__((ext_vector_type(8)));
+typedef __attribute__((address_space(1))) const fq4_i32x4 MgGI32x4;
+typedef __attribute__((address_space(1))) const uint2 MgGU2;
+
+__device__ __forceinline__ void fq4_mv_w4a8_wmma(const MgGU32 * W, const MgGU32 * SO,
+                                                 const MgGI2 * qa2, const MgActMeta * meta,
+                                                 MgGFW * out, int N, int K, int r0, int r1,
+                                                 int T, float rs, float softcap, uint32_t * lds) {
+    const int tid = (int)K3TID;
+    const int wave = K3WAVE;
+    const int lane = tid & 31;
+    const int l16 = lane & 15;
+    const int hi = lane >> 4;
+    int G = K >> 8;
+    int K8 = K >> 3;
+    int K16 = K >> 4;
+    asm volatile("" : "+s"(G), "+s"(K8), "+s"(K16));
+    uint32_t mask0f = 0x0F0F0F0Fu;
+    asm volatile("" : "+s"(mask0f));
+
+    const MgGU2 * W2 = (const MgGU2 *)(uintptr_t)W;
+    const MgGI32x4 * QA4 = (const MgGI32x4 *)(uintptr_t)qa2;
+    const bool tok_valid = (l16 < T);
+    const float tok_scale = tok_valid ? (meta[l16].act_scale * rs) : 0.0f;
+
+    for (int row_base = r0; row_base < r1; row_base += 16) {
+        const int a_row = min(row_base + l16, N - 1);
+        const MgGU2 * wr = W2 + (size_t)a_row * (size_t)K16;
+        const size_t t_off = (size_t)(tok_valid ? l16 : 0) * (size_t)K16;
+
+        float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+
+        for (int g = wave; g < G; g += 8) {
+            fq4_i32x8 dot_g = {0, 0, 0, 0, 0, 0, 0, 0};
+            const int gbase = g << 4;
+            const MgGU2 * wg = wr + gbase;
+            const MgGI32x4 * qg = QA4 + t_off + gbase;
+#pragma unroll 4
+            for (int s = 0; s < 16; s++) {
+                const uint2 ww = wg[s];
+                const fq4_i32x4 av = {
+                    (int)(ww.x & mask0f), (int)((ww.x >> 4) & mask0f),
+                    (int)(ww.y & mask0f), (int)((ww.y >> 4) & mask0f)
+                };
+                const fq4_i32x4 bv = tok_valid ? qg[s] : (fq4_i32x4){0, 0, 0, 0};
+                dot_g = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(false, av, true, bv, dot_g, false);
+            }
+            const float sum_gf = tok_valid ? (float)meta[l16].sum_qa[g] : 0.0f;
+#pragma unroll
+            for (int i = 0; i < 8; i++) {
+                const int rr = min(row_base + 2 * i + hi, N - 1);
+                float sc, off;
+                fq4_unpack_so(SO[(size_t)rr * (size_t)G + g], sc, off);
+                acc[i] = __builtin_fmaf(sc, __builtin_fmaf(off, sum_gf, (float)dot_g[i]), acc[i]);
+            }
+        }
+
+        // Merge 8 waves' partial sums via existing 4.5 KiB MG_LDS (256 floats/i x 4 i per pass -> 1024 floats <= 1152!).
+        float * lds_f = (float *)lds;
+#pragma unroll
+        for (int half = 0; half < 2; half++) {
+            const int i0 = half * 4;
+#pragma unroll
+            for (int j = 0; j < 4; j++) {
+                lds_f[j * 256 + wave * 32 + lane] = acc[i0 + j];
+            }
+            __syncthreads();
+            if (tok_valid) {
+#pragma unroll
+                for (int j = 0; j < 4; j++) {
+                    const int i = i0 + j;
+                    const int row = row_base + 2 * i + hi;
+                    if (row < r1) {
+                        float tot = 0.0f;
+#pragma unroll
+                        for (int w = 0; w < 8; w++) tot += lds_f[j * 256 + w * 32 + lane];
+                        out[(size_t)l16 * (size_t)N + row] = fq4_epilogue(tot, tok_scale, softcap);
+                    }
+                }
+            }
+            __syncthreads();
+        }
+    }
+}
 
 __device__ __forceinline__ void fq4_mv_w4a8_mt(const MgGU32 * W, const MgGU32 * SO,
                                                const MgGI2 * qa2, const MgActMeta * meta,
                                                MgGFW * out, int N, int K, int r0, int r1,
-                                               int T, float rs, float softcap) {
+                                               int T, float rs, float softcap, uint32_t * lds) {
     if (T <= 1) {
         fq4_mv_w4a8_t1(W, SO, qa2, meta, out, N, K, r0, r1, rs, softcap);
-        return;
-    }
-    const int tid = (int)K3TID;
-    const int wave = K3WAVE;
-    const int lane = tid & 31;
-    int G = K >> 8;
-    int K8 = K >> 3;
-    asm volatile("" : "+s"(G), "+s"(K8));
-    uint32_t mask0f = 0x0F0F0F0Fu;
-    asm volatile("" : "+s"(mask0f));
-
-    for (int base_r = r0; base_r < r1; base_r += 8) {
-        const int row = base_r + wave;
-        if (row >= r1) break;
-        const MgGU32 * wb = W + (size_t)row * (size_t)K8;
-        const MgGU32 * sb = SO + (size_t)row * (size_t)G;
-        // Process in strips of up to 8 tokens to keep VGPRs well under 96 even for T=16.
-        for (int t0 = 0; t0 < T; t0 += 8) {
-            const int nt = min(8, T - t0);
-            float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
-#pragma unroll 1
-            for (int g = 0; g < G; g++) {
-                const int kl = g * 32 + lane;
-                const uint32_t w = wb[kl];
-                float sc, off;
-                fq4_unpack_so(sb[g], sc, off);
-                const uint32_t lo = w & mask0f;
-                const uint32_t hi = (w >> 4) & mask0f;
-#pragma unroll 1
-                for (int dt = 0; dt < nt; dt++) {
-                    const int2 a = qa2[(size_t)(t0 + dt) * (size_t)K8 + kl];
-                    const float sa = (float)fq4_sum8_i32(a);
-                    int32_t d = __builtin_amdgcn_sudot4(true, a.x, false, (int)lo, 0, false);
-                    d = __builtin_amdgcn_sudot4(true, a.y, false, (int)hi, d, false);
-                    acc[dt] = __builtin_fmaf(sc, __builtin_fmaf(off, sa, (float)d), acc[dt]);
-                }
-            }
-            for (int dt = 0; dt < nt; dt++) {
-                const float v = fq4_wsum_f32(acc[dt]);
-                if (lane == 0) {
-                    const float total_scale = meta[t0 + dt].act_scale * rs;
-                    out[(size_t)(t0 + dt) * (size_t)N + row] = fq4_epilogue(v, total_scale, softcap);
-                }
-            }
-        }
+    } else {
+        fq4_mv_w4a8_wmma(W, SO, qa2, meta, out, N, K, r0, r1, T, rs, softcap, lds);
     }
 }
 

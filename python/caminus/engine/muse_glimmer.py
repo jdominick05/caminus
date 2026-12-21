@@ -304,6 +304,13 @@ class MuseGlimmerEngine:
         self.max_ctx = int(max_ctx)
         self.kv_rows = self.max_ctx + self.spec_T - 1
         self.ring_size = int(ring_size)
+        if self.ring_size <= 0 or (self.ring_size & (self.ring_size - 1)) != 0:
+            raise ValueError(f'MuseGlimmerEngine: ring_size={self.ring_size} must be a positive power of two')
+        if self.ring_size < self.W + max(1, self.spec_T) - 1:
+            raise ValueError(
+                f'MuseGlimmerEngine: ring_size={self.ring_size} too small for window W={self.W} and spec_T={self.spec_T} '
+                f'(need >= {self.W + max(1, self.spec_T) - 1} so parallel verify cannot overwrite live SWA slots)'
+            )
         self.ring_mask = self.ring_size - 1
         self.limit_us = int(limit_us)
         self.module = str(module)
@@ -441,9 +448,9 @@ class MuseGlimmerEngine:
         del wp
         so = ref_mg.pack_fq4_so(ws, wo)
         del ws, wo
-        w_dev = self.h2d.up(rp, prefix + '.weight_repacked', 0, role)
+        w_dev = self.h2d.up(rp.view(np.int32), prefix + '.weight_repacked', 0, role)
         del rp
-        so_dev = self.h2d.up(so, prefix + '.weight_so', 0, role)
+        so_dev = self.h2d.up(so.view(np.int32), prefix + '.weight_so', 0, role)
         del so
         return w_dev, so_dev
 
@@ -463,9 +470,9 @@ class MuseGlimmerEngine:
         del rps
         so_cat = np.ascontiguousarray(np.concatenate(sos, axis=0))
         del sos
-        w_dev = self.h2d.up(rp_cat, tag + '.weight_repacked', 0, 'mat')
+        w_dev = self.h2d.up(rp_cat.view(np.int32), tag + '.weight_repacked', 0, 'mat')
         del rp_cat
-        so_dev = self.h2d.up(so_cat, tag + '.weight_so', 0, 'mat')
+        so_dev = self.h2d.up(so_cat.view(np.int32), tag + '.weight_so', 0, 'mat')
         del so_cat
         return w_dev, so_dev
 

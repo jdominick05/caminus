@@ -61,6 +61,27 @@ __device__ __forceinline__ int mg_T(const Seg & sg) {
 #endif
 }
 
+__device__ __forceinline__ float mg_expf(float x) {
+    x = fminf(fmaxf(x, -80.0f), 80.0f);
+    const float k = rintf(x * 1.4426950408889634f);
+    float r = __builtin_fmaf(k, -0.693145751953125f, x);
+    r = __builtin_fmaf(k, -1.428606765330187e-6f, r);
+    float p = 0.00019841270f;
+    p = __builtin_fmaf(p, r, 0.0013888889f);
+    p = __builtin_fmaf(p, r, 0.0083333338f);
+    p = __builtin_fmaf(p, r, 0.041666668f);
+    p = __builtin_fmaf(p, r, 0.16666667f);
+    p = __builtin_fmaf(p, r, 0.5f);
+    p = __builtin_fmaf(p, r, 1.0f);
+    p = __builtin_fmaf(p, r, 1.0f);
+    return __builtin_amdgcn_ldexpf(p, (int)k);
+}
+
+__device__ __forceinline__ float mg_rcp(float d) {
+    float r = __builtin_amdgcn_rcpf(d);
+    return __builtin_fmaf(__builtin_fmaf(-d, r, 1.0f), r, r);
+}
+
 __device__ __forceinline__ float mg_wg_sum_f32(float x, int wave, int lane) {
     x = fq4_wsum_f32(x);
     if (lane == 0) MG_LDS[wave] = __builtin_bit_cast(uint32_t, x);
@@ -95,6 +116,8 @@ __device__ __forceinline__ int32_t mg_wg_sum_i32(int32_t x, int wave, int lane) 
 }
 
 // Quantize one token's fp32 vector h_in[K] (K multiple of 256) into RTNE int8 qa_out[K] + MgActMeta.
+// Computes exact int32 per-group sum_qa[g] with ONE SINGLE barrier across all G groups (down from 2*G barriers!),
+// storing per-wave sums into MG_LDS[g * 8 + wave] (max 78 * 8 = 624 uint32 <= MG_LDS[1152]).
 __device__ __forceinline__ void mg_quantize_token_rtne(const MgGF * h_in, float amax, int K,
                                                        MgGI8W * qa_out, MgActMeta * meta,
                                                        int tid, int wave, int lane) {
@@ -104,14 +127,21 @@ __device__ __forceinline__ void mg_quantize_token_rtne(const MgGF * h_in, float 
         const int j = (g << 8) + tid;
         const int32_t q = fq4_rtne_i8(h_in[j], scale);
         qa_out[j] = (int8_t)q;
-        const int32_t sq = mg_wg_sum_i32(q, wave, lane);
-        if (tid == 0) meta->sum_qa[g] = sq;
+        const int32_t ws = fq4_wsum_i32(q);
+        if (lane == 0) MG_LDS[g * 8 + wave] = (uint32_t)ws;
     }
+    __syncthreads();
+    if (tid < G) {
+        int32_t tot = 0;
+#pragma unroll
+        for (int w = 0; w < 8; w++) tot += (int32_t)MG_LDS[tid * 8 + w];
+        meta->sum_qa[tid] = tot;
+    }
+    __syncthreads();
     if (tid == 0) {
         meta->act_scale = scale;
         meta->ngroups = G;
     }
-    __syncthreads();
 }
 
 // ---- OP_MG_EMB (80): raw fractional_q4 g=256 embedding lookup + optional weightless embed_norm ----
@@ -219,7 +249,7 @@ __device__ __forceinline__ void op_mg_fq4_mv(const Seg & sg, int t) {
 #ifdef K3_MG_VER
     fq4_mv_w4a8_mt((const MgGU32 *)(uintptr_t)sg.W, (const MgGU32 *)(uintptr_t)sg.gs,
                    (const MgGI2 *)(uintptr_t)sg.a, (const MgActMeta *)sg.aux,
-                   (MgGFW *)(uintptr_t)sg.y, sg.N, sg.K, r0, r1, mg_T(sg), sg.rs, softcap);
+                   (MgGFW *)(uintptr_t)sg.y, sg.N, sg.K, r0, r1, mg_T(sg), sg.rs, softcap, MG_LDS);
 #else
     fq4_mv_w4a8_t1((const MgGU32 *)(uintptr_t)sg.W, (const MgGU32 *)(uintptr_t)sg.gs,
                    (const MgGI2 *)(uintptr_t)sg.a, (const MgActMeta *)sg.aux,
@@ -525,11 +555,20 @@ __device__ __forceinline__ void op_mg_gate_quant(const Seg & sg, int tt) {
     MgActMeta * meta = (MgActMeta *)sg.aux + tt;
 
     float amax = 0.0f;
-    for (int j = tid; j < K; j += 256) {
-        const float g = gate[j];
-        const float v = attn[j] * (1.0f / (1.0f + expf(-g)));
-        h_tmp[j] = v;
-        amax = fmaxf(amax, fabsf(v));
+    const __attribute__((address_space(1))) float4 * a4 = (const __attribute__((address_space(1))) float4 *)(uintptr_t)attn;
+    const __attribute__((address_space(1))) float4 * g4 = (const __attribute__((address_space(1))) float4 *)(uintptr_t)gate;
+    __attribute__((address_space(1))) float4 * h4 = (__attribute__((address_space(1))) float4 *)(uintptr_t)h_tmp;
+    const int K4 = K >> 2;
+    for (int i = tid; i < K4; i += 256) {
+        const float4 av = a4[i];
+        const float4 gv = g4[i];
+        float4 ov;
+        ov.x = av.x * mg_rcp(1.0f + mg_expf(-gv.x));
+        ov.y = av.y * mg_rcp(1.0f + mg_expf(-gv.y));
+        ov.z = av.z * mg_rcp(1.0f + mg_expf(-gv.z));
+        ov.w = av.w * mg_rcp(1.0f + mg_expf(-gv.w));
+        h4[i] = ov;
+        amax = fmaxf(amax, fmaxf(fmaxf(fabsf(ov.x), fabsf(ov.y)), fmaxf(fabsf(ov.z), fabsf(ov.w))));
     }
     amax = mg_wg_max_f32(amax, wave, lane);
     mg_quantize_token_rtne((const MgGF *)h_tmp, amax, K, qa_out, meta, tid, wave, lane);
@@ -550,12 +589,20 @@ __device__ __forceinline__ void op_mg_swiglu_quant(const Seg & sg, int tt) {
     MgActMeta * meta = (MgActMeta *)sg.aux + tt;
 
     float amax = 0.0f;
-    for (int j = tid; j < K; j += 256) {
-        const float g = gu[j];
-        const float u = gu[K + j];
-        const float v = (g / (1.0f + expf(-g))) * u;
-        h_tmp[j] = v;
-        amax = fmaxf(amax, fabsf(v));
+    const __attribute__((address_space(1))) float4 * g4 = (const __attribute__((address_space(1))) float4 *)(uintptr_t)gu;
+    const __attribute__((address_space(1))) float4 * u4 = (const __attribute__((address_space(1))) float4 *)(uintptr_t)(gu + K);
+    __attribute__((address_space(1))) float4 * h4 = (__attribute__((address_space(1))) float4 *)(uintptr_t)h_tmp;
+    const int K4 = K >> 2;
+    for (int i = tid; i < K4; i += 256) {
+        const float4 gv = g4[i];
+        const float4 uv = u4[i];
+        float4 ov;
+        ov.x = (gv.x * mg_rcp(1.0f + mg_expf(-gv.x))) * uv.x;
+        ov.y = (gv.y * mg_rcp(1.0f + mg_expf(-gv.y))) * uv.y;
+        ov.z = (gv.z * mg_rcp(1.0f + mg_expf(-gv.z))) * uv.z;
+        ov.w = (gv.w * mg_rcp(1.0f + mg_expf(-gv.w))) * uv.w;
+        h4[i] = ov;
+        amax = fmaxf(amax, fmaxf(fmaxf(fabsf(ov.x), fabsf(ov.y)), fmaxf(fabsf(ov.z), fabsf(ov.w))));
     }
     amax = mg_wg_max_f32(amax, wave, lane);
     mg_quantize_token_rtne((const MgGF *)h_tmp, amax, K, qa_out, meta, tid, wave, lane);
