@@ -6,7 +6,10 @@ Routes
                                      penalties, seed, stream_options.include_usage, reasoning_content,
                                      chat_template_kwargs, reasoning_effort
   POST /v1/completions               raw prompt (string or token array; 248044 is put first when missing)
+  POST /v1/responses                 OpenAI Responses API, stream and not: reasoning, namespace & function tools,
+                                     function_call_output, tool_choice, max_output_tokens, usage
   GET  /v1/models                    the model ids (MODEL_PROFILES)
+  GET  /muse-code/models             Muse Code model catalog listing (MODEL_PROFILES)
   POST /v1/messages                  Anthropic Messages, stream and not: thinking blocks, tool_use / tool_result,
                                      tool_choice, stop_sequences, stop_reason, usage, pings
   POST /v1/messages/count_tokens     {"input_tokens": n}
@@ -86,10 +89,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from . import deltas as D
 from . import metrics as MX
 from .agentmon import LoopDetector, harness_of, tool_call_report
-from .normalize import RequestError, anthropic_to_template, openai_chat_to_template
+from .normalize import RequestError, anthropic_to_template, openai_chat_to_template, openai_responses_to_template
 from .side_question import is_side_question, SIDE_QUESTION_MAX_NEW
 from .sampler import SamplingParams, greedy_defaults
 from .stats import ENGINE, STATUS_VERSION, EngineStats, build_info
+from . import template as TPL
 from .template import MODEL_PROFILES, PromptBuilder
 from .toolparse import ToolSet, detect_parser_format, make_output_parser
 from .flight import new_request_id
@@ -100,7 +104,7 @@ TOOL_OPEN = '<tool_call>'
 MAX_BODY = 64 << 20
 POLL_S = 0.05
 PR_SET_NAME = 15
-GEN_ROUTES = ('chat', 'completions', 'messages')
+GEN_ROUTES = ('chat', 'completions', 'messages', 'responses')
 
 
 def set_process_name(name='caminus'):
@@ -507,7 +511,12 @@ class K3Server:
         model = req.get('model') if isinstance(req.get('model'), str) else 'k3-coder'
         stream = _bool(req, 'stream', False)
         try:
-            norm = openai_chat_to_template(req) if api == 'openai' else anthropic_to_template(req)
+            if api == 'openai':
+                norm = openai_chat_to_template(req)
+            elif api == 'responses':
+                norm = openai_responses_to_template(req)
+            else:
+                norm = anthropic_to_template(req)
         except RequestError as e:
             raise HttpError(400, str(e)) from None
         tools = norm['tools']
@@ -544,6 +553,28 @@ class K3Server:
                 raise HttpError(400, "tool_choice must be 'none', 'auto', 'required' or a named function")
             so = req.get('stream_options')
             include_usage = isinstance(so, dict) and bool(so.get('include_usage'))
+        elif api == 'responses':
+            mt = _num(req, 'max_output_tokens', 1, MAX_TOKENS_HI, integer=True)
+            stops = []
+            parallel = _bool(req, 'parallel_tool_calls', True)
+            tc = req.get('tool_choice')
+            if tc is None or tc == 'auto':
+                pass
+            elif tc == 'none':
+                parse_tools = False
+            elif tc == 'required':
+                required = True
+            elif isinstance(tc, dict) and tc.get('type') == 'function':
+                fn = tc.get('function') if isinstance(tc.get('function'), dict) else tc
+                force_name = fn.get('name')
+                if not isinstance(force_name, str) or not force_name:
+                    raise HttpError(400, 'tool_choice function name must be a non-empty string')
+            else:
+                raise HttpError(400, "tool_choice must be 'none', 'auto', 'required' or a named function")
+            text_cfg = req.get('text')
+            if text_cfg is not None and not isinstance(text_cfg, dict):
+                raise HttpError(400, "'text' must be an object")
+            include_usage = True
         else:
             mt = _num(req, 'max_tokens', 1, MAX_TOKENS_HI, integer=True)
             if mt is None:
@@ -568,7 +599,15 @@ class K3Server:
         if force_name is not None and force_name not in names:
             raise HttpError(400, f'tool_choice names an unknown tool {force_name!r}')
         params = self._sampling(req)                # (checked before the prompt is built)
-        prompt = self._build(norm, model)
+        prompt_model = model
+        if api == 'responses' and self.parser_format == 'muse_glimmer':
+            eff = norm['client_kwargs'].get('reasoning_effort')
+            if isinstance(eff, str) and norm['client_kwargs'].get('enable_thinking') is not False:
+                if f'{model}-{eff}' in MODEL_PROFILES:
+                    prompt_model = f'{model}-{eff}'
+                elif model not in MODEL_PROFILES and f'{TPL.DEFAULT_MODEL}-{eff}' in MODEL_PROFILES:
+                    prompt_model = f'{TPL.DEFAULT_MODEL}-{eff}'
+        prompt = self._build(norm, prompt_model)
         thinking = bool(prompt.kwargs.get('enable_thinking', True))
         if not thinking and self.defaults_nothink is not None:
             params = self._sampling(req, thinking=False)   # (the model's defaults for answers without thinking)
@@ -1017,6 +1056,12 @@ class K3Handler(BaseHTTPRequestHandler):
                 self._send(200, {'object': 'list', 'data': [
                     {'id': m, 'object': 'model', 'created': int(srv.t_start), 'owned_by': 'k3',
                      'meta': {'n_ctx': srv.max_ctx, 'max_output': srv.max_output}} for m in MODEL_PROFILES]})
+            elif path == '/muse-code/models':
+                max_out = srv.max_output if srv.max_output is not None else min(131072, srv.max_ctx)
+                self._send(200, {'object': 'list', 'data': [
+                    {'id': m, 'object': 'model', 'created': int(srv.t_start), 'owned_by': 'caminus',
+                     'visibility': 'public', 'context_window': srv.max_ctx, 'max_output_tokens': max_out,
+                     'meta': {'n_ctx': srv.max_ctx, 'max_output': srv.max_output}} for m in MODEL_PROFILES]})
             elif path == '/props':
                 self._send(200, srv.props())
             elif path == '/slots':
@@ -1036,7 +1081,8 @@ class K3Handler(BaseHTTPRequestHandler):
                 self._send(st, body)
                 srv.count(path, st)
                 return
-            elif path in ('/v1/chat/completions', '/chat/completions', '/v1/completions', '/completions',
+            elif path in ('/v1/chat/completions', '/chat/completions', '/v1/responses', '/responses',
+                          '/v1/completions', '/completions',
                           '/v1/messages', '/v1/messages/count_tokens'):
                 raise HttpError(405, f'{path} needs POST')
             else:
@@ -1073,6 +1119,8 @@ class K3Handler(BaseHTTPRequestHandler):
         try:
             if path in ('/v1/chat/completions', '/chat/completions'):
                 route = 'chat'
+            elif path in ('/v1/responses', '/responses'):
+                route = 'responses'
             elif path in ('/v1/completions', '/completions'):
                 route = 'completions'
             elif path == '/v1/messages':
@@ -1090,7 +1138,8 @@ class K3Handler(BaseHTTPRequestHandler):
                 self._send(st, body)
                 srv.count(path, st)
                 return
-            elif path in ('/v1/models', '/models', '/health', '/props', '/metrics', '/slots', '/caminus/status', '/caminus/flight'):
+            elif path in ('/v1/models', '/models', '/muse-code/models', '/health', '/props', '/metrics', '/slots',
+                          '/caminus/status', '/caminus/flight'):
                 self._read_body()
                 raise HttpError(405, f'{path} needs GET')
             else:
@@ -1111,6 +1160,8 @@ class K3Handler(BaseHTTPRequestHandler):
                 return
             if route == 'completions':
                 spec = srv.completion_spec(req)
+            elif route == 'responses':
+                spec = srv.chat_spec(req, 'responses')
             else:
                 spec = srv.chat_spec(req, 'openai' if route == 'chat' else 'anthropic')
             spec.harness = self._harness or ''
@@ -1132,6 +1183,8 @@ class K3Handler(BaseHTTPRequestHandler):
                 status = self._anthropic(spec, job, t_recv)
             elif spec.api == 'openai':
                 status = self._openai(spec, job, t_recv)
+            elif spec.api == 'responses':
+                status = self._responses(spec, job, t_recv)
             else:
                 status = self._completions(spec, job, t_recv)
             err = None
@@ -1431,4 +1484,86 @@ class K3Handler(BaseHTTPRequestHandler):
                                      'stop_sequence': stop_seq(r)},
                            'usage': usage(ustats(r)), 'timings': srv.timings(job, t_recv)}, 'message_delta')
                 self._sse({'type': 'message_stop'}, 'message_stop')
+        return 200
+
+    # ---- OpenAI responses
+    def _responses(self, spec, job, t_recv):
+        srv = self.server_obj
+        rid = D.new_id('resp_')
+        created_at = int(time.time())
+        parser, pre = self._parser(spec)
+        msg = parser.result()
+
+        def reasoning_tokens():
+            if not msg.reasoning_content:
+                return 0
+            try:
+                return len(srv.tok.encode(msg.reasoning_content, parse_special=False))
+            except TypeError:
+                return len(srv.tok.encode(msg.reasoning_content))
+
+        def usage(r):
+            return D.responses_usage(r.prompt_n, r.cached_n, len(r.gen_ids), reasoning_tokens())
+
+        if not spec.stream:
+            text, ev = self._wait_done(job)
+            if ev[0] == 'error':
+                st = _worker_status(ev)
+                self._send(st, openai_error(st, _err_text(ev), code='generation_loop' if ev[1] == 'loop' else None))
+                return st, ev[2]
+            parser.feed(text)
+            parser.finish()
+            r = job.result
+            _withhold_unclosed(msg, r.finish)
+            self._tool_rep(msg, parser)
+            body = D.openai_response_object(msg, spec.model, stop=self._stop_kind(r.finish), usage=usage(r),
+                                            timings=srv.timings(job, t_recv), resp_id=rid, created_at=created_at)
+            self._send(200, body)
+            return 200
+
+        gate = CallGate(msg, srv.incremental_tool_args)
+        rstream = D.ResponsesStream(resp_id=rid, model=spec.model, created_at=created_at)
+
+        def send(evs):
+            for e in rstream.events(gate.filter(evs)):
+                self._sse(e, e['type'])
+
+        began = []
+
+        def begin():
+            if not began:
+                began.append(True)
+                self._sse_begin()
+                for e in rstream.start():
+                    self._sse(e, e['type'])
+                send(pre)
+
+        def ping():
+            begin()
+
+        for ev in self._events(job, on_idle=ping):
+            if ev[0] == 'text':
+                begin()
+                send(parser.feed(ev[1]))
+            elif ev[0] == 'error':
+                st = _worker_status(ev)
+                if not began:
+                    self._send(st, openai_error(st, _err_text(ev), code='generation_loop' if ev[1] == 'loop' else None))
+                else:
+                    self._sse({'type': 'error', 'message': _err_text(ev),
+                               'code': 'generation_loop' if ev[1] == 'loop' else None,
+                               'sequence_number': rstream.seq}, 'error')
+                return st, ev[2]
+            elif ev[0] == 'done':
+                r = ev[1]
+                if r.finish == 'cancel':
+                    raise ClientGone()
+                begin()
+                evs = parser.finish()
+                _withhold_unclosed(msg, r.finish)
+                self._tool_rep(msg, parser)
+                send(evs)
+                for e in rstream.finish(stop=self._stop_kind(r.finish), usage=usage(r),
+                                        timings=srv.timings(job, t_recv)):
+                    self._sse(e, e['type'])
         return 200

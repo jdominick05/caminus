@@ -15,6 +15,7 @@ with usage, message_stop, pings) and the HTTP framing are the server's (step S4)
 import json
 import secrets
 import string
+import time
 
 _ALNUM = string.ascii_letters + string.digits
 
@@ -190,3 +191,229 @@ def anthropic_content(msg, ids=None, id_fn=None, keep_cut=False):
             c = msg.tool_calls[v]
             blocks.append({'type': 'tool_use', 'id': ids[v], 'name': c.name, 'input': tool_input(c.arguments)})
     return blocks
+
+
+# ---------------------------------------------------------------------------------------------------- OpenAI Responses
+def responses_usage(input_tokens, cached_tokens, output_tokens, reasoning_tokens=0):
+    return {
+        'input_tokens': input_tokens,
+        'input_tokens_details': {'cached_tokens': cached_tokens},
+        'output_tokens': output_tokens,
+        'output_tokens_details': {'reasoning_tokens': reasoning_tokens},
+        'total_tokens': input_tokens + output_tokens,
+    }
+
+
+def _response_envelope(resp_id, model, created_at, status, output=None, usage=None,
+                       incomplete_details=None, timings=None):
+    resp = {
+        'id': resp_id,
+        'object': 'response',
+        'created_at': created_at,
+        'status': status,
+        'model': model,
+        'output': list(output or ()),
+    }
+    if incomplete_details is not None:
+        resp['incomplete_details'] = incomplete_details
+    if usage is not None:
+        resp['usage'] = usage
+    if timings is not None:
+        resp['timings'] = timings
+    return resp
+
+
+class ResponsesStream:
+    """events -> list of OpenAI Responses SSE event dicts (their 'type' is the SSE event name, with monotonic
+    sequence_number starting at 0). id_fn(prefix) produces item/call ids."""
+
+    def __init__(self, resp_id=None, model='', created_at=None, id_fn=None):
+        self.id_fn = id_fn or new_id
+        self.resp_id = resp_id or self.id_fn('resp_')
+        self.model = model
+        self.created_at = int(time.time()) if created_at is None else int(created_at)
+        self.seq = 0
+        self.output = []
+        self.open = None            # ('reasoning', out_idx, id, parts) | ('message', ...) | ('tool', i, ...)
+        self.call_ids = []
+
+    def _emit(self, out, ev_type, payload):
+        ev = dict(payload, type=ev_type, sequence_number=self.seq)
+        self.seq += 1
+        out.append(ev)
+
+    def start(self):
+        out = []
+        env = _response_envelope(self.resp_id, self.model, self.created_at, 'in_progress', output=[])
+        self._emit(out, 'response.created', {'response': env})
+        self._emit(out, 'response.in_progress', {'response': env})
+        return out
+
+    def _close(self, out):
+        if self.open is None:
+            return
+        kind = self.open[0]
+        if kind == 'reasoning':
+            _, out_idx, item_id, parts = self.open
+            full = ''.join(parts)
+            self._emit(out, 'response.reasoning_summary_text.done', {
+                'item_id': item_id, 'output_index': out_idx, 'summary_index': 0, 'text': full,
+            })
+            self._emit(out, 'response.reasoning_summary_part.done', {
+                'item_id': item_id, 'output_index': out_idx, 'summary_index': 0,
+                'part': {'type': 'summary_text', 'text': full},
+            })
+            item = {
+                'id': item_id, 'type': 'reasoning', 'status': 'completed',
+                'summary': [{'type': 'summary_text', 'text': full}],
+                'content': [{'type': 'reasoning_text', 'text': full}],
+            }
+            self.output.append(item)
+            self._emit(out, 'response.output_item.done', {'output_index': out_idx, 'item': item})
+        elif kind == 'message':
+            _, out_idx, item_id, parts = self.open
+            full = ''.join(parts)
+            self._emit(out, 'response.output_text.done', {
+                'item_id': item_id, 'output_index': out_idx, 'content_index': 0, 'text': full,
+            })
+            self._emit(out, 'response.content_part.done', {
+                'item_id': item_id, 'output_index': out_idx, 'content_index': 0,
+                'part': {'type': 'output_text', 'text': full, 'annotations': []},
+            })
+            item = {
+                'id': item_id, 'type': 'message', 'status': 'completed', 'role': 'assistant',
+                'content': [{'type': 'output_text', 'text': full, 'annotations': []}],
+            }
+            self.output.append(item)
+            self._emit(out, 'response.output_item.done', {'output_index': out_idx, 'item': item})
+        elif kind == 'tool':
+            _, _ti, out_idx, item_id, call_id, name, parts = self.open
+            full = ''.join(parts)
+            self._emit(out, 'response.function_call_arguments.done', {
+                'item_id': item_id, 'output_index': out_idx, 'arguments': full,
+            })
+            item = {
+                'id': item_id, 'type': 'function_call', 'status': 'completed',
+                'call_id': call_id, 'name': name, 'arguments': full,
+            }
+            self.output.append(item)
+            self._emit(out, 'response.output_item.done', {'output_index': out_idx, 'item': item})
+        self.open = None
+
+    def events(self, events):
+        out = []
+        for ev in events:
+            kind = ev[0]
+            if kind == 'reasoning':
+                if self.open is None or self.open[0] != 'reasoning':
+                    self._close(out)
+                    item_id = self.id_fn('rs_')
+                    out_idx = len(self.output)
+                    self.open = ('reasoning', out_idx, item_id, [])
+                    self._emit(out, 'response.output_item.added', {
+                        'output_index': out_idx,
+                        'item': {'id': item_id, 'type': 'reasoning', 'status': 'in_progress', 'summary': []},
+                    })
+                    self._emit(out, 'response.reasoning_summary_part.added', {
+                        'item_id': item_id, 'output_index': out_idx, 'summary_index': 0,
+                        'part': {'type': 'summary_text', 'text': ''},
+                    })
+                _, out_idx, item_id, parts = self.open
+                parts.append(ev[1])
+                self._emit(out, 'response.reasoning_summary_text.delta', {
+                    'item_id': item_id, 'output_index': out_idx, 'summary_index': 0, 'delta': ev[1],
+                })
+            elif kind == 'content':
+                if self.open is None or self.open[0] != 'message':
+                    self._close(out)
+                    item_id = self.id_fn('msg_')
+                    out_idx = len(self.output)
+                    self.open = ('message', out_idx, item_id, [])
+                    self._emit(out, 'response.output_item.added', {
+                        'output_index': out_idx,
+                        'item': {'id': item_id, 'type': 'message', 'status': 'in_progress',
+                                 'role': 'assistant', 'content': []},
+                    })
+                    self._emit(out, 'response.content_part.added', {
+                        'item_id': item_id, 'output_index': out_idx, 'content_index': 0,
+                        'part': {'type': 'output_text', 'text': '', 'annotations': []},
+                    })
+                _, out_idx, item_id, parts = self.open
+                parts.append(ev[1])
+                self._emit(out, 'response.output_text.delta', {
+                    'item_id': item_id, 'output_index': out_idx, 'content_index': 0, 'delta': ev[1],
+                })
+            elif kind == 'tool_start':
+                _, i, name = ev
+                self._close(out)
+                while len(self.call_ids) <= i:
+                    self.call_ids.append(self.id_fn('call_'))
+                call_id = self.call_ids[i]
+                item_id = self.id_fn('fc_')
+                out_idx = len(self.output)
+                self.open = ('tool', i, out_idx, item_id, call_id, name, [])
+                self._emit(out, 'response.output_item.added', {
+                    'output_index': out_idx,
+                    'item': {'id': item_id, 'type': 'function_call', 'status': 'in_progress',
+                             'call_id': call_id, 'name': name, 'arguments': ''},
+                })
+            elif kind == 'tool_args':
+                if self.open is not None and self.open[0] == 'tool' and self.open[1] == ev[1]:
+                    _, _ti, out_idx, item_id, _cid, _nm, parts = self.open
+                    parts.append(ev[2])
+                    self._emit(out, 'response.function_call_arguments.delta', {
+                        'item_id': item_id, 'output_index': out_idx, 'delta': ev[2],
+                    })
+            elif kind == 'tool_end':
+                if self.open is not None and self.open[0] == 'tool' and self.open[1] == ev[1]:
+                    self._close(out)
+        return out
+
+    def finish(self, stop='eos', usage=None, timings=None):
+        out = []
+        self._close(out)
+        if stop == 'length':
+            status, incomplete_details, ev_type = 'incomplete', {'reason': 'max_output_tokens'}, 'response.incomplete'
+        else:
+            status, incomplete_details, ev_type = 'completed', None, 'response.completed'
+        final = _response_envelope(self.resp_id, self.model, self.created_at, status, output=self.output,
+                                   usage=usage, incomplete_details=incomplete_details, timings=timings)
+        self._emit(out, ev_type, {'response': final})
+        return out
+
+
+def openai_response_object(msg, model, stop='eos', usage=None, timings=None, resp_id=None,
+                           created_at=None, ids=None, id_fn=None, keep_cut=False):
+    """Non-streaming OpenAI Responses API response object from a ParsedMessage. Cut calls are left out unless
+    keep_cut is True."""
+    id_fn = id_fn or new_id
+    resp_id = resp_id or id_fn('resp_')
+    created_at = int(time.time()) if created_at is None else int(created_at)
+    output = []
+    if msg.reasoning_content:
+        output.append({
+            'id': id_fn('rs_'), 'type': 'reasoning', 'status': 'completed',
+            'summary': [{'type': 'summary_text', 'text': msg.reasoning_content}],
+            'content': [{'type': 'reasoning_text', 'text': msg.reasoning_content}],
+        })
+    ids = list(ids or ())
+    while len(ids) < len(msg.tool_calls):
+        ids.append(id_fn('call_'))
+    for kind, v in msg.order:
+        if kind == 'text':
+            output.append({
+                'id': id_fn('msg_'), 'type': 'message', 'status': 'completed', 'role': 'assistant',
+                'content': [{'type': 'output_text', 'text': v, 'annotations': []}],
+            })
+        elif keep_cut or not msg.tool_calls[v].cut:
+            c = msg.tool_calls[v]
+            output.append({
+                'id': id_fn('fc_'), 'type': 'function_call', 'status': 'completed',
+                'call_id': ids[v], 'name': c.name, 'arguments': c.arguments,
+            })
+    if stop == 'length':
+        status, incomplete_details = 'incomplete', {'reason': 'max_output_tokens'}
+    else:
+        status, incomplete_details = 'completed', None
+    return _response_envelope(resp_id, model, created_at, status, output=output,
+                              usage=usage, incomplete_details=incomplete_details, timings=timings)
