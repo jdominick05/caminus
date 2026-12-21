@@ -265,6 +265,7 @@ class QwenTokenizer:
         return StreamDecoder(self, skip_special)
 
 
+
 def _alt_re(texts):
     if not texts:
         return None
@@ -277,16 +278,30 @@ def _tok_str(v):
     return v if isinstance(v, str) else None
 
 
-def _tok_id(v):
-    if isinstance(v, list):
-        v = v[0] if v else None
+def _tok_ids_list(v):
+    if isinstance(v, (list, tuple)):
+        out = []
+        for x in v:
+            if not isinstance(x, bool) and x is not None:
+                try:
+                    i = int(x)
+                    if i >= 0:
+                        out.append(i)
+                except (TypeError, ValueError):
+                    pass
+        return out
     if isinstance(v, bool) or v is None:
-        return None
+        return []
     try:
         i = int(v)
+        return [i] if i >= 0 else []
     except (TypeError, ValueError):
-        return None
-    return i if i >= 0 else None
+        return []
+
+
+def _tok_id(v):
+    ids = _tok_ids_list(v)
+    return ids[0] if ids else None
 
 
 def _decoder_steps(dec):
@@ -303,11 +318,13 @@ def _decoder_steps(dec):
 class HFTokenizer:
     """HuggingFace tokenizer.json + tokenizer_config.json tokenizer matching QwenTokenizer's serving interface.
 
-    Supports Llama / SentencePiece BPE tokenizers (▁ -> space, <0xXX> byte fallback, optional leading-space strip from
-    tokenizer.json's Strip decoder) as well as byte-level BPE HF tokenizers. Uses Rust `tokenizers` for plain BPE
+    Supports ByteLevel BPE (e.g. Muse-Glimmer) and Llama / SentencePiece BPE tokenizers (▁ -> space, <0xXX> byte fallback,
+    optional leading-space strip from tokenizer.json's Strip decoder), nested text_config in config.json, multi-EOS lists
+    from generation_config.json (self.eos_ids), and standalone chat_template.jinja. Uses Rust `tokenizers` for plain BPE
     fragments and Python special-token partitioning so literal-tag marking and prefix cuts behave like QwenTokenizer."""
 
-    def __init__(self, tk, plain_tk, vocab, control, user_defined, token_bytes, strip_leading_space=False):
+    def __init__(self, tk, plain_tk, vocab, control, user_defined, token_bytes,
+                 strip_leading_space=False, eos_ids=()):
         self.engine = 'hf'
         self._tk = tk
         self._plain_tk = plain_tk
@@ -316,6 +333,7 @@ class HFTokenizer:
         self.vocab = vocab
         self.n_vocab = len(vocab.tokens)
         self.eos_id = vocab.eos_id if vocab.eos_id is not None and vocab.eos_id >= 0 else None
+        self.eos_ids = tuple(int(x) for x in eos_ids) if eos_ids else ((self.eos_id,) if self.eos_id is not None else ())
         self.bos_id = vocab.bos_id if vocab.bos_id is not None and vocab.bos_id >= 0 else None
         self.control = dict(control)
         self.user_defined = dict(user_defined)
@@ -339,36 +357,39 @@ class HFTokenizer:
         plain_cfg = dict(cfg, added_tokens=[])
         plain_tk = Tokenizer.from_str(json.dumps(plain_cfg))
 
-        tok_cfg = {}
-        tok_cfg_path = os.path.join(model_dir, 'tokenizer_config.json')
-        if os.path.isfile(tok_cfg_path):
-            with open(tok_cfg_path, encoding='utf-8') as f:
-                tok_cfg = json.load(f)
-        model_cfg = {}
-        model_cfg_path = os.path.join(model_dir, 'config.json')
-        if os.path.isfile(model_cfg_path):
-            with open(model_cfg_path, encoding='utf-8') as f:
-                model_cfg = json.load(f)
+        tok_cfg, model_cfg, gen_cfg = {}, {}, {}
+        for fn, target in (('tokenizer_config.json', tok_cfg), ('config.json', model_cfg), ('generation_config.json', gen_cfg)):
+            p = os.path.join(model_dir, fn)
+            if os.path.isfile(p):
+                with open(p, encoding='utf-8') as f:
+                    target.update(json.load(f))
+        text_cfg = model_cfg.get('text_config') if isinstance(model_cfg.get('text_config'), dict) else {}
 
         n_vocab = tk.get_vocab_size(with_added_tokens=True)
         tokens = [tk.id_to_token(i) or '' for i in range(n_vocab)]
 
-        def resolve_id(id_key, tok_key):
-            i = _tok_id(tok_cfg.get(id_key))
-            if i is not None and 0 <= i < n_vocab:
-                return i
-            s = _tok_str(tok_cfg.get(tok_key))
-            if s is not None:
-                i = tk.token_to_id(s)
-                if i is not None and 0 <= i < n_vocab:
-                    return int(i)
-            i = _tok_id(model_cfg.get(id_key))
-            return i if (i is not None and 0 <= i < n_vocab) else None
+        def resolve_ids(id_key, tok_key):
+            out = []
+            for src in (gen_cfg, tok_cfg, text_cfg, model_cfg):
+                for x in _tok_ids_list(src.get(id_key)):
+                    if 0 <= x < n_vocab and x not in out:
+                        out.append(x)
+            if not out:
+                s = _tok_str(tok_cfg.get(tok_key))
+                if s is not None:
+                    i = tk.token_to_id(s)
+                    if i is not None and 0 <= i < n_vocab:
+                        out.append(int(i))
+            return out
 
-        bos_id = resolve_id('bos_token_id', 'bos_token')
-        eos_id = resolve_id('eos_token_id', 'eos_token')
-        pad_id = resolve_id('pad_token_id', 'pad_token')
-        unk_id = resolve_id('unk_token_id', 'unk_token')
+        bos_ids = resolve_ids('bos_token_id', 'bos_token')
+        eos_ids = resolve_ids('eos_token_id', 'eos_token')
+        pad_ids = resolve_ids('pad_token_id', 'pad_token')
+        unk_ids = resolve_ids('unk_token_id', 'unk_token')
+        bos_id = bos_ids[0] if bos_ids else None
+        eos_id = eos_ids[0] if eos_ids else None
+        pad_id = pad_ids[0] if pad_ids else None
+        unk_id = unk_ids[0] if unk_ids else None
 
         control, user_defined = {}, {}
         for item in cfg.get('added_tokens') or ():
@@ -389,10 +410,9 @@ class HFTokenizer:
                     control.setdefault(content, tid)
                 elif content not in control:
                     user_defined.setdefault(content, tid)
-        for tid in (bos_id, eos_id, unk_id, pad_id):
-            if tid is not None and 0 <= tid < n_vocab and tokens[tid]:
-                if tokens[tid] not in user_defined:
-                    control.setdefault(tokens[tid], tid)
+        for tid in tuple(bos_ids) + tuple(eos_ids) + tuple(unk_ids) + tuple(pad_ids):
+            if 0 <= tid < n_vocab and tokens[tid] and tokens[tid] not in user_defined:
+                control.setdefault(tokens[tid], tid)
 
         steps = _decoder_steps(cfg.get('decoder'))
         is_byte_level = any(s.get('type') == 'ByteLevel' for s in steps)
@@ -437,8 +457,13 @@ class HFTokenizer:
 
         tpl = tok_cfg.get('chat_template')
         if isinstance(tpl, list):
-            tpl = next((x.get('template') for x in tpl if isinstance(x, dict) and x.get('name') == 'default' and x.get('template')), None) \
-                or next((x.get('template') for x in tpl if isinstance(x, dict) and x.get('template')), None)
+            tpl = (next((x.get('template') for x in tpl if isinstance(x, dict) and x.get('name') == 'default' and x.get('template')), None)
+                   or next((x.get('template') for x in tpl if isinstance(x, dict) and x.get('template')), None))
+        if not isinstance(tpl, str) or not tpl.strip():
+            jinja_path = os.path.join(model_dir, 'chat_template.jinja')
+            if os.path.isfile(jinja_path):
+                with open(jinja_path, encoding='utf-8') as f:
+                    tpl = f.read()
         if not isinstance(tpl, str) or not tpl.strip():
             tpl = DEFAULT_BASE_CHAT_TEMPLATE
 
@@ -455,7 +480,8 @@ class HFTokenizer:
             add_bos=bool(tok_cfg.get('add_bos_token', False)),
             meta={},
         )
-        return cls(tk, plain_tk, vocab, control, user_defined, raw_bytes, strip_leading_space=strip_leading_space)
+        return cls(tk, plain_tk, vocab, control, user_defined, raw_bytes,
+                   strip_leading_space=strip_leading_space, eos_ids=eos_ids)
 
     # ------------------------------------------------------------------------------------------------ encode
     def encode_plain(self, text):
