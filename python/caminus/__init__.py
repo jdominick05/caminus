@@ -1,3 +1,4 @@
-"""Caminus: an RDNA3 inference engine (K3, a persistent decode megakernel) serving the Qwen3.8-Flash-Next GSQ-RCO Coder on two
-gfx1100 cards (docs/dev/packaging.md). `caminus --help` lists the commands. Importing the package imports nothing heavy."""
+"""Caminus: an AMD RDNA3 (gfx1100) inference & training research and playground engine (custom HIP kernels, persistent K3
+decode, batched prefill, speculative decoding, experimental quantization and training). `caminus --help` lists commands.
+Importing the package imports nothing heavy."""
 __version__ = '0.4.1'

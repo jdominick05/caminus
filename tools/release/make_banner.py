@@ -1,6 +1,5 @@
 """docs/banner.svg: the CAMINUS block-letter wordmark (5-row pixel font, solid verdigris letters, two brass outline
-echoes), taking turns with QWAMINUS, in Caminus's own palette, Iron & Patina (panel/themes/caminus.theme: the panel's
-and Ember's default theme).
+echoes), taking turns with QWAMINUS, in Caminus's own palette, Iron & Patina.
 
   python -I tools/release/make_banner.py [docs/banner.svg]
   python -I tools/release/make_banner.py --social [docs/social-preview.svg]
@@ -28,7 +27,7 @@ GLYPHS = {
 }
 CELL, GAP = 26, 1                    # px per pixel cell, letter gap in cells
 BANDS = ['#5fc4b0'] * 5                                         # the letters: verdigris, the theme's accent (one solid colour)
-ECHO = [(9, 9, 0.75), (16, 16, 0.4)]                              # outline offsets (px) and opacity, the panel's muted grey
+ECHO = [(9, 9, 0.75), (16, 16, 0.4)]                              # outline offsets (px) and opacity
 BG = ('#15181c', '#1e2328')                                       # the theme's background (cast iron), then its surface
 EDGE, ECHO_C = '#39424b', '#d9ad62'                               # the theme's border; the echoes in brass, its second colour
 W, H = 1280, 240
@@ -105,8 +104,8 @@ def wordmark(cs, ox, oy, cell, echo, indent='  '):
 
 
 SOCIAL_W, SOCIAL_H, SAFE = 1280, 640, 80     # GitHub's social preview size and its recommended border (40 pt at 2x)
-SOCIAL_LINES = ('Fast local models on your AMD Radeon RX 7900 cards',                 # the README's first line, in two
-                'and Ember, an AI agent that works with them')
+SOCIAL_LINES = ('AMD RDNA3 (gfx1100) inference & training engine',
+                'custom HIP kernels, K3 decode, speculative decoding & low-bit training')
 SOCIAL_BADGES = [('RX 7900 XTX / XT', '#5fc4b0'), ('Qwen models', '#7fb2e5'),          # the README's badge colours
                  ('OpenAI / Anthropic API', '#e0904f'), ('AGPL-3.0', '#d9ad62')]
 SANS = "'Ubuntu Sans',Cantarell,Inter,'Segoe UI',system-ui,sans-serif"

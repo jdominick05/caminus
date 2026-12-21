@@ -1,9 +1,9 @@
-"""CPU tests of the management commands (caminus.cmd.manage, caminus.cmd.qwen_code): nothing touches a GPU or the network.
+"""CPU tests of the management commands (caminus.cmd.manage): nothing touches a GPU or the network.
 
   python -I tests/cmd/test_manage.py --scratch DIR     RESULT PASS
 
 Model files are sparse files of the manifest's sizes under a scratch model directory; servers are server.json files with
-dead or live (this process's child) guard pids; the Qwen homes are scratch directories (never ~/.config/caminus or ~/.qwen)."""
+dead or live (this process's child) guard pids."""
 import argparse
 import contextlib
 import json
@@ -43,7 +43,7 @@ def main():
     for k in ('CAMINUS_CODER', 'K3_GGUF', 'CAMINUS_DFLASH', 'CAMINUS_MODEL_SEARCH', 'LLMTOP_CONFIG'):
         os.environ.pop(k, None)
     from caminus import models
-    from caminus.cmd import manage, qwen_code
+    from caminus.cmd import manage
 
     # The basic panel's model picker gets capabilities from the serving registry, without importing the GPU runtime.
     swift_modes = manage.serving_modes(models.BY_NAME['swift-1.5'])
@@ -413,24 +413,6 @@ def main():
                 refused.append((mm.name, kv, extra, str(err)))
     check(not refused, f'start --kv: q8 refused for swift-1.5 (one card or two) and the Coder, naming the model that takes it; '
                        f'--kv and the serve flag disagreeing, or another format, refused ({refused or "all refused"})')
-    real_start_one, team_starts = manage.start_one, []
-    manage.start_one = lambda *x, **k: team_starts.append((x, k)) or {}
-    team_out = []
-    try:
-        for argv in (['--team', 'brain-hands', '--kv', 'q8'], ['--team', 'brain-hands', '--kv', 'f16'],
-                     ['--team', 'brain-hands', '--', '--kv', 'q8']):
-            err = io.StringIO()
-            try:
-                with contextlib.redirect_stderr(err):
-                    rc = manage.cmd_start(argv)
-            except SystemExit as e:
-                rc = e.code
-            team_out.append((rc, err.getvalue()))
-    finally:
-        manage.start_one = real_start_one
-    check(not team_starts and all(rc == 2 and '--kv applies to one model, not to --team brain-hands' in e for rc, e in team_out),
-          f'start --team with --kv (or `-- --kv`) is refused before any server starts, not dropped '
-          f'({[(rc, e.strip().splitlines()[-1:]) for rc, e in team_out]}, starts {len(team_starts)})')
     from caminus import arch as _ar
     seen = []
 
@@ -533,120 +515,6 @@ def main():
     check(v['state'] == 'ready' and v['kv'] == 'q8' and v_old['kv'] is None and 'kv q8' in buf.getvalue() and '40,960 ctx' in buf.getvalue(),
           f'ps: the KV cache from /props (q8; an older server without the key: none shown): {buf.getvalue().splitlines()[:1]}')
 
-    # ---- monitor: preserve global RGB/display preferences while routing each server to its own sessions and port
-    prefs_dir = os.path.join(S, 'config', 'caminus')
-    os.makedirs(prefs_dir, exist_ok=True)
-    prefs_path = os.path.join(prefs_dir, 'top.json')
-    prefs = {'openrgb': {'enabled': True, 'fps': 10, 'speed': .5, 'zones': {'Fan': 'ring'}},
-             'web': {'enabled': False, 'listen': '127.0.0.1:8765'}, 'hold_file': 'maintenance.hold',
-             'server_url': 'http://old-server:1', 'sessions_dir': 'old-sessions'}
-    original = b'\xef\xbb\xbf' + json.dumps(prefs).encode()
-    with open(prefs_path, 'wb') as f:
-        f.write(original)
-    monitor = dict(name='monitor', model='qwen3.6', port=18096)
-    generated = manage.top_config(monitor)
-    with open(generated) as f:
-        top = json.load(f)
-    check(top['openrgb'] == prefs['openrgb'] and top['web'] == prefs['web'],
-          'top: RGB and display preferences survive the generated server config')
-    check(top['server_url'] == 'http://127.0.0.1:18096' and
-          top['sessions_dir'] == os.path.join(qwen_code.home_for(monitor), 'projects') and
-          top['hold_file'] == os.path.join(prefs_dir, 'maintenance.hold'),
-          'top: server routing wins; relative preference paths still belong to the source directory')
-    with open(prefs_path, 'rb') as f:
-        check(f.read() == original, 'top: user preferences left byte-identical')
-    check(os.stat(generated).st_mode & 0o777 == 0o600, 'top: generated preferences are private (0600)')
-    custom = os.path.join(S, 'custom-top.json')
-    with open(custom, 'w') as f:
-        json.dump({'openrgb': {'enabled': True, 'brightness': .25}}, f)
-    os.environ['LLMTOP_CONFIG'] = custom
-    with open(manage.top_config(monitor)) as f:
-        check(json.load(f)['openrgb']['brightness'] == .25, 'top: LLMTOP_CONFIG chooses the preference source')
-    with open(generated, 'rb') as f:
-        previous = f.read()
-    for bad in ('{broken', '[]', 'null'):
-        with open(custom, 'w') as f:
-            f.write(bad)
-        try:
-            manage.top_config(monitor)
-            check(False, 'top: invalid preferences refused')
-        except manage.ManageError:
-            with open(generated, 'rb') as f:
-                check(f.read() == previous, 'top: invalid preferences refused without replacing the runtime config')
-    # Explicit configs bypass the generated template, with or without a positional server name.
-    before_servers, before_alive, before_exec = manage.all_servers, manage.alive, manage.exec_panel
-    launched = []
-    manage.all_servers, manage.alive = lambda: [monitor], lambda pid: True
-    manage.exec_panel = lambda args: launched.append(args) or 0
-    try:
-        for argv in (['-config', prefs_path], ['monitor', '--config', prefs_path]):
-            check(manage.cmd_top(argv) == 0 and launched[-1] == ['top', '-config', prefs_path],
-                  'top: explicit -config reaches the monitor even when global preferences are broken')
-    finally:
-        manage.all_servers, manage.alive, manage.exec_panel = before_servers, before_alive, before_exec
-        os.environ.pop('LLMTOP_CONFIG')
-    from unittest.mock import patch
-    with patch.object(manage.os, 'replace', side_effect=OSError('simulated publish failure')):
-        try:
-            manage.top_config(monitor)
-            check(False, 'top: config publication failure surfaced')
-        except OSError:
-            with open(generated, 'rb') as f:
-                check(f.read() == previous, 'top: failed publication leaves the previous runtime config intact')
-    check(not [n for n in os.listdir(os.path.dirname(generated)) if n.startswith('.top-')],
-          'top: failed publication cleans up only its own temporary file')
-
-    # ---- Qwen Code: the merge keeps the user's own providers and choices, swaps only Caminus's entries
-    user = {'modelProviders': {'openai': [{'id': 'my-own', 'baseUrl': 'https://example.invalid/v1', 'envKey': 'MY_KEY'},
-                                          {'id': 'k3-coder', 'baseUrl': 'http://127.0.0.1:8092/v1', 'envKey': 'CAMINUS_API_KEY'}]},
-            'model': {'name': 'k3-coder'}, 'fastModel': 'my-own', 'mcpServers': {'x': {'command': 'y'}}}
-    provs = [{'id': 'qwen3.6', 'envKey': 'CAMINUS_API_KEY', 'baseUrl': 'http://127.0.0.1:8093/v1'},
-             {'id': 'qwen3.6-nothink', 'envKey': 'CAMINUS_API_KEY', 'baseUrl': 'http://127.0.0.1:8093/v1'}]
-    m = qwen_code.merged(user, provs, 'qwen3.6', 'qwen3.6-nothink')
-    ids = [x['id'] for x in m['modelProviders']['openai']]
-    check(ids == ['my-own', 'qwen3.6', 'qwen3.6-nothink'], f'qwen-code: the user\'s provider kept, the old Caminus one replaced ({ids})')
-    check(m['model']['name'] == 'qwen3.6' and m['fastModel'] == 'my-own' and m['mcpServers'] == user['mcpServers'],
-          'qwen-code: model.name moves off the gone Caminus id; the user\'s fastModel and MCP servers stay')
-    check(user['modelProviders']['openai'][1]['id'] == 'k3-coder', 'qwen-code: merged() leaves its input unchanged')
-    # setup() against a fake running server, into the scratch home: settings written 0600, the old file kept as a backup
-    srv = dict(name='qwen3.6', model='qwen3.6', port=8093, alias='qwen3.6', guard_pid=1)
-    qwen_code.running = lambda: [srv]
-    qwen_code.server_ids = lambda s: (['qwen3.6', 'qwen3.6-nothink'], 262144)
-    home = os.environ['CAMINUS_QWEN_HOME']
-    os.makedirs(home, exist_ok=True)
-    with open(os.path.join(home, 'settings.json'), 'w') as f:
-        json.dump(user, f)
-    note, h = qwen_code.setup(say=lambda s: None)
-    sp = os.path.join(h, 'settings.json')
-    with open(sp) as f:
-        got = json.load(f)
-    baks = [x for x in os.listdir(h) if x.startswith('settings.json.bak-')]
-    win = {x['id']: x['generationConfig']['contextWindowSize'] for x in got['modelProviders']['openai'] if x.get('envKey') == 'CAMINUS_API_KEY'}
-    check(h == home and oct(os.stat(sp).st_mode & 0o777) == '0o600' and len(baks) == 1,
-          f'qwen-code setup: written to the scratch home (0600), the old settings kept as {baks}')
-    check(win == {'qwen3.6': 262000, 'qwen3.6-nothink': 262000} and got['model']['name'] == 'qwen3.6',
-          f'qwen-code setup: the server\'s ids with its context ({win})')
-    # the brain / hands team: the shipped config's agent rules (one hands agent at a time, grades, Explore on the hands)
-    team = [dict(name='brain', model='arex-2', port=8092, alias='arex-2', guard_pid=1), dict(name='hands', model='qwen3.6', port=8093, alias='qwen3.6', guard_pid=1)]
-    qwen_code.running = lambda: team
-    qwen_code.server_ids = lambda s: ([s['alias'], s['alias'] + '-nothink'], 90112 if s['name'] == 'brain' else 262144)
-    note, h = qwen_code.setup(say=lambda s: None)
-    with open(os.path.join(h, 'settings.json')) as f:
-        ts = json.load(f)
-    ag = ts.get('agents', {})
-    check(h == home + '-bh' and ts['model']['name'] == 'arex-2' and ts['fastModel'] == 'qwen3.6-nothink'
-          and ag.get('maxParallelAgentsByModel') == {'qwen3.6': 1, 'qwen3.6-nothink': 1}
-          and ag.get('modelGrades') == {'hands': 'qwen3.6', 'hands-quick': 'qwen3.6-nothink'}
-          and ag.get('builtin', {}).get('exploreModel') == 'qwen3.6' and 'exploreModel' not in ag
-          and ts.get('context', {}).get('fileName') == ['QWEN.md', 'BRAIN.md']
-          and os.path.isfile(os.path.join(h, 'agents', 'hands.md')) and os.path.isfile(os.path.join(h, 'BRAIN.md')),
-          f'qwen-code setup (team): the shipped agent rules, the hands agent and BRAIN.md in {h} ({ag})')
-    qwen_code.running = lambda: [srv]
-    qwen_code.server_ids = lambda s: (['qwen3.6', 'qwen3.6-nothink'], 262144)
-    st_ = qwen_code.status()
-    check(st_['home'] == home and st_['target'] == 'qwen3.6', f"qwen-code status: home {st_['home']}, set up for {st_['target']}")
-    check(not os.path.exists(os.path.expanduser('~/.qwen/settings.json.bak-x')), 'qwen-code: nothing written under ~/.qwen')
-
     paused_checks(S)
     unmanaged_checks(S)
     reload_checks(S)
@@ -667,7 +535,6 @@ try:
     manage.start_one('qwen3.6-hauhau', wait=False); out['start'] = 'started'
 except manage.ManageError as e:
     out['start'] = str(e)
-out['team'] = manage.cmd_start(['--team', 'brain-hands', '--json'])
 out['serve'] = {a: arch.paused(arch.ARCHS[a]) for a in ('qwen35moe', 'qwen3next', 'qwen35', 'qwen35-own', 'qwen3moe', 'qwen4exp')}
 print(json.dumps(out))
 '''
@@ -835,8 +702,6 @@ def paused_checks(S):
     check(o['pull'] == 2 and o['download'] == 2 and 'paused' in r.stderr and 'Qwen3-Coder-Next is paused' in r.stderr,
           f'paused: caminus pull / caminus download refuse a paused model with the reason (pull {o["pull"]}, download {o["download"]})')
     check('paused' in o['start'], f'paused: caminus start refuses a paused model ({o["start"]})')
-    check(o['team'] not in (0, None) and 'brain-hands team is paused' in r.stdout + r.stderr,
-          f'paused: caminus start --team brain-hands is refused before any server starts (rc {o["team"]})')
     sv = o['serve']
     check(all(sv[a] and 'CAMINUS_ALLOW_PAUSED=1' in sv[a] for a in ('qwen35moe', 'qwen3next', 'qwen35'))
           and not any(sv[a] for a in ('qwen35-own', 'qwen3moe', 'qwen4exp')),
@@ -918,18 +783,6 @@ def unmanaged_checks(S):
     finally:
         manage.http_json, manage.all_servers = real_http, real_all
     check(other == [], f'unmanaged: a port answered by another engine is not this process\'s server ({other})')
-    # caminus top NAME picks the named outside server, not the first one
-    configs = []
-    real = (manage.all_servers, manage.unmanaged_servers, manage.top_config, manage.exec_panel)
-    manage.all_servers = lambda: []
-    manage.unmanaged_servers = lambda: [dict(name='observed-8092', port=8092), dict(name='observed-8093', port=8093)]
-    manage.top_config = lambda s: configs.append(s['name']) or '/dev/null'
-    manage.exec_panel = lambda argv: 0
-    try:
-        rc = manage.cmd_top(['observed-8093'])
-    finally:
-        manage.all_servers, manage.unmanaged_servers, manage.top_config, manage.exec_panel = real
-    check(rc == 0 and configs == ['observed-8093'], f'top: the named outside server is watched, not the first ({rc} {configs})')
 
 
 if __name__ == '__main__':

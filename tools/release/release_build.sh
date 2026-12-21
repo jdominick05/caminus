@@ -36,7 +36,7 @@ die() { echo "release_build: $*" >&2; exit 2; }
 
 git rev-parse --git-dir > /dev/null 2>&1 || die "not a git checkout"
 [ -z "$(git status --porcelain --untracked-files=all)" ] || die "the tree has changes or untracked files (git status): build from a clean checkout"
-for d in build python/caminus/hsaco python/caminus/share/caminus-panel .pybuild dist; do
+for d in build python/caminus/hsaco .pybuild dist; do
     [ ! -e "$d" ] || die "$d exists: build from a fresh clone (nothing here is deleted)"
 done
 ls -d python/*.egg-info > /dev/null 2>&1 && die "python/*.egg-info exists: build from a fresh clone"
@@ -48,7 +48,7 @@ if [ "$mode" = tag ]; then
     TC=$(git rev-parse --verify --quiet "refs/tags/$TAG^{commit}" || true)
     [ "$TC" = "$HEAD" ] || die "the tag $TAG does not name HEAD ($HEAD; the tag: ${TC:-none}): tag the release commit, or --untagged for a rehearsal"
 fi
-export BUILD_KERNELS_ONLY=1   # build.sh: the code objects only (the runtime tests are not shipped and need torch)
+export CAMINUS_REQUIRE_KERNELS=1
 CT=$(git log -1 --format=%ct "$HEAD")
 SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH:-$CT}
 [[ "$SOURCE_DATE_EPOCH" =~ ^[0-9]+$ ]] || die "SOURCE_DATE_EPOCH must be whole seconds since 1970, not '$SOURCE_DATE_EPOCH'"
@@ -63,13 +63,6 @@ echo "release_build: ./build.sh done ($(ls build/*.hsaco | wc -l) code objects; 
 "$PY" -I tools/release/stage_kernels.py
 STAGED=python/caminus/hsaco/gfx1100
 echo "release_build: provenance: $("$PY" -I -c "import json; p = json.load(open('$STAGED/provenance.json')); g = p['ggml_headers']; print(f\"built {p['built']} ({p['built_from']}); ggml headers {g['commit']} {'(dirty)' if g['dirty'] else '(clean)'}\")")"
-# the panel (panel/, Go): built reproducibly (no VCS stamp, no build id, trimmed paths, the package's version), static for
-# linux/amd64 whatever the host (the wheel's tag, setup.py's WHEEL_TAG, says x86-64; verify_release.py checks the ELF), and staged as
-# package data (pyproject.toml: share/caminus-panel), so `caminus panel` works from the wheel
-command -v go > /dev/null || die "go is missing: the panel is part of the release (panel/; Go 1.26 or newer)"
-(cd panel && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 GOFLAGS=-buildvcs=false go build -trimpath -ldflags "-s -w -buildid= -X main.version=$VER" \
-    -o ../python/caminus/share/caminus-panel .) > build/release-panel.log 2>&1 || { tail -30 build/release-panel.log >&2; die "go build of the panel failed"; }
-echo "release_build: the panel built ($(go version | cut -d' ' -f3); sha256 $(sha256sum python/caminus/share/caminus-panel | cut -c1-16))"
 HASHES=packaging/gfx1100-kernels.sha256
 staged_list() { "$PY" -I -c "import json; o = json.load(open('$STAGED/provenance.json'))['objects']; print(''.join(f'{o[n][\"sha256\"]}  {n}\n' for n in sorted(o)), end='')"; }
 if [ "$mode" = hashes ]; then

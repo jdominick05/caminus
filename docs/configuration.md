@@ -12,9 +12,6 @@ to get started: the defaults work.
 | The prompt cache on disk (up to 64 GB for the whole folder, 7 days) | `~/.cache/caminus/kv` | `kv_dir` / `CAMINUS_KV_DIR` |
 | The request log and replay files (up to 10 GB, 7 days) | `~/.cache/caminus/flight` | `flight_dir` / `CAMINUS_FLIGHT_DIR` |
 | Server logs and state | `~/.local/state/caminus` | `state_dir` / `CAMINUS_STATE_DIR` |
-| Qwen Code's home for Caminus | `~/.config/caminus/qwen-home` | `CAMINUS_QWEN_HOME` |
-| The panel's settings | `~/.config/caminus/panel.json` | |
-| The live monitor's settings, including OpenRGB | `~/.config/caminus/top.json` | `LLMTOP_CONFIG` |
 
 `caminus doctor` prints the paths in effect.
 
@@ -31,8 +28,8 @@ kv_dir = "/fast-ssd/caminus-kv"
 
 ## Server options
 
-Each model starts with good defaults. To change one, use the panel's options editor (`o`), or pass it to
-`caminus serve` (`caminus serve --help` lists them all). A few you may want:
+Each model starts with good defaults. Pass flags directly to `caminus serve` (`caminus serve --help` lists them all)
+or forward them after `--` via `caminus start NAME -- FLAGS`. A few you may want:
 
 | Option | What it does |
 |---|---|
@@ -80,4 +77,4 @@ Serve and replay disable optional ROCm profiler registration by default to avoid
 ## Monitoring a server
 
 Each server serves `/health`, `/metrics` (Prometheus), `/slots` and `/caminus/status` (JSON). None of them include the text
-of your requests. `caminus top` and the panel's monitor read them.
+of your requests.

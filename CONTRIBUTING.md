@@ -1,64 +1,59 @@
 # Contributing to Caminus
 
-Thanks for helping. Caminus has been tested on one machine so far, so you can help a lot without writing any code.
+Thanks for helping. Caminus is an AMD RDNA3 (`gfx1100`) inference and training research engine; hardware reports,
+reproducible bug reports, benchmarks, and focused pull requests all help.
 
 ## Ways to help
 
 - **Send a hardware report.** Run Caminus on your cards and
   [tell us how it went](https://github.com/jdominick05/caminus/issues/new?template=hardware_report.yml), even when it all
-  worked. This is the most useful thing you can do right now.
+  worked.
 - **Report a bug.** [Open an issue](https://github.com/jdominick05/caminus/issues/new?template=bug_report.yml) with the
   output of `caminus doctor`. Please leave out private conversations and code.
 - **Report a security problem** privately, never in an issue: [SECURITY.md](SECURITY.md) says how.
-- **Ask for something.** A model, a card, a tool:
-  [feature requests](https://github.com/jdominick05/caminus/issues/new?template=feature_request.yml) are welcome.
-- **Improve the docs.** If a page confused you, a fix or an issue saying where you got stuck helps the next person.
+- **Propose a slice or feature.** Use the [slice](https://github.com/jdominick05/caminus/issues/new?template=slice.yml)
+  or [feature request](https://github.com/jdominick05/caminus/issues/new?template=feature_request.yml) template.
 - **Send code.** Read on.
 
 ## Sending a pull request
 
-1. Fork the repository and make a branch for your change.
+1. Fork or branch from `main` (`<type>/<issue>-<slug>`). Keep each pull request scoped to one issue.
 2. Set up a checkout: [building from source](docs/dev/building.md).
-3. Make the change. Keep it focused: one change per pull request.
-4. Run the CPU tests (no GPU needed): `python -I tests/ci_cpu.py --scratch <a fresh directory>`. CI runs the same.
-5. If your change touches GPU code, run the GPU tests that cover it, following [GPU safety](docs/dev/gpu-safety.md), and
-   say in the pull request which cards you ran them on.
-6. Open the pull request **against the `testing` branch**, not `main`. Changes collect in `testing` and move to `main` for
-   a release.
+3. Run the CPU tests and privacy scan (no GPU needed):
+   ```bash
+   python -I tests/ci_cpu.py --scratch <a fresh directory>
+   python -I tools/release/privacy_scan.py --self-test
+   python -I tools/release/privacy_scan.py .
+   ```
+4. If your change touches `kernels/` or K3 tape builders (`engine/`, `decode/`, `prefill/`), run the covering GPU
+   gates under `tools/guard.sh` following [GPU safety](docs/dev/gpu-safety.md) and include the `objcheck.py` output,
+   cards used, and measured numbers in the PR body.
+5. Open the pull request **against `main`**. `main` uses squash-merge only with required GitHub-hosted CI checks
+   (`linux-check`, `windows-check`, `privacy`, `Contributor licence agreement`) and Pullfrog review.
 
-Commit messages look like `area : what changed`, for example `prefill : one launch checker per module`. Explain why in
-the body, with the numbers you measured if it's about speed.
-
-A pull request that adds more lines than it removes also says what it builds on and what it took out: a `Reuses:` and
-a `Removes:` line in the body (the template has both; `tools/pr_ready.py` explains a failure).
+Commit headlines follow `<area> : <what>` (for example `prefill : one launch checker per module`). Include `Closes #N`,
+`Demo:`, `Reuses:`, and `Removes:` in the PR body as prompted by the pull request template. Never pin exact test counts
+in `AGENTS.md` or `README.md`.
 
 ### The contributor licence agreement
 
-Before your first pull request is merged, you'll be asked to agree to the
-[contributor licence agreement](CLA.md) (CLA). You keep the copyright to your code; the CLA gives the maintainer a licence
-to it that includes relicensing the project later, for example to offer a commercial licence next to the AGPL. Your code
-stays under the AGPL in this repository either way.
+Before your first pull request is merged, you will be asked to sign the
+[contributor licence agreement](CLA.md) (CLA). You keep copyright to your code; the CLA gives the maintainer a licence
+that allows offering alternative licensing alongside AGPL-3.0-or-later. Your code remains AGPL-3.0-or-later in this
+repository either way.
 
-Signing takes one comment: on your first pull request a bot posts a link to the agreement and the sentence to reply
-with. One signature covers all your later pull requests.
+Signing takes one comment on your first pull request; one signature covers all future pull requests.
 
 ### AI-assisted contributions
 
-You're welcome to use AI coding tools. Add an `Assisted-by: <tool or model>` line to the commits it helped with, review
-everything it wrote, and make sure the CPU tests pass. You're responsible for the change either way.
-
-A commit written without AI help has no `Assisted-by:` line. Put `AI assistance: none` on a line of its own in the pull
-request body, and the metadata check (`tools/pr_ready.py`, the `pr-metadata` job) accepts commits with no trailer. Without
-that line, each commit needs exactly one `Assisted-by:` line.
+AI coding tools are welcome. Add an `Assisted-by: <model or tool>` trailer to commits written with AI assistance, never
+include `Co-Authored-By:` or private session links, review every line, and verify all CI checks pass.
 
 ## Where to start reading
 
-- [How it works](docs/dev/architecture.md): the engine, the prompt path, the cache and the server in one page.
-- [Testing](docs/dev/testing.md): the CPU suites, the GPU tests and the accuracy gates.
+- [How it works](docs/dev/architecture.md): the decode engine, prefill path, prompt cache, and HTTP server.
+- [Testing](docs/dev/testing.md): CPU suites, GPU tests, and accuracy gates.
 - [Adding a model](docs/dev/adding-a-model.md): what a new model family needs.
-- [Design choices](docs/dev/design-choices.md): what's settled and why.
-- Everything else (the terms, specs, benchmarks): the table in [AGENTS.md](AGENTS.md#where-to-look).
-
-Comments in the code cite labels from the private development history: decision numbers like D-281, step names like
-`impl:package`, and plan documents that aren't in this repository. Treat them as labels; the code and the tests are the
-authority.
+- [Training stack](docs/dev/training-stack.md): RDNA3 training kernels and Python modules.
+- [Design choices](docs/dev/design-choices.md): settled architectural decisions and why.
+- [AGENTS.md](AGENTS.md): module map, invariants, and workflow contract.

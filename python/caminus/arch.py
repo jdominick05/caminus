@@ -376,8 +376,8 @@ class Arch:
             need, = plan.need_mib(want)
             free = card['total_mib'] - host.used_mib(card)
             most = plan.maximum()
-        except Exception:                       # noqa: BLE001 - no projection for this entry or file: the caller says less
-            return ''
+        except Exception:                       # noqa: BLE001 - silent: extra words for a refusal the caller already
+            return ''                           # has (any entry's projection may fail here; the refusal stands alone)
         return host.need_text(need, plan.room_mib[0], free, want, most, min(AUTO_STEP, plan.native_ctx))
 
     def draft_refusal(self, draft, path=None):
@@ -866,7 +866,7 @@ class Dense35(OneCard):
         from .engine.q35_dense import module_of
         try:
             F = ggufio.GGUFFile(opt['model'])
-        except Exception:                       # noqa: BLE001 - a file this reader refuses: the server's own checks say why
+        except (OSError, ValueError):           # (missing, or refused: GGUFError; the server's own checks say why)
             return 'off'
         try:
             d = self.DRAFT_DEFAULT.get((module_of(F), self.cards), 'off')
@@ -1097,11 +1097,11 @@ class Dense35TP(Arch):
         from .engine.q35_dense import module_of
         try:
             F = ggufio.GGUFFile(path)
-        except Exception:                       # noqa: BLE001 - a file this reader refuses: the engine's own checks say why
+        except (OSError, ValueError):           # (missing, or refused: GGUFError; the engine's own checks say why)
             return None
         try:
             one = module_of(F)
-        except Exception:                       # noqa: BLE001 - formats module_of cannot place: the engine refuses them
+        except (KeyError, TypeError, ValueError):   # (a header module_of cannot place: the engine refuses it)
             return None
         finally:
             F.close()

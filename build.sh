@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Build every kernels/*.hip and every kernels/objects.tsv row (a source with defines) into a gfx1100 code object
-# (build/<name>.hsaco), then the C++ runtime tests.
+# (build/<name>.hsaco).
 # Code objects are runtime-neutral: PyTorch's HIP 7.2 runtime and TheRock's both load them via hipModuleLoadData.
 # BUILD_JOBS compiles run at once (default: the CPU count, at most 8; 1 = one after another). Every object is its own
 # compiler run with its own intermediates, so the count changes no byte of any output, and the output's order (this
@@ -163,22 +163,5 @@ done
 for v in Q6_K; do
     n=$(echo "$v" | tr 'A-Z' 'a-z'); o=build/obj/pf_gg_dense_$n; out=build/pf_gg_dense_$n.hsaco
     pfbuild "$out" "$o" kernels/pf_gg_dense.hip -DK3_DENSE_TYPE=GGML_TYPE_$v
-done
-finish
-# BUILD_KERNELS_ONLY=1 stops here (tools/release/release_build.sh, the CI image): the runtime tests below are not shipped and
-# need torch's HIP runtime; no code object depends on them
-if [ "${BUILD_KERNELS_ONLY:-0}" = 1 ]; then exit 0; fi
-# the C++ runtime and its tests, linked to torch's bundled HIP runtime and rocBLAS (the binaries training runs)
-TORCHLIB=${TORCHLIB:-$HOME/miniforge3/envs/drafter/lib/python3.12/site-packages/torch/lib}
-PATCHELF=${PATCHELF:-$HOME/miniforge3/envs/drafter/bin/patchelf}
-CXX="$TR/bin/amdclang++ -O2 -std=c++20 -I$TR/include -Iruntime -D__HIP_PLATFORM_AMD__"
-LINK="$TORCHLIB/libamdhip64.so $TORCHLIB/librocblas.so -Wl,-rpath,$TORCHLIB"   # full paths: not TheRock's runtime
-for t in runtime/test_*.cpp; do
-    out="build/$(basename "$t" .cpp)"
-    # torch ships these under unversioned names and its own libraries NEED those names; record the same, so the
-    # process loads exactly one copy of each (a soname-versioned entry would not be found, or load a second copy)
-    slot "$out"; { { $CXX runtime/rt.cpp runtime/s1.cpp "$t" -o "$out" $LINK &&
-        "$PATCHELF" --replace-needed libamdhip64.so.7 libamdhip64.so --replace-needed librocblas.so.5 librocblas.so "$out"; } \
-        > "$(joblog "$out")" 2>&1 && : > "$(jobok "$out")"; } &
 done
 finish

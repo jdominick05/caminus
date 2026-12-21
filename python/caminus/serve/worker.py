@@ -192,7 +192,7 @@ class EngineWorker:
                     except NumericalFailure as e:
                         self._break(e)
                     except Exception:   # noqa: BLE001 - an idle park that fails is skipped
-                        traceback.print_exc()
+                        self._print_exc()
                     continue
             else:
                 job = self.q.get()
@@ -363,7 +363,7 @@ class EngineWorker:
             job.events.put(('error', 'engine', str(e)))
         except Exception as e:      # noqa: BLE001 - the worker must survive anything a request triggers
             self.stats['internal_errors'] += 1
-            traceback.print_exc()
+            self._print_exc()
             try:
                 self.sess.abort()
                 self.stats['aborts'] += 1
@@ -371,25 +371,32 @@ class EngineWorker:
                 self._break(terminal, job)
                 return
             except Exception:       # noqa: BLE001 - the state is not consistent: drop it
-                traceback.print_exc()
+                self._print_exc()
                 self.stats['resets'] += 1
                 try:
                     self.sess.reset()
                 except NumericalFailure as terminal:
                     self._break(terminal, job)
                     return
-                except Exception:   # noqa: BLE001
-                    pass
+                except Exception:   # noqa: BLE001 - the reset failed too: logged; the next request finds the state
+                    self._print_exc()
             if so is not None:
                 so.error(job, 'internal')
             job.t_end = time.perf_counter()
             job.events.put(('error', 'internal', f'{type(e).__name__}: {e}'))
 
+    @staticmethod
+    def _print_exc():
+        try:
+            traceback.print_exc()
+        except OSError:
+            pass   # (a stderr on a full disk or a closed pipe never ends the engine thread)
+
     # ------------------------------------------------------------------------------------------------ the flight recorder
     def _marks(self):
         try:
             return self.sess.request_marks()
-        except Exception:   # noqa: BLE001
+        except Exception:   # noqa: BLE001 - silent: the flight recorder's marks are optional, never a request's failure
             return {}
 
     def _counts(self, res, marks0):

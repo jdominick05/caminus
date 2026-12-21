@@ -1,21 +1,30 @@
-<!-- Thanks for contributing! Please open pull requests against the `testing` branch, not `main`. -->
+Closes #
 
-## What this changes
+## What changed
 
-<!-- One or two sentences. Link the issue if there is one. -->
+<!-- One paragraph explaining what this PR changes and why. -->
 
-<!-- If it adds more lines than it removes: what existing code or doc it builds on, and the files it deleted or made
-     shorter (or `nothing:` and why). AGENTS.md, Invariants, Growth. -->
-Reuses:
-Removes:
+## Evidence
 
-## How you tested it
+```
+Demo: <command> -> <observed result>
+Reuses: <what existing code/doc this extends; for "nothing existing", name the search terms and paths searched>
+Removes: <what was deleted or shortened; or "nothing: <reason>">
+```
 
-- [ ] `python -I tests/ci_cpu.py --scratch <a fresh directory>` passes
-- [ ] GPU tests (if it touches GPU code): which tests, and on which cards?
+<!-- If touching `kernels/` or K3 tape builders (`engine/`, `decode/`, `prefill/`), include `objcheck.py` register/object
+     evidence and the GPU gate commands, cards, and measured results here. -->
 
-## Checklist
+## Verification
 
-- [ ] The pull request targets `testing`
-- [ ] Docs updated if users or contributors will notice the change
-- [ ] If an AI tool helped write it, the commits carry an `Assisted-by:` line
+- [ ] `python -I tests/ci_cpu.py --scratch <fresh-dir>` passes (record live counts here; never pin them in `AGENTS.md` or `README.md`)
+- [ ] `python -I tools/release/privacy_scan.py --self-test` and `python -I tools/release/privacy_scan.py .` exit 0
+- [ ] `python -I -m caminus --help` and `python -I -m caminus serve --help` exit 0
+- [ ] GPU gates passed under guard (when touching `kernels/`, `engine/`, `decode/`, `prefill/`, or `train/`)
+
+## Review & Gate (Pullfrog + `main-protection` ruleset)
+
+- [ ] Targets `main` (squash-merge only; linear history)
+- [ ] GitHub-hosted CI checks pass on the head commit (`linux-check`, `windows-check`, `privacy`, `Contributor licence agreement`)
+- [ ] Pullfrog review evaluated the head commit; every finding fixed or answered with a reason
+- [ ] Every review thread resolved (`main-protection` requires 0 unresolved threads)

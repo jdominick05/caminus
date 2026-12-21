@@ -1,7 +1,6 @@
-# The installable `caminus` package (docs/dev/packaging.md): a py3-none-manylinux_2_17_x86_64 wheel (setup.py) with the prebuilt gfx1100 code objects
-# and the guard as package data. Build: ./build.sh && python -I tools/release/stage_kernels.py && pip wheel . --no-deps
-# --no-build-isolation -w dist (setup.py refuses a wheel without a complete staged set). PyTorch (the ROCm build) is not
-# declared: PyPI's torch is a CUDA build.
+# The installable `caminus` package (docs/dev/packaging.md): pure-Python wheel (`py3-none-any`) with optional staged
+# gfx1100 code objects (`./build.sh && python -I tools/release/stage_kernels.py`), the GPU guard, and chat templates as
+# package data. PyTorch (the ROCm build) is not declared: PyPI's torch is a CUDA build.
 [build-system]
 requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
@@ -9,18 +8,20 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "caminus"
 dynamic = ["version"]
-description = "An RDNA3 inference engine (one persistent GPU launch per token) serving the Qwen3.8-Flash-Next GSQ-RCO Coder on two gfx1100 cards, with an OpenAI / Anthropic API"
+description = "AMD RDNA3 (gfx1100) inference & training research engine: custom HIP kernels, persistent K3 decode, batched prefill, speculative decoding, and low-bit training playground"
 readme = "packaging/pypi/README.md"
 requires-python = ">=3.12"
 license = "AGPL-3.0-or-later"
 license-files = ["LICENSE", "LICENSES/*", "THIRD_PARTY.md"]
 authors = [{ name = "jdominick05" }]
-keywords = ["inference", "llm", "moe", "rocm", "hip", "rdna3", "radeon", "gfx1100", "megakernel"]
+keywords = ["inference", "training", "llm", "moe", "rocm", "hip", "rdna3", "radeon", "gfx1100", "megakernel"]
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Environment :: GPU",
     "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
     "Operating System :: POSIX :: Linux",
+    "Operating System :: Microsoft :: Windows",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.12",
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
@@ -44,11 +45,7 @@ where = ["python"]
 include = ["caminus", "caminus.*"]
 
 [tool.setuptools.package-data]
-caminus = ["hsaco/gfx1100/*.hsaco", "hsaco/gfx1100/provenance.json", "share/guard.sh", "share/caminus-panel",
-           "share/harness/qwen-code/brain-hands/BRAIN.md", "share/harness/qwen-code/brain-hands/agents/hands.md",
-           "share/harness/qwen-code/advisor/*.py", "share/harness/qwen-code/advisor/qwen_advisor/*.py",
-           "share/harness/qwen-code/advisor/commands/*.md", "share/harness/qwen-code/context_note.py",
-           "share/harness/ember/ROBOTS.md", "share/templates/*.jinja"]
+caminus = ["hsaco/gfx1100/*.hsaco", "hsaco/gfx1100/provenance.json", "share/guard.sh", "share/templates/*.jinja"]
 
 [tool.setuptools.dynamic]
 version = { attr = "caminus.__version__" }

@@ -1,15 +1,12 @@
-"""caminus models / pull / start / stop / restart / ps / logs / top / panel: run and manage Caminus servers, Ollama-style.
+"""caminus models / pull / start / stop / restart / ps / logs: run and manage Caminus servers.
 
   caminus models [--json]                       the named models (caminus.models.CATALOG): on disk or not, cards, speeds
   caminus pull NAME [--json]                    download a named model's files (caminus download --model NAME)
   caminus start NAME [--name N] [--card auto|0|1] [--cards 1|2] [--port P] [--ctx auto|N] [--kv f16|q8] [--no-wait] [--json] [-- serve flags...]
-  caminus start --team brain-hands [--json]     AREX-2 on the 24 GB card (brain, :8092) + Qwen3.6 on the other (hands, :8093)
   caminus stop NAME | --all [--json]            SIGTERM: the server drains, parks its conversation and exits
   caminus restart NAME [--json]                 stop, then start again with the same command line
   caminus ps [--json]                           the servers this user started, their state, and the cards
   caminus logs NAME [-f]                        the server's log (less; -f follows it)
-  caminus top [NAME]                            the monitor (caminus-panel top, the former llm-top) on that server
-  caminus panel                                 the control panel (caminus-panel): one status-first screen
 
 Each server runs `caminus serve` under the guard (caminus.cmd.guarded) in the background, in its own session, with its own
 state directory ($state_dir/servers/NAME: server.json, serve.log, guard.txt), prompt-cache disk tier ($kv_dir/NAME) and
@@ -17,10 +14,10 @@ flight recorder ($flight_dir/NAME): two servers never share a disk tier (it take
 the card given (--card: its position in `caminus ps`), else on the smallest free card it fits at 32K positions (the
 registry's projection, caminus.arch.Arch.fits); a two-card model on the pair caminus.device.host picks (the two biggest free
 cards on adequate links, the bigger first). Cards are told apart by PCI address; HIP_VISIBLE_DEVICES is written from their
-HIP indices (D-292). Ports: from 8092 up, the first one free. Nothing here touches a GPU itself: caminus serve does, under the
+HIP indices. Ports: from 8092 up, the first one free. Nothing here touches a GPU itself: caminus serve does, under the
 guard, and its own capacity checks refuse a context that does not fit (max_ctx auto picks the largest that does).
 
---json (for caminus panel): one JSON document on stdout; actions print {"ok": true, "note": ...} or {"ok": false,
+--json: one JSON document on stdout; actions print {"ok": true, "note": ...} or {"ok": false,
 "error": ...}; progress goes to stderr."""
 import argparse
 import contextlib
@@ -32,9 +29,9 @@ import shlex
 import shutil
 import signal
 import socket
+import struct
 import subprocess
 import sys
-import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -42,11 +39,20 @@ import urllib.request
 from .. import config, models
 from ..device import host, kernels, machine
 from . import guarded
-from ..ember.resident.catalog import decode_tps   # (the one reading of /caminus/status's decode speed)
 
 PORT0 = 8092
 ROOT = '/'                # the sysfs root the cards are read from (tests: a fixture tree)
-TEAMS = {'brain-hands': (('brain', 'arex-2', 'big', 8092), ('hands', 'qwen3.6', 'small', 8093))}
+STATUS_VERSION = 1
+
+
+def decode_tps(status):
+    """A Caminus server's decode speed from /caminus/status: 1000 / decode.ms_per_token rounded to 0.1 tok/s, or None."""
+    if not isinstance(status, dict) or status.get('engine') != 'caminus' or status.get('version') != STATUS_VERSION:
+        return None
+    ms = (status.get('decode') or {}).get('ms_per_token')
+    if isinstance(ms, bool) or not isinstance(ms, (int, float)) or ms <= 0:
+        return None
+    return round(1000.0 / ms, 1)
 
 
 class ManageError(Exception):
@@ -502,7 +508,7 @@ def cmd_ps(argv):
         if v['error'] or v.get('note'):
             print(f"{'':<12} {v['error'] or v['note']}")
     if obs:
-        print('unmanaged (read-only: started outside caminus; watch with caminus top):')
+        print('unmanaged (read-only: started outside caminus):')
         for v in obs:
             extra = (f"  {v['max_ctx']:,} ctx" if v['max_ctx'] else '') + (f"  {v['decode_tps']} tok/s decode" if v['decode_tps'] else '')
             print(f"{v['name']:<12} {v['model']:<18} {v['state']:<8} {v['url']:<24}{extra}")
@@ -558,15 +564,23 @@ def card_fit(m, entry, ctx=None, kv=None, long_context=False):
     return (lambda g: A.fits(opt, [g])), (lambda g: A.need_text(opt, g))
 
 
+# pair_fits's "can't run here": the model file missing (OSError), no torch (ImportError), a header it can't read or a
+# refused form or mode (ValueError, the own reader's GGUFError; KeyError, a header without the keys the registry reads;
+# TypeError / IndexError / struct.error, corrupt or truncated header fields)
+CANT_RUN_HERE = (OSError, ImportError, ValueError, KeyError, TypeError, IndexError, struct.error)
+
+
 def pair_fits(m, entry, ctx=None, cards=None, kv=None, long_context=False):
     """why(cards) for a two-card catalog model: None when the registry's projection at 32K positions (or --ctx) fits those
     cards now, with its drafter when that file is here (caminus.arch.Arch.fits, sysfs only; the projection caminus serve
     places itself with), else the reason. None when it can't run here (the model file missing, no torch, a header it can't
     read): the server decides then"""
+    if not entry.get('path'):
+        return None                              # (the model file is not here: model_entry's path is None)
     try:
         from .. import arch
         A = arch.of(entry['path']).variant(cards)   # (cards 2 for a one-card model: its two-card form)
-    except Exception:
+    except CANT_RUN_HERE:
         return None
     dk = models.drafter_item(m)
     dpath = (entry.get('paths') or {}).get(dk) if dk else None
@@ -574,7 +588,7 @@ def pair_fits(m, entry, ctx=None, cards=None, kv=None, long_context=False):
                kv=kv if long_context else (kv or 'f16'), long_context=bool(long_context))
     try:
         A.long_mode(opt)                         # (the long-context mode: refused by start_one before here)
-    except Exception:
+    except CANT_RUN_HERE:
         return None
 
     def fit(cards):
@@ -869,7 +883,7 @@ def cmd_start(argv):
         i = argv.index('--')
         argv, extra = argv[:i], argv[i + 1:]
     ap = argparse.ArgumentParser(prog='caminus start')
-    ap.add_argument('model', nargs='?')
+    ap.add_argument('model')
     ap.add_argument('--name')
     ap.add_argument('--card', help='auto (default), or a card index')
     ap.add_argument('--cards', type=int, choices=(1, 2), help='how many cards (default: the model\'s own; 2: swift-1.5 / '
@@ -880,32 +894,11 @@ def cmd_start(argv):
                     'per position: qwen3-30b-a3b on one card or two; caminus serve --kv)')
     ap.add_argument('--long-context', action='store_true', help='the model\'s long-context mode (caminus serve --long-context: '
                     'qwen3-30b-a3b YaRN x4, up to 131,072 positions; short texts can read slightly differently)')
-    ap.add_argument('--team', choices=sorted(TEAMS))
     ap.add_argument('--no-wait', action='store_true', help='return once the server is launched (caminus ps shows it loading)')
     ap.add_argument('--json', action='store_true')
     a = ap.parse_args(argv)
-    if bool(a.team) == bool(a.model):
-        ap.error('a model name or --team')
-    if a.team and (a.kv or _serve_arg(extra, '--kv') is not None):
-        # (a team starts each model with its own cache: AREX-2 and Qwen3.6 keep their own q8_0 rows, with no --kv choice,
-        # so a --kv here would be dropped without a word: refuse it instead)
-        ap.error(f'--kv applies to one model, not to --team {a.team}: start the team without it (each team model keeps '
-                 f'its own cache)')
 
     def go(say):
-        if a.team:
-            why = next((models.paused(n) for _, n, _, _ in TEAMS[a.team] if models.paused(n)), None)
-            if why:                               # (before either server starts: a half-started team holds a card)
-                raise ManageError(f'the {a.team} team is paused with its model: {why}')
-            cs = sorted(card_view(), key=lambda c: (-c['total_mib'], c['pci'] or c['card']))   # (the biggest card is the brain)
-            if len(cs) < 2:
-                raise ManageError('the brain / hands team needs two supported cards')
-            notes = []
-            for role, model_name, which, port in TEAMS[a.team]:
-                dev = cs[0]['index'] if which == 'big' else cs[1]['index']
-                s = start_one(model_name, name=role, card=str(dev), port=port, wait=not a.no_wait, log=say)
-                notes.append(f"{role}: {model_name} on {'+'.join(s['card_names'])} :{s['port']}")
-            return '; '.join(notes)
         s = start_one(a.model, name=a.name, card=a.card, port=a.port, ctx=a.ctx, extra=extra, wait=not a.no_wait, log=say,
                       cards=a.cards, kv=a.kv, long_context=a.long_context)
         return f"{s['name']}: {s['model']} on {'+'.join(s['card_names'])} at http://127.0.0.1:{s['port']}"
@@ -972,101 +965,3 @@ def cmd_logs(argv):
     with open(p, errors='replace') as f:
         sys.stdout.write(f.read())
     return 0
-
-
-def panel_binary():
-    """caminus-panel: CAMINUS_PANEL, beside this package (caminus/share/caminus-panel), a checkout's panel/ build, PATH"""
-    here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    packaged = os.path.join(here, 'share', 'caminus-panel')
-    if os.path.isfile(packaged) and not os.access(packaged, os.X_OK):   # an installer that dropped the wheel's exec bit
-        try: os.chmod(packaged, 0o755)
-        except OSError: pass
-    for p in (os.environ.get('CAMINUS_PANEL'), packaged,
-              os.path.join(os.path.dirname(os.path.dirname(here)), 'panel', 'caminus-panel'), shutil.which('caminus-panel')):
-        if p and os.path.isfile(p) and os.access(p, os.X_OK):
-            return p
-    return None
-
-
-def cli_argv():
-    """how caminus-panel runs this caminus (the same package copy: an installed one or a checkout's python/)"""
-    boot = f'import sys; sys.path.insert(0, {guarded.PARENT!r}); from caminus.__main__ import main; sys.exit(main())'
-    return [sys.executable, '-I', '-c', boot]
-
-
-def exec_panel(args):
-    b = panel_binary()
-    if b is None:
-        print('caminus: caminus-panel is not installed (build it: cd panel && go build -o caminus-panel .; or set CAMINUS_PANEL)',
-              file=sys.stderr)
-        return 1
-    os.execve(b, [b, *args], dict(os.environ, CAMINUS_CLI=json.dumps(cli_argv())))
-
-
-def cmd_panel(argv):
-    return exec_panel(list(argv))
-
-
-def top_config(s):
-    """Merge monitor preferences into a server's generated config; leave the preferences file untouched."""
-    from . import qwen_code
-    source = os.path.abspath(os.path.expanduser(os.environ.get('LLMTOP_CONFIG') or
-                              os.path.join(config.xdg('XDG_CONFIG_HOME', '.config'), 'caminus', 'top.json')))
-    prefs = {}
-    try:
-        with open(source, encoding='utf-8-sig') as f:
-            prefs = json.load(f)
-    except FileNotFoundError:
-        pass
-    except (OSError, UnicodeError, ValueError) as err:
-        raise ManageError(f'cannot read monitor settings {source}: {err}') from None
-    if not isinstance(prefs, dict):
-        raise ManageError(f'monitor settings {source}: expected a JSON object')
-    # Go resolves paths against the generated file. Keep a preference's relative hold file beside its source.
-    hold = prefs.get('hold_file')
-    if isinstance(hold, str) and hold:
-        hold = os.path.expanduser(hold)
-        prefs['hold_file'] = hold if os.path.isabs(hold) else os.path.join(os.path.dirname(source), hold)
-    prefs.update(server_url=f"http://127.0.0.1:{s['port']}", backend='caminus', server_process='caminus',
-                 sessions_dir=os.path.join(qwen_code.home_for(s), 'projects'))
-    d = os.path.join(config.state_dir(), 'servers', s['name'])
-    p = os.path.join(d, 'top.json')
-    os.makedirs(d, mode=0o700, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(prefix='.top-', suffix='.json', dir=d)  # 0600: preferences can include a web token
-    try:
-        with os.fdopen(fd, 'w') as f:
-            json.dump(prefs, f, indent=1)
-        os.replace(tmp, p)  # concurrent monitor launches never read a partial config
-    finally:
-        with contextlib.suppress(FileNotFoundError):
-            os.unlink(tmp)
-    return p
-
-
-def cmd_top(argv):
-    ap = argparse.ArgumentParser(prog='caminus top')
-    ap.add_argument('name', nargs='?')
-    ap.add_argument('-config', '--config', dest='monitor_config', metavar='FILE', help='use a monitor config directly')
-    a, rest = ap.parse_known_args(argv)
-    ss = [s for s in all_servers() if alive(s.get('guard_pid'))]
-    if a.name:
-        ss = [s for s in ss if s['name'] == a.name]
-    observed = None
-    if not ss:
-        # No slot-registered server runs; watch an unmanaged caminus_serve listening on this
-        # machine instead — the monitor never controls it (no stop/restart by construction).
-        obs = unmanaged_servers()
-        # by name among all of them: the panel's m passes the one it shows (observed-PORT), not always the first
-        observed = next((o for o in obs if o['name'] == a.name), None) if a.name else (obs[0] if obs else None)
-    if not ss and not observed:
-        print('caminus top: no running server' + (f' named {a.name!r}' if a.name else '') + ' (caminus ps)', file=sys.stderr)
-        return 1
-    try:
-        if observed:
-            p = os.path.expanduser(a.monitor_config) if a.monitor_config else top_config(observed)
-        else:
-            p = os.path.expanduser(a.monitor_config) if a.monitor_config else top_config(ss[0])
-    except (ManageError, OSError) as err:
-        print(f'caminus top: {err}', file=sys.stderr)
-        return 1
-    return exec_panel(['top', '-config', p, *rest])

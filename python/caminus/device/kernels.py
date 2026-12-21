@@ -85,13 +85,31 @@ def kernel_dir():
 
 def missing_message(name, d, where):
     if where == 'package':
-        hint = (f'{name} is not part of the installed runtime set (kernels.RUNTIME_SET; trace and test builds are not shipped): '
-                'build it from a checkout with ./build.sh and set CAMINUS_KERNEL_DIR=<checkout>/build')
+        if name in RUNTIME_SET:
+            hint = ('this pure-Python wheel does not bundle prebuilt gfx1100 code objects: '
+                    'build them from a source checkout with ./build.sh and set CAMINUS_KERNEL_DIR=<checkout>/build '
+                    '(or configure kernel_dir in ~/.config/caminus/config.toml)')
+        else:
+            hint = (f'{name} is not part of the installed runtime set (kernels.RUNTIME_SET; trace and test builds are not shipped): '
+                    'build it from a checkout with ./build.sh and set CAMINUS_KERNEL_DIR=<checkout>/build')
     elif where == 'checkout':
         hint = 'run ./build.sh in the checkout'
     else:
         hint = f'the directory comes from {where}'
     return f'code object {name}.hsaco not found in {d} ({hint})'
+
+
+def refusal(who, name=None):
+    """None when code objects exist in kernel_dir() (`name.hsaco` when named, else any `*.hsaco` object), or a one-line
+    refusal with missing_message() so GPU entry points fail up front before starting a server or engine."""
+    d, where = kernel_dir()
+    if name is not None:
+        if os.path.isfile(os.path.join(d, f'{name}.hsaco')):
+            return None
+        return f'{who}: {missing_message(name, d, where)}'
+    if os.path.isdir(d) and any(f.endswith('.hsaco') for f in os.listdir(d)):
+        return None
+    return f'{who}: {missing_message("smoke", d, where)}'
 
 
 def provenance(d=None):
@@ -141,7 +159,9 @@ def describe(d=None):
         where = 'given'
     prov = provenance(d)
     if prov is None:
-        return f'code objects: {d} ({where}; no provenance.json: built in place)'
+        if os.path.isdir(d) and any(f.endswith('.hsaco') for f in os.listdir(d)):
+            return f'code objects: {d} ({where}; no provenance.json: built in place)'
+        return f'code objects: {d} ({where}; none present: run ./build.sh and set CAMINUS_KERNEL_DIR)'
     s, t = prov.get('source', {}), prov.get('toolchain', {})
     return (f'code objects: {d} ({where}): {len(prov.get("objects", {}))} for {prov.get("arch")}, built {prov.get("built", "?")} '
             f'from {s.get("commit", "?")[:12]}{" (dirty)" if s.get("dirty") else ""} (kernel tree {s.get("kernel_tree_sha256", "?")[:12]}) '

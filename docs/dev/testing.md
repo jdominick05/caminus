@@ -19,8 +19,6 @@ another). Each suite is its own process with its own scratch directory and log, 
 either way, and the suites that load the Coder's tensors never overlap one another. A suite that fails prints its
 failure reports (FAIL / ERROR lines and tracebacks) and the end of its log; the whole log is `<scratch>/<suite>.log`.
 
-`cd panel && go test ./...` tests the panel.
-
 The one-card server smoke's tool acceptance check has a small CPU regression suite, with synthetic SSE through the real
 collector and no sockets or model: `python -I tests/tools/test_serve_smoke1.py` (also the `serve_smoke1` CPU suite).
 Installed-mode command and preflight refusals have a separate CPU suite,

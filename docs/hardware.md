@@ -20,8 +20,7 @@ even when everything works. That's how cards move from untested to supported.
 What runs on one XT, one XTX, an XTX + XT, two XTX and two XT, and the model to start with on each:
 [the setup table](../README.md#the-model-for-your-setup). Beyond it:
 
-- Two cards can also run two one-card models side by side (`caminus start` in a terminal; the panel runs one server at
-  a time).
+- Two cards can also run two one-card models side by side (`caminus start --card 0` and `caminus start --card 1`).
 - Three or more cards: two cards for a two-card model, one-card models on the rest.
 
 Caminus finds your cards itself and gives the bigger card the bigger share of a two-card model. `coder` needs an XTX as its first card, which holds the bigger share: it runs on an XTX + XT or on two XTX, and

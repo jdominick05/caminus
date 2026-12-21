@@ -78,6 +78,11 @@ def main(argv=None):
     if msg:
         print(msg, file=sys.stderr)
         return 2
+    from ..device import kernels as _kernels
+    kmsg = _kernels.refusal('caminus replay')
+    if kmsg:
+        print(kmsg, file=sys.stderr)
+        return 2
     import numpy as np
     bdir = os.path.abspath(a.bundle)
     B = json.load(open(os.path.join(bdir, 'bundle.json')))
@@ -193,8 +198,8 @@ def main(argv=None):
             json.dump(out, open(a.json, 'w'), indent=1, default=str)
         try:
             pc.purge(); pc.close()                      # (the linked entry: the bundle's own file stays)
-        except Exception:                               # noqa: BLE001
-            pass
+        except Exception:                               # noqa: BLE001 - silent: cleanup after the result is printed
+            pass                                        # (the bundle's own files are not touched)
         try: os.rmdir(cdir)
         except OSError: pass
     return rc

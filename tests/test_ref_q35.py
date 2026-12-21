@@ -177,11 +177,11 @@ PM1 = os.path.join(A.scratch, 'tiny-q35moe-mtp.gguf')
 write_gguf(PM1, META_M, dict(TM, **{f'blk.{len(KINDS)}.ffn_gate_inp.weight': w(E, D), f'blk.{len(KINDS)}.attn_norm.weight': 1 + w(D, sc=0.1)}))
 m1 = ref_q35.Q35Ref(PM1, threads=2)
 check(m1.L == len(KINDS) and np.array_equal(m1.feed(ids), fm), 'qwen35moe: a multi-token-prediction block with its own router is accepted and not read (the same logits)')
-for what, meta, tens in (('a block missing its router', META_M, {k: v for k, v in TM.items() if k != 'blk.2.ffn_gate_inp.weight'}),
+for idx, (what, meta, tens) in enumerate((('a block missing its router', META_M, {k: v for k, v in TM.items() if k != 'blk.2.ffn_gate_inp.weight'}),
                          ('a scale tensor (ffn_down_exps_s)', META_M, dict(TM, **{'blk.0.ffn_down_exps_s.weight': w(E, D)})),
                          ('a fused ffn_gate_up_exps', META_M, dict(TM, **{'blk.0.ffn_gate_up_exps.weight': w(E, 2 * FFE, D)})),
-                         ('an array-valued expert_feed_forward_length', dict(META_M, **{'qwen35moe.expert_feed_forward_length': [FFE] * len(KINDS)}), TM)):
-    PM2 = os.path.join(A.scratch, 'tiny-q35moe-bad.gguf'); write_gguf(PM2, meta, tens)
+                         ('an array-valued expert_feed_forward_length', dict(META_M, **{'qwen35moe.expert_feed_forward_length': [FFE] * len(KINDS)}), TM))):
+    PM2 = os.path.join(A.scratch, f'tiny-q35moe-bad-{idx}.gguf'); write_gguf(PM2, meta, tens)
     try: ref_q35.Q35Ref(PM2); refused = False
     except ValueError: refused = True
     check(refused, f'a qwen35moe file with {what} is refused')

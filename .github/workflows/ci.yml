@@ -1,30 +1,121 @@
-# CI on every push and pull request: what runs without a GPU and without the model files (docs/dev/releasing.md).
-# It never builds the shipped code objects: the toolchain that built and validated them (TheRock ROCm 10.2.0a20261011) is
-# not available to CI. The compile-only kernel build is kernels.yml; the release check is release.yml.
-# Every action is pinned by its commit SHA, the release tag in the trailing comment.
-name: ci
+# GitHub-hosted CI on pull requests and pushes to `main` (docs/dev/releasing.md).
+# Required checks matching the `main-protection` ruleset (#30092272):
+#   linux-check, windows-check, privacy (plus `Contributor licence agreement` from cla.yml).
+# Every action is pinned by its commit SHA with the release tag in a trailing comment.
+name: CI
 
 on:
-  push:
-    branches-ignore: [cla-signatures]   # (the CLA bot's signature commits: cla.yml)
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  push:
+    branches: [main]
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
-defaults:
-  run:
-    shell: bash   # (bash -eo pipefail: a failing command in a pipe fails the step)
-
 jobs:
-  cpu:
-    name: CPU suites, sdist, vendored code, privacy scan
-    if: github.repository == 'jdominick05/caminus'
+  linux-check:
+    name: linux-check
     runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    env:
+      HIP_VISIBLE_DEVICES: ''
+      PIP_DISABLE_PIP_VERSION_CHECK: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+
+      - name: Install CPU test and packaging dependencies
+        run: |
+          python -m pip install numpy==2.5.4 jinja2==3.1.6 tokenizers==0.23.3
+          python -m pip install torch==2.14.1 --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install transformers==5.20.2 anthropic==2.3.0
+          python -m pip install build==1.2.2.post1 twine==6.1.0 'pkginfo>=1.12' setuptools==84.2.1
+
+      - name: Byte-compile Python sources
+        run: python -I -m compileall -q python tools tests
+
+      - name: Fetch Coder tokenizer metadata for tests/serve (best-effort vocab-only GGUF)
+        continue-on-error: true
+        env:
+          HEAD_BYTES: '11534336'
+        run: |
+          url=$(python -I tools/release/gguf_vocab_only.py --url coder-1)
+          { curl -fsSL --retry 3 --max-time 300 -r "0-$((HEAD_BYTES - 1))" "$url" || true; } | head -c "$HEAD_BYTES" > "$RUNNER_TEMP/coder-head.gguf"
+          python -I tools/release/gguf_vocab_only.py "$RUNNER_TEMP/coder-head.gguf" "$RUNNER_TEMP/coder-vocab.gguf"
+          echo "CODER=$RUNNER_TEMP/coder-vocab.gguf" >> "$GITHUB_ENV"
+
+      - name: Run CPU test suites
+        run: |
+          python -I tests/ci_cpu.py --list
+          python -I tests/ci_cpu.py --scratch "$RUNNER_TEMP/ci"
+
+      - name: Build sdist + wheel, twine check, and CLI smoke test
+        run: |
+          python -m build --outdir "$RUNNER_TEMP/dist" .
+          python -m twine check --strict "$RUNNER_TEMP"/dist/*
+          python -m venv "$RUNNER_TEMP/smoke-venv"
+          vpy="$RUNNER_TEMP/smoke-venv/bin/python"
+          "$vpy" -m pip install --no-deps "$RUNNER_TEMP"/dist/caminus-*.whl
+          help_out=$("$vpy" -I -m caminus --help)
+          echo "$help_out"
+          for removed in ember panel wizard advisor qwen-code; do
+            if grep -Eq "(^|[[:space:]])$removed([[:space:]]|$)" <<< "$help_out"; then
+              echo "::error::removed subcommand '$removed' still listed in caminus --help"
+              exit 1
+            fi
+          done
+          "$vpy" -I -m caminus serve --help > /dev/null
+          "$vpy" -I -m caminus version
+          # Pure-Python wheel without staged kernels must refuse GPU entry points up front (exit 2 + build hint, no traceback).
+          "$vpy" -I - <<'PY'
+          import subprocess, sys
+          vpy = sys.executable
+          def expect_refused(argv, rocm_stub=False):
+              if rocm_stub:
+                  code = ('import sys, types; t = types.ModuleType("torch"); '
+                          't.__version__ = "2.14.1+rocm7.2"; '
+                          't.version = types.SimpleNamespace(hip="7.2", cuda=None); '
+                          'sys.modules["torch"] = t; '
+                          'from caminus.__main__ import main; sys.exit(main(sys.argv[1:]))')
+                  cmd = [vpy, '-I', '-c', code, *argv]
+              else:
+                  cmd = [vpy, '-I', '-m', 'caminus', *argv]
+              r = subprocess.run(cmd, capture_output=True, text=True)
+              assert r.returncode == 2, (argv, r.returncode, r.stdout, r.stderr)
+              assert 'code object' in r.stderr and 'CAMINUS_KERNEL_DIR' in r.stderr, (argv, r.stderr)
+              assert 'Traceback' not in r.stdout + r.stderr, (argv, r.stdout, r.stderr)
+          expect_refused(['start', 'thinkingcap'])
+          expect_refused(['doctor', '--gpu'])
+          expect_refused(['serve', '--model', 'missing.gguf'], rocm_stub=True)
+          expect_refused(['replay', 'missing-bundle'], rocm_stub=True)
+          print('PASS installed wheel GPU entry-point kernel refusals')
+          PY
+
+      - name: Verify vendored gguf-py and ggml MMQ
+        run: |
+          src="$RUNNER_TEMP/llama.cpp"
+          git init -q "$src"
+          git -C "$src" fetch -q --depth 1 https://github.com/ggml-org/llama.cpp.git 5aeac37a35b44fde4bdffaec9159f2fcb253b622
+          python -I tools/release/vendor_gguf.py --check --src "$src"
+          git -C "$src" fetch -q --depth 1 https://github.com/jdominick05/ignite-llama.git e4e3f8edac36544e7c06139eb03e35288797e73e
+          python -I tools/release/vendor_mmq.py --check --src "$src" --commit e4e3f8edac36544e7c06139eb03e35288797e73e --label 842653396
+
+  windows-check:
+    name: windows-check
+    runs-on: windows-latest
     timeout-minutes: 45
     env:
       HIP_VISIBLE_DEVICES: ''
@@ -38,126 +129,87 @@ jobs:
         with:
           python-version: '3.12'
 
-      - name: Dependencies (the declared ones and tests/serve's references at their tested versions; PyTorch's CPU wheel; build, twine)
+      - name: Install CPU test and packaging dependencies
+        shell: pwsh
         run: |
           python -m pip install numpy==2.5.4 jinja2==3.1.6 tokenizers==0.23.3
           python -m pip install torch==2.14.1 --index-url https://download.pytorch.org/whl/cpu
-          python -m pip install transformers==5.20.2 anthropic==2.3.0
-          python -m pip install build==1.2.2.post1 twine==6.1.0 'pkginfo>=1.12' setuptools==84.2.1   # setuptools: tests/ember/test_installed_wheel.py
+          python -m pip install build==1.2.2.post1 twine==6.1.0 'pkginfo>=1.12' setuptools==84.2.1
 
-      - name: Byte-compile every Python file
+      - name: Byte-compile Python sources
+        shell: pwsh
         run: python -I -m compileall -q python tools tests
 
-      - name: The privacy and secret scan of the tree
-        run: python -I tools/release/privacy_scan.py .
-
-      - name: The Coder's tokenizer metadata for tests/serve (the first 11 MiB of shard 1, a vocab-only GGUF)
-        # Optional: without it tests/serve is skipped, not failed. An HTTP Range request at the manifest's pinned revision
-        # (head stops the transfer even if a server ignored the range); the tool refuses a cut inside the metadata.
-        continue-on-error: true
-        env:
-          HEAD_BYTES: '11534336'
-        run: |
-          url=$(python -I tools/release/gguf_vocab_only.py --url coder-1)
-          { curl -fsSL --retry 3 --max-time 300 -r "0-$((HEAD_BYTES - 1))" "$url" || true; } | head -c "$HEAD_BYTES" > "$RUNNER_TEMP/coder-head.gguf"
-          python -I tools/release/gguf_vocab_only.py "$RUNNER_TEMP/coder-head.gguf" "$RUNNER_TEMP/coder-vocab.gguf"
-          echo "CODER=$RUNNER_TEMP/coder-vocab.gguf" >> "$GITHUB_ENV"
-
-      - name: The CPU suites (each skipped when what it needs is missing; tests/ci_cpu.py --list says what)
-        env:
-          # tests/ember/test_setup_e2e.py: caminus ember setup from a clean account (it creates a Unix account with sudo;
-          # only a throwaway runner opts in)
-          CAMINUS_E2E_ROOT: '1'
+      - name: Run Windows-compatible CPU test suites
+        shell: pwsh
         run: |
           python -I tests/ci_cpu.py --list
-          python -I tests/ci_cpu.py --scratch "$RUNNER_TEMP/ci"
+          python -I tests/ci_cpu.py --scratch "$env:RUNNER_TEMP\ci"
 
-      - name: The sdist (without code objects; the release's sdist carries them) and twine check
+      - name: Build wheel and CLI smoke test
+        shell: pwsh
         run: |
-          python -m build --sdist --outdir "$RUNNER_TEMP/sdist" .
-          python -m twine check --strict "$RUNNER_TEMP"/sdist/*
+          python -m build --wheel --outdir "$env:RUNNER_TEMP\dist" .
+          python -m venv "$env:RUNNER_TEMP\smoke-venv"
+          $vpy = "$env:RUNNER_TEMP\smoke-venv\Scripts\python.exe"
+          & $vpy -m pip install --no-deps (Get-Item "$env:RUNNER_TEMP\dist\caminus-*.whl").FullName
+          $helpOut = (& $vpy -I -m caminus --help) -join "`n"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Write-Output $helpOut
+          foreach ($removed in @('ember', 'panel', 'wizard', 'advisor', 'qwen-code')) {
+            if ($helpOut -match "(?m)(^|\s)$([regex]::Escape($removed))(\s|$)") {
+              throw "removed subcommand '$removed' still listed in caminus --help"
+            }
+          }
+          & $vpy -I -m caminus serve --help | Out-Null
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $vpy -I -m caminus version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # Pure-Python wheel without staged kernels must refuse GPU entry points up front (exit 2 + build hint, no traceback).
+          $probe = @'
+          import subprocess, sys
+          vpy = sys.executable
+          def expect_refused(argv, rocm_stub=False):
+              if rocm_stub:
+                  code = ('import sys, types; t = types.ModuleType("torch"); '
+                          't.__version__ = "2.14.1+rocm7.2"; '
+                          't.version = types.SimpleNamespace(hip="7.2", cuda=None); '
+                          'sys.modules["torch"] = t; '
+                          'from caminus.__main__ import main; sys.exit(main(sys.argv[1:]))')
+                  cmd = [vpy, '-I', '-c', code, *argv]
+              else:
+                  cmd = [vpy, '-I', '-m', 'caminus', *argv]
+              r = subprocess.run(cmd, capture_output=True, text=True)
+              assert r.returncode == 2, (argv, r.returncode, r.stdout, r.stderr)
+              assert 'code object' in r.stderr and 'CAMINUS_KERNEL_DIR' in r.stderr, (argv, r.stderr)
+              assert 'Traceback' not in r.stdout + r.stderr, (argv, r.stdout, r.stderr)
+          expect_refused(['start', 'thinkingcap'])
+          expect_refused(['doctor', '--gpu'])
+          expect_refused(['serve', '--model', 'missing.gguf'], rocm_stub=True)
+          expect_refused(['replay', 'missing-bundle'], rocm_stub=True)
+          print('PASS installed wheel GPU entry-point kernel refusals')
+          '@
+          $probe | & $vpy -I -
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Resident failure evidence
-        if: failure()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2, same pin as build.yml
-        with:
-          name: resident-failure-evidence
-          retention-days: 7
-          if-no-files-found: ignore
-          path: |
-            ${{ runner.temp }}/ci/resident.log
-            ${{ runner.temp }}/ci/resident/
-            ${{ runner.temp }}/ci/env.log
-            ${{ runner.temp }}/ci/resident_compare.log
-
-      - name: Vendored code (gguf-py at upstream llama.cpp 5aeac37a35; ggml's MMQ at the ignite-llama fork commit e4e3f8eda)
-        # kernels/ggml_mmq's headers name the fork's development commit 842653396, published as e4e3f8eda with identical
-        # ggml/, common/ and src/: vendor_mmq reads the files at e4e3f8eda and compares them with headers labelled 842653396.
-        run: |
-          src="$RUNNER_TEMP/llama.cpp"
-          git init -q "$src"
-          git -C "$src" fetch -q --depth 1 https://github.com/ggml-org/llama.cpp.git 5aeac37a35b44fde4bdffaec9159f2fcb253b622
-          python -I tools/release/vendor_gguf.py --check --src "$src"
-          git -C "$src" fetch -q --depth 1 https://github.com/jdominick05/ignite-llama.git e4e3f8edac36544e7c06139eb03e35288797e73e
-          python -I tools/release/vendor_mmq.py --check --src "$src" --commit e4e3f8edac36544e7c06139eb03e35288797e73e --label 842653396
-
-  # The panel (panel/, Go): vet and tests at the toolchain panel/go.mod pins (setup-go reads that line).
-  panel:
-    name: Panel Go vet and tests
-    if: github.repository == 'jdominick05/caminus'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version-file: panel/go.mod
-          cache-dependency-path: panel/go.sum
-
-      - name: go vet
-        working-directory: panel
-        run: go vet ./...
-
-      - name: go test
-        working-directory: panel
-        run: go test -count=1 ./...
-
-      - name: Build the tested panel
-        working-directory: panel
-        run: go build -o "$RUNNER_TEMP/caminus-panel" .
-
-      - name: Resident typing cost with growing history
-        working-directory: panel
-        run: go test -run '^$' -bench '^BenchmarkResidentTyping$' -benchtime=200ms -benchmem
-
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: caminus-panel-linux
-          path: ${{ runner.temp }}/caminus-panel
-          retention-days: 7
-
-  # The pull request's own text (AGENTS.md, Conventions and Growth): title, trailers, the GPU-gate block, what it reuses
-  # and removes, private text. The review
-  # bot's verdict is checked by hand with tools/pr_ready.py N, not here.
-  pr-metadata:
-    name: Pull request title, trailers, gate block and private text
-    if: github.event_name == 'pull_request' && github.repository == 'jdominick05/caminus'
+  privacy:
+    name: privacy
     runs-on: ubuntu-24.04
     timeout-minutes: 10
-    permissions:
-      contents: read
-      pull-requests: read
-    env:
-      GH_TOKEN: ${{ github.token }}
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - name: tools/pr_ready.py N --metadata
-        env:
-          PR: ${{ github.event.pull_request.number }}
-        run: python3 -I tools/pr_ready.py "$PR" -R "$GITHUB_REPOSITORY" --metadata
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+
+      - name: Privacy scanner self-test
+        run: python -I tools/release/privacy_scan.py --self-test
+
+      - name: Privacy and secret scan of repository tree
+        run: python -I tools/release/privacy_scan.py .

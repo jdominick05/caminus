@@ -31,18 +31,18 @@ body:
         - label: "`caminus doctor --gpu` passed"
         - label: A one-card model started and answered (qwen3.6, qwen3.6-hauhau or arex-2)
         - label: A two-card model started and answered (coder or qwen3-coder-next)
-        - label: Qwen Code or another tool worked against it
+        - label: An OpenAI- or Anthropic-compatible client worked against `caminus serve`
   - type: textarea
     id: speed
     attributes:
       label: Speeds you saw (optional)
-      description: The tok/s numbers from the panel or `caminus top`, and for which model.
+      description: The tok/s numbers from `caminus ps`, `/caminus/status`, or benchmark scripts, and for which model.
     validations:
       required: false
   - type: textarea
     id: notes
     attributes:
       label: Anything else
-      description: Errors, crashes, your Linux distribution and kernel, anything that seemed odd.
+      description: Errors, crashes, your OS (Linux distribution + kernel, or Windows version + ROCm build), anything that seemed odd.
     validations:
       required: false

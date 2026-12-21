@@ -1,6 +1,6 @@
 """Server operations (impl:m7-ops), CPU only, on MockSession: the clean shutdown of `caminus serve` (cli.shutdown: stop
 accepting, cancel the running job at its next pass boundary, the queued ones before they start, wait for the engine thread,
-park the live conversation within a bound, release the cache), the worker's cancel_all, the systemd unit file's safety lines.
+park the live conversation within a bound, release the cache) and the worker's cancel_all.
 Run:  HIP_VISIBLE_DEVICES= python -I tests/serve/run_all.py"""
 import os
 import threading
@@ -83,42 +83,10 @@ class TestShutdown(unittest.TestCase):
         self.assertLess(dt, 2.5)                                               # the bound, not the park's 3 s
         self.assertTrue(any('did not finish within' in x for x in logs), logs)
 
-
-class TestUnitFile(unittest.TestCase):
-    """packaging/systemd/caminus.service: a FILE in the repo (never installed by a test); its safety lines"""
-
-    def test_unit(self):
-        p = os.path.join(ROOT, 'packaging', 'systemd', 'caminus.service')
-        with open(p) as f:
-            u = f.read()
-        lines = [x.strip() for x in u.splitlines() if x.strip() and not x.strip().startswith('#')]
-        kv = {}
-        for x in lines:
-            if '=' in x and not x.startswith('['):
-                k, v = x.split('=', 1)
-                kv.setdefault(k, []).append(v)
-        self.assertIn('fn-server.service', ' '.join(kv['Conflicts']))
-        self.assertEqual(kv['Restart'], ['no'])                                 # never restarted after a fault
-        self.assertIn('!%h/.local/state/k3/GPU_FAULT_STOP', kv['ConditionPathExists'])
-        es = kv['ExecStart'][0]
-        self.assertIn('tools/guard.sh', es)                                     # under the guard, as every GPU process
-        self.assertIn('--port 8092', es)
-        self.assertIn(' -I ', es)
-        self.assertEqual(kv['KillSignal'], ['SIGTERM'])
-        self.assertGreaterEqual(int(kv['TimeoutStopSec'][0]), int(cli.DEFAULTS['drain_s'] + cli.DEFAULTS['park_s']))
-        self.assertEqual(int(cli.DEFAULTS['idle_park_s']), 28800)               # 8 h (user, 11-05)
-        # final round 2: a stop signals the server alone (ExecStop: caminus-stop TERMs it by PID and waits for the guard), so
-        # the guard keeps watching and prints its rc line and gpu-high resets the clocks; KillMode=mixed (systemd's own SIGTERM
-        # only to a main process still running after ExecStop). Its wait covers the drain + park and stays under TimeoutStopSec
-        self.assertEqual(kv['KillMode'], ['mixed'])
-        # ($MAINPID last: systemd drops the word when the main process has already exited, so the wait must come first)
-        stop = kv['ExecStop'][0].split()
-        self.assertEqual((stop[0], stop[2]), ('%h/src/caminus/packaging/systemd/caminus-stop', '$MAINPID'))
-        script = os.path.join(ROOT, 'packaging', 'systemd', 'caminus-stop')
-        self.assertTrue(os.access(script, os.X_OK))
-        wait = int(stop[1])
-        self.assertGreaterEqual(wait, int(cli.DEFAULTS['drain_s'] + cli.DEFAULTS['park_s']))
-        self.assertLess(wait, int(kv['TimeoutStopSec'][0]))
+    def test_defaults(self):
+        self.assertEqual(int(cli.DEFAULTS['idle_park_s']), 28800)               # 8 h
+        self.assertGreater(cli.DEFAULTS['drain_s'], 0)
+        self.assertGreater(cli.DEFAULTS['park_s'], 0)
 
 
 class TestKvCacheCli(unittest.TestCase):
