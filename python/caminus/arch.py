@@ -32,8 +32,11 @@ spread over caminus.serve.cli (11 architecture checks, a second table of model i
 caminus serve and arex-2 under caminus start), caminus.cmd.manage (the Coder's drafter by model name) and the test rigs, and
 a start read the GGUF's header up to 4 times.
 """
+import glob
+import json
 import os
 import struct
+import sys
 from dataclasses import dataclass
 
 from . import config as _config
@@ -94,10 +97,37 @@ def dflash_geom(path):
                                                             'attention.sliding_window'))
 
 
+def _is_hf_dir(path):
+    return bool(path) and os.path.isdir(path) and os.path.isfile(os.path.join(path, 'config.json'))
+
+
 def meta(path):
-    """the GGUF header facts the registry reads, read once per file (cached by real path, size and mtime): arch
-    (general.architecture), hp ({key: value} of HP_KEYS under the architecture's prefix, those present), weights (the bytes
-    of every tensor of this file but token_embd, which the engines keep on the host)"""
+    """the GGUF header (or HF model directory config.json) facts the registry reads, read once per file (cached by real path,
+    size and mtime): arch (general.architecture / config.json model_type), hp ({key: value} of HP_KEYS under the
+    architecture's prefix, those present), weights (the bytes of every tensor of this file but token_embd, which the engines
+    keep on the host; or total *.safetensors bytes for an HF model directory)"""
+    if _is_hf_dir(path):
+        cfg_path = os.path.join(path, 'config.json')
+        k = _file_key(cfg_path)
+        if k not in _META:
+            with open(cfg_path, encoding='utf-8') as f:
+                cfg = json.load(f)
+            a = cfg.get('model_type') or ''
+            hp = {}
+            if cfg.get('max_position_embeddings') is not None:
+                hp['context_length'] = int(cfg['max_position_embeddings'])
+                hp['max_position_embeddings'] = int(cfg['max_position_embeddings'])
+            if cfg.get('num_hidden_layers') is not None:
+                hp['block_count'] = int(cfg['num_hidden_layers'])
+            if cfg.get('hidden_size') is not None:
+                hp['embedding_length'] = int(cfg['hidden_size'])
+            if cfg.get('vocab_size') is not None:
+                hp['vocab_size'] = int(cfg['vocab_size'])
+            w = sum(os.path.getsize(p) for p in glob.glob(os.path.join(path, '*.safetensors')))
+            _META[k] = dict(arch=a, hp=hp, weights=w)
+        return _META[k]
+    if os.path.isdir(path):
+        raise ValueError(f'{path}: model directory has no config.json')
     k = _file_key(path)
     if k not in _META:
         from . import ggufio
@@ -249,10 +279,17 @@ class Arch:
         model's name for the message (caminus serve: the catalog's id), default the entry's alias"""
         q8 = kv_q8(opt)
         if q8 and 'q8' not in self.kv_formats:
+            fixed_desc = ('its 8-bit q8_0 rows' if self.kv_fixed == 'q8_0'
+                          else (f'its {self.kv_fixed} state' if self.kv_fixed else 'F16'))
             raise ValueError(f"kv 'q8': {who or self.alias} keeps its own KV cache ("
-                             + ("its 8-bit q8_0 rows" if self.kv_fixed else "F16") + f"; no --kv choice in this release): "
+                             f"{fixed_desc}; no --kv choice in this release): "
                              f"--kv q8 serves {kv_q8_models()} only")
         return q8
+
+    def load_tokenizer(self, path):
+        """load the serving tokenizer for the model at path (GGUF by default; HF model directories override)"""
+        from .serve.tokenizer import QwenTokenizer
+        return QwenTokenizer.from_gguf(path, engine=self.tokenizer)
 
     def __repr__(self):
         return f'<arch {self.name}: {self.kind}, {self.cards} card{"s" if self.cards > 1 else ""}, T {self.T}>'
@@ -628,12 +665,13 @@ def kv_q8_models():
 
 
 def kv_cache_of(A, m):
-    """the KV cache a built engine holds, for /props and /caminus/status: {'type': 'f16' | 'q8', 'format': the engine's
-    format id (kv_format_id, one of KV_Q8_FORMATS: the own Q8_0 rows), 'q8_0' (the GGUF engines' own 8-bit cache,
-    A.kv_fixed) or 'f16' (an F16 engine's own kv_format_id when it names one)}"""
+    """the KV cache a built engine holds, for /props and /caminus/status: {'type': 'f16' | 'q8' | 'recurrent', 'format':
+    the engine's format id (kv_format_id, one of KV_Q8_FORMATS: the own Q8_0 rows), 'q8_0' (the GGUF engines' own 8-bit cache,
+    A.kv_fixed), 'recurrent' (pure-recurrent engines like HGRNBit), or 'f16' (an F16 engine's own kv_format_id when it names one)}"""
     fid = getattr(m, 'kv_format_id', None)
     if kv_q8_built(m): return {'type': 'q8', 'format': str(fid)}
-    if A is not None and A.kv_fixed: return {'type': 'q8', 'format': str(A.kv_fixed)}
+    if A is not None and A.kv_fixed:
+        return {'type': 'q8' if A.kv_fixed == 'q8_0' else str(A.kv_fixed), 'format': str(A.kv_fixed)}
     return {'type': 'f16', 'format': str(fid) if fid else 'f16'}   # (an F16 engine may name its own format)
 
 
@@ -1363,11 +1401,63 @@ class TwoCardTP(Arch):
         return m, KPassOnly(m), None, None
 
 
+class HGRNBit(Arch):
+    """MatMul-Free LM (HGRNBitForCausalLM, e.g. MMfreeLM-2.7B): pure ternary BitLinear + HGRN recurrent engine on one card,
+    T = 1, constant recurrent state (no KV cache), HuggingFace safetensors + tokenizer.json directory, KPassOnly prompt path."""
+    kind, cards, T, drafter, engine = 'one-card', 1, 1, None, 'engine.hgrn_bit:HGRNBitEngine'
+    kv_formats = ('f16',)
+    kv_fixed = 'recurrent'
+    FIXED_MIB = 1200.0
+    SLOT_MIB = 1.0
+
+    def load_tokenizer(self, path):
+        from .serve.tokenizer import HFTokenizer
+        return HFTokenizer.from_dir(path)
+
+    def set_ids(self, alias, tok):
+        from .serve.template import set_model_alias
+        set_model_alias(alias, thinking=False)
+
+    def rope_refusal(self, path):
+        return None
+
+    def auto_need(self, opt, slots, cards=None):
+        self.kv_check(opt)
+        hp = meta(opt['model'])['hp']
+        n_ctx = max(int(hp.get('max_position_embeddings') or hp.get('context_length') or 2048), 2048)
+        slot = self.SLOT_MIB
+        need = lambda c: [self.FIXED_MIB + (slots + 2) * slot]
+        return n_ctx, [0], slot, need
+
+    def build(self, opt, log=print, T=None):
+        self.kv_check(opt)
+        from .engine.hgrn_bit import HGRNBitEngine
+        from .prefill.kpass import KPassOnly
+        m = HGRNBitEngine(opt['model'], device=0, max_ctx=int(opt['max_ctx']))
+        return m, KPassOnly(m), None, None
+
+    def physics(self, d=0):
+        from .device import capacity
+        from .serve.stats import PhysicsConfig
+        c = capacity._machine.by_card(capacity.drm_card(d))
+        if c is None and sys.platform == 'win32':
+            import torch
+            if torch.cuda.is_available():
+                p = torch.cuda.get_device_properties(d)
+                pci = f'{int(getattr(p, "pci_domain_id", 0)):04x}:{int(getattr(p, "pci_bus_id", 0)):02x}:{int(getattr(p, "pci_device_id", 0)):02x}.0'
+                c = next((x for x in capacity._machine.cards() if x.get('pci') == pci), None)
+        name = c['label'] if c else f'card{d}'
+        guard = int(c['line_mib']) if c and c.get('line_mib') else int(capacity.guard_line_mib(d))
+        return PhysicsConfig(card_bytes=(1.0,), card_bw=(CARD_BW.get(name, CARD_BW['XT']),), mode='max',
+                             kv_bytes_per_token=(0,), qsa_from=1 << 40, guard_mib=(guard,),
+                             reserve_mib=(capacity.DISPLAY_RESERVE_MIB if c and c['display'] else 0,), card_names=(name,))
+
+
 ARCHS = {a.name: a for a in (Coder('qwen4exp', 'k3-coder'), OneCard('qwen35moe', 'qwen3.6'), OneCard('qwen35', 'qwen3.5'),
                              Q3MoE('qwen3moe', 'qwen3-30b-a3b'), Dense35('qwen35-own', 'swift-1.5'),
                              Q35MoE('qwen35moe-own', 'qwen3.6-own'),
                              TwoCardTP('qwen3next', 'qwen3-coder-next'), Dense35TP('qwen35-own-tp', 'swift-1.5'),
-                             Q3MoETP('qwen3moe-tp', 'qwen3-30b-a3b'))}
+                             Q3MoETP('qwen3moe-tp', 'qwen3-30b-a3b'), HGRNBit('hgrn_bit', 'mmfreelm-2.7b'))}
 # a one-card architecture's two-card form: Arch.variant(2), caminus serve --cards 2. Offered, never the default: a model's own
 # card count (its catalog entry, Arch.cards) is what a serve without --cards runs
 TWO_CARD = {'qwen35-own': 'qwen35-own-tp', 'qwen3moe': 'qwen3moe-tp'}
@@ -1392,19 +1482,23 @@ def lookup(name):
 
 
 def of(path):
-    """the entry for a GGUF: its catalog model's (caminus.models.model_of: the same file name and size), else its header's
-    general.architecture (meta: read once per file). The catalog decides where two models share a header architecture
-    and run on different engines: Swift 1.5 (Dense35, own code) and AREX-2 (OneCard) are both qwen35 files"""
-    from . import models
-    m = models.model_of(path)
-    if m is not None and m.arch in ARCHS: return ARCHS[m.arch]
+    """the entry for a GGUF or HF model directory: its catalog model's (caminus.models.model_of: the same file name and size,
+    for GGUF files), else its header's general.architecture or config.json's model_type (meta: read once per path). The
+    catalog decides where two models share a header architecture and run on different engines: Swift 1.5 (Dense35, own code)
+    and AREX-2 (OneCard) are both qwen35 files"""
+    if not os.path.isdir(path):
+        from . import models
+        m = models.model_of(path)
+        if m is not None and m.arch in ARCHS: return ARCHS[m.arch]
     return lookup(meta(path)['arch'])
 
 
 def default_alias(path):
-    """the model id a server answers to for this GGUF when --model-alias is not given: the catalog's alias when the file is a
-    catalog model's (caminus.models.model_of: its first file, same name and size; so a bare caminus serve and caminus start
-    give AREX-2 the same id), else its architecture's"""
-    from . import models
-    m = models.model_of(path)
-    return m.alias if m is not None else of(path).alias
+    """the model id a server answers to for this GGUF or HF model directory when --model-alias is not given: the catalog's
+    alias when the file is a catalog model's (caminus.models.model_of: its first file, same name and size; so a bare caminus
+    serve and caminus start give AREX-2 the same id), else its architecture's"""
+    if not os.path.isdir(path):
+        from . import models
+        m = models.model_of(path)
+        if m is not None: return m.alias
+    return of(path).alias

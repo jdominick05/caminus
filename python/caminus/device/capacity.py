@@ -99,6 +99,28 @@ STAGING_MARGIN_MIB = 512   # check_host_pinned margin for the weight uploads' sm
 
 def host_kv_room():
     """(MemAvailable, the GTT page limit (ttm pages_limit: what all pinned GPU-mapped host memory may total), in MiB"""
+    import sys
+    if sys.platform == 'win32':
+        import ctypes
+
+        class _MEMORYSTATUSEX(ctypes.Structure):
+            _fields_ = [
+                ('dwLength', ctypes.c_ulong),
+                ('dwMemoryLoad', ctypes.c_ulong),
+                ('ullTotalPhys', ctypes.c_ulonglong),
+                ('ullAvailPhys', ctypes.c_ulonglong),
+                ('ullTotalPageFile', ctypes.c_ulonglong),
+                ('ullAvailPageFile', ctypes.c_ulonglong),
+                ('ullTotalVirtual', ctypes.c_ulonglong),
+                ('ullAvailVirtual', ctypes.c_ulonglong),
+                ('ullAvailExtendedVirtual', ctypes.c_ulonglong),
+            ]
+
+        st = _MEMORYSTATUSEX()
+        st.dwLength = ctypes.sizeof(st)
+        if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st)):
+            return st.ullAvailPhys / MIB, None
+        return None, None
     ma = None
     for l in open('/proc/meminfo'):
         if l.startswith('MemAvailable:'): ma = int(l.split()[1]) / 1024
@@ -270,6 +292,14 @@ CACHE_WORK_MIB = (128, 128)
 
 def is_display(d):
     """True when torch device d's DRM card drives a display (caminus.device.machine), so it keeps DISPLAY_RESERVE_MIB below its line"""
+    import sys
+    if sys.platform == 'win32':
+        p = torch.cuda.get_device_properties(d)
+        pci = f'{int(getattr(p, "pci_domain_id", 0)):04x}:{int(getattr(p, "pci_bus_id", 0)):02x}:{int(getattr(p, "pci_device_id", 0)):02x}.0'
+        for c in _machine.cards():
+            if c.get('pci') == pci:
+                return bool(c.get('display'))
+        return False
     c = _machine.by_card(drm_card(d))
     return bool(c and c['display'])
 

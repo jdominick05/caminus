@@ -198,8 +198,8 @@ def resolve_template_kwargs(model, client=None, allow_client_effort=False):
 
 # ---------------------------------------------------------------------------------------------- literal-tag marking
 def literal_tags(tokenizer):
-    """every special-token text llama.cpp would split out (CONTROL and USER_DEFINED)"""
-    return sorted(tokenizer.special, key=len, reverse=True)
+    """every special-token text llama.cpp would split out (CONTROL and USER_DEFINED) that MARK can round-trip"""
+    return sorted((t for t in tokenizer.special if t.startswith('<')), key=len, reverse=True)
 
 
 class LiteralMarker:
@@ -215,16 +215,18 @@ class LiteralMarker:
 
     def __init__(self, tags):
         import re
-        self.tags = list(tags)
-        self._re = re.compile('|'.join(re.escape(t) for t in self.tags))
+        self.tags = [t for t in tags if t]
+        self._re = re.compile('|'.join(re.escape(t) for t in self.tags)) if self.tags else None
 
     def has_tag(self, s):
-        return isinstance(s, str) and (self._re.search(s) is not None or MARK in s or ESC in s)
+        return isinstance(s, str) and ((self._re is not None and self._re.search(s) is not None) or MARK in s or ESC in s)
 
     def mark_text(self, s):
         if not isinstance(s, str) or not self.has_tag(s):
             return s
         s = s.replace(ESC, ESC + ESC).replace(MARK, ESC + MARK)
+        if self._re is None:
+            return s
         return self._re.sub(lambda m: MARK + m.group(0)[1:], s)
 
     def mark_deep(self, x):
@@ -274,9 +276,9 @@ class Prompt:
 
 
 class PromptBuilder:
-    """messages -> (prompt text, token ids). ids start with the BOS id 248044 (<|endoftext|>) when prepend_bos:
-    every K3 chain starts from zeroed state with 248044 at position 0 (D-277); the GGUF itself has add_bos=False,
-    so the text does not carry it."""
+    """messages -> (prompt text, token ids). ids start with self.tok.bos_id when prepend_bos is True and the
+    vocabulary has a BOS token (e.g. 248044 <|endoftext|> on K3, 1 <s> on Llama/HGRNBit); the rendered text itself
+    does not carry it."""
 
     def __init__(self, template, tokenizer, prepend_bos=True, mark_literals=True, allow_client_effort=False):
         self.template = template if isinstance(template, ChatTemplate) else ChatTemplate(template)
@@ -296,7 +298,7 @@ class PromptBuilder:
         return self.template.render(messages, tools=tools, add_generation_prompt=add_generation_prompt,
                                     **(kwargs or {}))
 
-    def build(self, messages, tools=None, model=DEFAULT_MODEL, client_kwargs=None, add_generation_prompt=True, marks=False):
+    def build(self, messages, tools=None, model=None, client_kwargs=None, add_generation_prompt=True, marks=False):
         """marks: also give prompt.marks, the prompt cache's message boundaries (caminus.cache.prompt, docs/specs/
         spec-cache-api.md) as token positions: 'root' = the end of the system block (system text + tools: what a sub-agent or a
         new conversation with the same setup shares), 'user' = the start of the last user turn (a user message, or the user
@@ -304,6 +306,8 @@ class PromptBuilder:
         is marked, so every '<|im_start|>' / '<|im_end|>' left is structural) and tokenized up to there: the text before a
         special token tokenizes on its own, so each mark's tokens are a prefix of the prompt's (checked; a mark that is not
         is None). The marks come from the prompt's own encode (tokenizer.encode_prompt_cuts), not a second one"""
+        if model is None:
+            model = DEFAULT_MODEL
         profile, kw = resolve_template_kwargs(model, client_kwargs, self.allow_client_effort)
         marked = self.render_marked(messages, tools, kw, add_generation_prompt)
         cuts = self.mark_cuts(marked) if marks else {}

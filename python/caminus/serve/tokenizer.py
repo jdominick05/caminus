@@ -15,12 +15,14 @@ splits only at real special-token text, then un-marks each fragment and encodes 
 "<tool_call>" or "<|im_end|>" inside a tool result or user text becomes ordinary BPE tokens, never a special id."""
 import codecs
 import collections
+import json
+import os
 import re
 import threading
 from array import array
 
 
-from .vocab import CONTROL, NORMAL, UNUSED, USER_DEFINED, load_gguf_vocab
+from .vocab import BYTE, CONTROL, NORMAL, UNUSED, USER_DEFINED, Vocab, load_gguf_vocab
 
 # llama.cpp's qwen35 pre-tokenizer (llama-vocab.cpp LLAMA_VOCAB_PRE_TYPE_QWEN35); the tokenizer.json original has
 # (?i:'s|'t|'re|'ve|'m|'ll|'d) for the first group, which is the same set.
@@ -32,6 +34,15 @@ QWEN2_PRE = (r"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\r\n\
              r"| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+")
 PRE_REGEX = {'qwen35': QWEN35_PRE, 'qwen2': QWEN2_PRE}
 FRAG_MEMO_BYTES = 32 << 20     # the fragment memo's bound (QwenTokenizer.memo_bytes; a 240K-token agent conversation counts 1.6 MiB)
+DEFAULT_BASE_CHAT_TEMPLATE = (
+    "{% for m in messages %}"
+    "{% if m.role == 'system' %}{{ m.content }}{{ '\\n\\n' }}"
+    "{% elif m.role == 'user' %}User: {{ m.content }}{{ '\\n' }}"
+    "{% elif m.role == 'assistant' %}Assistant: {{ m.content }}{{ '\\n' }}"
+    "{% endif %}{% endfor %}"
+    "{% if add_generation_prompt %}Assistant:{% endif %}"
+)
+_BYTE_TOKEN_RE = re.compile(r'^<0x([0-9A-Fa-f]{2})>$')
 
 # literal-tag marks (template.py writes them, encode_prompt reads them): MARK replaces the '<' of a literal special
 # token text, ESC escapes MARK/ESC characters that were already in the input. Both are Unicode private-use.
@@ -254,6 +265,306 @@ class QwenTokenizer:
         return StreamDecoder(self, skip_special)
 
 
+def _alt_re(texts):
+    if not texts:
+        return None
+    return re.compile('|'.join(re.escape(t) for t in sorted(texts, key=len, reverse=True)))
+
+
+def _tok_str(v):
+    if isinstance(v, dict):
+        return v.get('content')
+    return v if isinstance(v, str) else None
+
+
+def _tok_id(v):
+    if isinstance(v, list):
+        v = v[0] if v else None
+    if isinstance(v, bool) or v is None:
+        return None
+    try:
+        i = int(v)
+    except (TypeError, ValueError):
+        return None
+    return i if i >= 0 else None
+
+
+def _decoder_steps(dec):
+    if not isinstance(dec, dict):
+        return []
+    if dec.get('type') == 'Sequence':
+        out = []
+        for step in dec.get('decoders') or ():
+            out.extend(_decoder_steps(step))
+        return out
+    return [dec]
+
+
+class HFTokenizer:
+    """HuggingFace tokenizer.json + tokenizer_config.json tokenizer matching QwenTokenizer's serving interface.
+
+    Supports Llama / SentencePiece BPE tokenizers (▁ -> space, <0xXX> byte fallback, optional leading-space strip from
+    tokenizer.json's Strip decoder) as well as byte-level BPE HF tokenizers. Uses Rust `tokenizers` for plain BPE
+    fragments and Python special-token partitioning so literal-tag marking and prefix cuts behave like QwenTokenizer."""
+
+    def __init__(self, tk, plain_tk, vocab, control, user_defined, token_bytes, strip_leading_space=False):
+        self.engine = 'hf'
+        self._tk = tk
+        self._plain_tk = plain_tk
+        self.memo_bytes = FRAG_MEMO_BYTES
+        self._memo, self._memo_n, self._memo_lock = collections.OrderedDict(), 0, threading.Lock()
+        self.vocab = vocab
+        self.n_vocab = len(vocab.tokens)
+        self.eos_id = vocab.eos_id if vocab.eos_id is not None and vocab.eos_id >= 0 else None
+        self.bos_id = vocab.bos_id if vocab.bos_id is not None and vocab.bos_id >= 0 else None
+        self.control = dict(control)
+        self.user_defined = dict(user_defined)
+        self.special = {**self.control, **self.user_defined}
+        self.special_ids = set(self.special.values())
+        self.unused_ids = {i for i, ty in enumerate(vocab.types) if ty == UNUSED}
+        self._re_all = _alt_re(self.special)
+        self._re_user = _alt_re(self.user_defined)
+        self._bytes = list(token_bytes)
+        self._strip_leading_space = bool(strip_leading_space)
+
+    @classmethod
+    def from_dir(cls, model_dir):
+        from tokenizers import Tokenizer
+        tok_path = os.path.join(model_dir, 'tokenizer.json')
+        if not os.path.isfile(tok_path):
+            raise FileNotFoundError(f'HFTokenizer.from_dir: missing {tok_path}')
+        with open(tok_path, encoding='utf-8') as f:
+            cfg = json.load(f)
+        tk = Tokenizer.from_file(tok_path)
+        plain_cfg = dict(cfg, added_tokens=[])
+        plain_tk = Tokenizer.from_str(json.dumps(plain_cfg))
+
+        tok_cfg = {}
+        tok_cfg_path = os.path.join(model_dir, 'tokenizer_config.json')
+        if os.path.isfile(tok_cfg_path):
+            with open(tok_cfg_path, encoding='utf-8') as f:
+                tok_cfg = json.load(f)
+        model_cfg = {}
+        model_cfg_path = os.path.join(model_dir, 'config.json')
+        if os.path.isfile(model_cfg_path):
+            with open(model_cfg_path, encoding='utf-8') as f:
+                model_cfg = json.load(f)
+
+        n_vocab = tk.get_vocab_size(with_added_tokens=True)
+        tokens = [tk.id_to_token(i) or '' for i in range(n_vocab)]
+
+        def resolve_id(id_key, tok_key):
+            i = _tok_id(tok_cfg.get(id_key))
+            if i is not None:
+                return i
+            s = _tok_str(tok_cfg.get(tok_key))
+            if s is not None:
+                i = tk.token_to_id(s)
+                if i is not None and i >= 0:
+                    return int(i)
+            return _tok_id(model_cfg.get(id_key))
+
+        bos_id = resolve_id('bos_token_id', 'bos_token')
+        eos_id = resolve_id('eos_token_id', 'eos_token')
+        pad_id = resolve_id('pad_token_id', 'pad_token')
+        unk_id = resolve_id('unk_token_id', 'unk_token')
+
+        control, user_defined = {}, {}
+        for item in cfg.get('added_tokens') or ():
+            tid, content = item.get('id'), item.get('content')
+            if isinstance(tid, int) and 0 <= tid < n_vocab and isinstance(content, str) and content:
+                if item.get('special', False):
+                    control[content] = tid
+                else:
+                    user_defined[content] = tid
+        for k, item in (tok_cfg.get('added_tokens_decoder') or {}).items():
+            try:
+                tid = int(k)
+            except (TypeError, ValueError):
+                continue
+            content = item.get('content') if isinstance(item, dict) else None
+            if 0 <= tid < n_vocab and isinstance(content, str) and content:
+                if item.get('special', False):
+                    control.setdefault(content, tid)
+                elif content not in control:
+                    user_defined.setdefault(content, tid)
+        for tid in (bos_id, eos_id, unk_id, pad_id):
+            if tid is not None and 0 <= tid < n_vocab and tokens[tid]:
+                if tokens[tid] not in user_defined:
+                    control.setdefault(tokens[tid], tid)
+
+        steps = _decoder_steps(cfg.get('decoder'))
+        is_byte_level = any(s.get('type') == 'ByteLevel' for s in steps)
+        is_metaspace = any(
+            s.get('type') == 'Metaspace'
+            or (s.get('type') == 'Replace' and isinstance(s.get('pattern'), dict)
+                and s['pattern'].get('String') == '\u2581' and s.get('content') == ' ')
+            for s in steps
+        )
+        has_byte_fallback = (
+            any(s.get('type') == 'ByteFallback' for s in steps)
+            or bool((cfg.get('model') or {}).get('byte_fallback'))
+        )
+        strip_leading_space = any(
+            s.get('type') == 'Strip' and s.get('content') == ' ' and int(s.get('start') or 0) > 0
+            for s in steps
+        )
+
+        ctrl_ids = set(control.values())
+        udef_ids = set(user_defined.values())
+        types = []
+        u2b = {u: b for b, u in bytes_to_unicode().items()} if is_byte_level else None
+        raw_bytes = []
+        for i, t in enumerate(tokens):
+            if i in ctrl_ids:
+                types.append(CONTROL)
+                raw_bytes.append(t.encode('utf-8'))
+            elif i in udef_ids:
+                types.append(USER_DEFINED)
+                raw_bytes.append(t.encode('utf-8'))
+            elif has_byte_fallback and _BYTE_TOKEN_RE.match(t):
+                types.append(BYTE)
+                raw_bytes.append(bytes([int(t[3:5], 16)]))
+            else:
+                types.append(NORMAL)
+                if is_byte_level and all(c in u2b for c in t):
+                    raw_bytes.append(bytes(u2b[c] for c in t))
+                elif is_metaspace:
+                    raw_bytes.append(t.replace('\u2581', ' ').encode('utf-8'))
+                else:
+                    raw_bytes.append(t.encode('utf-8'))
+
+        tpl = tok_cfg.get('chat_template')
+        if isinstance(tpl, list):
+            tpl = next((x.get('template') for x in tpl if isinstance(x, dict) and x.get('name') == 'default' and x.get('template')), None) \
+                or next((x.get('template') for x in tpl if isinstance(x, dict) and x.get('template')), None)
+        if not isinstance(tpl, str) or not tpl.strip():
+            tpl = DEFAULT_BASE_CHAT_TEMPLATE
+
+        vocab = Vocab(
+            tokens=tokens,
+            types=types,
+            merges=[],
+            pre='hf',
+            model='hf',
+            chat_template=tpl,
+            eos_id=-1 if eos_id is None else int(eos_id),
+            bos_id=-1 if bos_id is None else int(bos_id),
+            pad_id=-1 if pad_id is None else int(pad_id),
+            add_bos=bool(tok_cfg.get('add_bos_token', False)),
+            meta={},
+        )
+        return cls(tk, plain_tk, vocab, control, user_defined, raw_bytes, strip_leading_space=strip_leading_space)
+
+    # ------------------------------------------------------------------------------------------------ encode
+    def encode_plain(self, text):
+        """plain BPE only: no special-token matching (ordinary text)"""
+        if not text:
+            return []
+        return self._plain_tk.encode(text, add_special_tokens=False).ids
+
+    def _split(self, text, parse_special):
+        rx = self._re_all if parse_special else self._re_user
+        out, pos = [], 0
+        if rx is not None:
+            for m in rx.finditer(text):
+                if m.start() > pos:
+                    out.append((False, text[pos:m.start()], m.start()))
+                out.append((True, self.special[m.group(0)], m.end()))
+                pos = m.end()
+        if pos < len(text):
+            out.append((False, text[pos:], len(text)))
+        return out
+
+    def _bpe_encode(self, frags):
+        return [e.ids for e in self._plain_tk.encode_batch(frags, add_special_tokens=False)] if frags else []
+
+    def _part_ids(self, parts, fragment_fn=None):
+        frags = [p for sp, p, _ in parts if not sp]
+        if fragment_fn is not None:
+            frags = [fragment_fn(f) for f in frags]
+        memo = self._memo if self.memo_bytes > 0 else None
+        if memo is None:
+            enc = self._bpe_encode(frags)
+        else:
+            with self._memo_lock:
+                enc = [memo.get(f) for f in frags]
+                for f, e in zip(frags, enc):
+                    if e is not None:
+                        memo.move_to_end(f)
+            miss = list({f: None for f, e in zip(frags, enc) if e is None})
+            if miss:
+                got = dict(zip(miss, (array('i', e) for e in self._bpe_encode(miss))))
+                enc = [got[f] if e is None else e for f, e in zip(frags, enc)]
+                with self._memo_lock:
+                    for f, e in got.items():
+                        c = _memo_cost(f, e)
+                        if f not in memo and c <= self.memo_bytes:
+                            memo[f] = e
+                            self._memo_n += c
+                    while self._memo_n > self.memo_bytes and memo:
+                        f, e = memo.popitem(last=False)
+                        self._memo_n -= _memo_cost(f, e)
+        it = iter(enc)
+        return [[p] if sp else next(it) for sp, p, _ in parts]
+
+    def _encode_parts(self, parts, fragment_fn=None):
+        return _flat(self._part_ids(parts, fragment_fn))
+
+    def encode(self, text, parse_special=True):
+        if not text:
+            return []
+        return self._encode_parts(self._split(text, parse_special))
+
+    def encode_prompt(self, marked_text):
+        if not marked_text:
+            return []
+        return self._encode_parts(self._split(marked_text, True), unmark)
+
+    def encode_prompt_cuts(self, marked_text, cuts):
+        parts = self._split(marked_text, True)
+        per = self._part_ids(parts, unmark)
+        ids = _flat(per)
+        out = []
+        for c in cuts:
+            n, start, at = 0, 0, None
+            for (sp, p, end), e in zip(parts, per):
+                if end <= c:
+                    n, start = n + len(e), end
+                    continue
+                if c <= start:
+                    at = n
+                elif sp:
+                    t = self.encode_prompt(marked_text[:c])
+                    at = len(t) if ids[:len(t)] == t else None
+                else:
+                    t = self.encode_plain(unmark(marked_text[start:c]))
+                    at = n + len(t) if ids[n:n + len(t)] == t else None
+                break
+            else:
+                at = n
+            out.append(at)
+        return ids, out
+
+    # ------------------------------------------------------------------------------------------------ decode
+    def token_bytes(self, i):
+        return self._bytes[i]
+
+    def decode_bytes(self, ids, skip_special=False):
+        if skip_special:
+            return b''.join(self._bytes[i] for i in ids if i not in self.special_ids)
+        return b''.join(self._bytes[i] for i in ids)
+
+    def decode(self, ids, skip_special=False):
+        b = self.decode_bytes(ids, skip_special)
+        if self._strip_leading_space and b.startswith(b' '):
+            b = b[1:]
+        return b.decode('utf-8', errors='replace')
+
+    def stream_decoder(self, skip_special=False):
+        return StreamDecoder(self, skip_special)
+
+
 class StreamDecoder:
     """Incremental detokenizer: feed ids, get text. Bytes of an incomplete UTF-8 sequence are held until the
     sequence completes (a token can end inside a multi-byte character); invalid bytes become U+FFFD exactly as a
@@ -263,11 +574,17 @@ class StreamDecoder:
         self.tok = tok
         self.skip_special = skip_special
         self._dec = codecs.getincrementaldecoder('utf-8')(errors='replace')
+        self._strip_leading = bool(getattr(tok, '_strip_leading_space', False))
 
     def feed(self, ids):
         if isinstance(ids, int):
             ids = (ids,)
-        return self._dec.decode(self.tok.decode_bytes(ids, self.skip_special), final=False)
+        b = self.tok.decode_bytes(ids, self.skip_special)
+        if self._strip_leading and b:
+            self._strip_leading = False
+            if b.startswith(b' '):
+                b = b[1:]
+        return self._dec.decode(b, final=False)
 
     def flush(self):
         return self._dec.decode(b'', final=True)

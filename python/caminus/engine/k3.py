@@ -1,5 +1,5 @@
 """K3 decode engine helpers (kernels/k3_*.hip)."""
-import ctypes, os
+import ctypes, os, struct, sys
 import numpy as np
 import torch
 from ..device import hip as _hip
@@ -66,6 +66,33 @@ def unpack_codes(c):
     lo = (c & 0xF).to(torch.int16); hi = (c >> 4).to(torch.int16)
     q = torch.stack([lo, hi], -1).reshape(*c.shape[:-1], -1)
     return torch.where(q > 7, q - 16, q).to(torch.int8)
+
+
+def repack_ternary(w):
+    """2D BF16/FP32 weight matrix [N, K] (K % 16 == 0) -> (packed_u32 [N, K // 16] CPU tensor, alpha float).
+    Quantizes w to ternary q in {-1, 0, 1} with alpha = max(mean(|w|), 1e-5), shifts to c = q + 1 in {0, 1, 2},
+    and packs 16 consecutive weights into one little-endian uint32 in 4 byte-aligned 2-bit planes for sudot4:
+    byte b (0..3) holds c[b] | (c[4+b] << 2) | (c[8+b] << 4) | (c[12+b] << 6)."""
+    if w.ndim != 2:
+        raise ValueError(f'repack_ternary: expected 2D tensor, got shape {tuple(w.shape)}')
+    N, K = int(w.shape[0]), int(w.shape[1])
+    if K <= 0 or K % 16 != 0:
+        raise ValueError(f'repack_ternary: K={K} must be a positive multiple of 16')
+    wf = w.detach().to(device='cpu', dtype=torch.float32)
+    alpha = float(max(wf.abs().mean().item(), 1e-5))
+    q = torch.clamp(torch.round(wf / alpha), -1, 1).to(torch.int8)
+    c = (q + 1).to(torch.uint8).reshape(N, K // 16, 4, 4)
+    b = c[:, :, 0, :].clone()
+    b.bitwise_or_(c[:, :, 1, :] << 2)
+    b.bitwise_or_(c[:, :, 2, :] << 4)
+    b.bitwise_or_(c[:, :, 3, :] << 6)
+    b = b.contiguous()
+    if sys.byteorder == 'little':
+        packed = b.view(torch.uint32).reshape(N, K // 16).contiguous()
+    else:
+        b32 = b.to(torch.int64)
+        packed = (b32[:, :, 0] | (b32[:, :, 1] << 8) | (b32[:, :, 2] << 16) | (b32[:, :, 3] << 24)).to(torch.uint32).contiguous()
+    return packed, alpha
 
 
 def mv_g128(w_mv, gs, a, rs, out_dtype=torch.bfloat16):
@@ -438,6 +465,20 @@ MODULE_CAPS.update({m: MODULE_CAPS['dec_q3m'] | {('OWN_MV', f'{f}/a16_1rt{g}') f
                     for m in Q3M_IQ_MODULES})
 MODULE_CAPS.update({m: MODULE_CAPS['dec_q3m'] | {('OWN_MV', f'{f}/a16_1rt{g}') for g in ('', '_gu')} for m, f in Q3M_RS_MODULES.items()})
 for _m_ in ATTN_SPLIT_MODULES: MODULE_CAPS[_m_] = MODULE_CAPS[_m_] | {('ATTN', n) for n in ATTN_SPLIT_OPS.values()}
+# HGRN-Bit (MMfreeLM-2.7B, kernels/dec_hgrn_bit.hip / kernels/ops_hgrn_bit.h, engine/hgrn_bit.py): 1.58-bit ternary
+# BitLinear matvecs + recurrent HGRN state with lazy commit (T = 1, one card).
+OP_HGRN_EMB, OP_HGRN_ADD_RMS, OP_BIT_QUANT, OP_BIT_MV, OP_HGRN_STEP, OP_HGRN_GNORM, OP_HGRN_SWIGLU = 60, 61, 62, 63, 64, 65, 66
+OP_HGRN_ADD_RMS_QUANT, OP_HGRN_ADD_RMS_QUANT3, OP_HGRN_RECURR_QUANT, OP_HGRN_SWIGLU_QUANT, OP_BIT_MV3, OP_HGRN_ARGMAX = 67, 68, 69, 70, 71, 72
+HGRN_BIT_OP_NAMES = {
+    OP_HGRN_EMB: 'EMB', OP_HGRN_ADD_RMS: 'ADD_RMS', OP_BIT_QUANT: 'BIT_QUANT', OP_BIT_MV: 'BIT_MV',
+    OP_HGRN_STEP: 'STEP', OP_HGRN_GNORM: 'GNORM', OP_HGRN_SWIGLU: 'SWIGLU',
+    OP_HGRN_ADD_RMS_QUANT: 'ADD_RMS_QUANT', OP_HGRN_ADD_RMS_QUANT3: 'ADD_RMS_QUANT3',
+    OP_HGRN_RECURR_QUANT: 'RECURR_QUANT', OP_HGRN_SWIGLU_QUANT: 'SWIGLU_QUANT',
+    OP_BIT_MV3: 'BIT_MV3', OP_HGRN_ARGMAX: 'ARGMAX',
+}
+HGRN_BIT_OPS = {OP_NOP} | set(HGRN_BIT_OP_NAMES)
+HGRN_BIT_MODULES = ('dec_hgrn_bit',)
+MODULE_CAPS.update({m: frozenset({('HGRN_BIT', n) for n in HGRN_BIT_OP_NAMES.values()}) for m in HGRN_BIT_MODULES})
 # whitelisted pairs whose device code is not built yet: tapes using them build, runs refuse (an unknown op is a nop on the
 # device). Empty since S2 (OP_BF16_MV)
 PENDING = {}
@@ -467,6 +508,7 @@ def seg_kind(sg):
     if sg.op in DF_OPS: return ('DF', DF_OPS[sg.op])
     if sg.op in QSA_OPS: return ('QSA', QSA_OPS[sg.op])
     if sg.op in ATTN_SPLIT_OPS: return ('ATTN', ATTN_SPLIT_OPS[sg.op])
+    if sg.op in HGRN_BIT_OP_NAMES: return ('HGRN_BIT', HGRN_BIT_OP_NAMES[sg.op])
     return None
 
 
@@ -1748,6 +1790,227 @@ class Engine:
         self.segs.append(Seg(OP_NOP, ntask, dep, 0, None, None, None, None, sink.data_ptr(), 0.0, 0, 0, 0, work, team, 0, 0))
         return len(self.segs) - 1
 
+    # ---- HGRN-Bit ops (kernels/ops_hgrn_bit.h, module 'dec_hgrn_bit', engine/hgrn_bit.py) ----
+    def hgrn_emb(self, emb_bf16, tok_ptr, x_out, vocab, D, dep=-1):
+        """OP_HGRN_EMB: copy BF16 embedding row emb_bf16[*tok_ptr] into FP32 x_out[0..D-1]"""
+        vocab, D = int(vocab), int(D)
+        assert emb_bf16.dtype in (torch.bfloat16, torch.uint16) and emb_bf16.is_contiguous() and emb_bf16.numel() >= vocab * D
+        assert tok_ptr.dtype == torch.int32 and tok_ptr.is_contiguous() and tok_ptr.numel() >= 1
+        assert x_out.dtype == torch.float32 and x_out.is_contiguous() and x_out.numel() >= D
+        self.keep += [emb_bf16, tok_ptr, x_out]
+        self.segs.append(Seg(OP_HGRN_EMB, 1, dep, 1, emb_bf16.data_ptr(), None, tok_ptr.data_ptr(), None,
+                             x_out.data_ptr(), 0.0, vocab, D, 1, 0, -1, 0, 0))
+        return len(self.segs) - 1
+
+    def hgrn_add_rms(self, x_res, norm_w, h_out, eps, delta=None, dep=-1):
+        """OP_HGRN_ADD_RMS: optional x_res += delta in place, then h_out = rms_norm(x_res, eps) * norm_w"""
+        K = int(x_res.numel())
+        assert x_res.dtype == norm_w.dtype == h_out.dtype == torch.float32
+        assert x_res.is_contiguous() and norm_w.is_contiguous() and h_out.is_contiguous()
+        assert norm_w.numel() == K and h_out.numel() >= K
+        if delta is not None:
+            assert delta.dtype == torch.float32 and delta.is_contiguous() and delta.numel() >= K
+        self.keep += [x_res, norm_w, h_out] + ([] if delta is None else [delta])
+        self.segs.append(Seg(OP_HGRN_ADD_RMS, 1, dep, 1, x_res.data_ptr(), norm_w.data_ptr(),
+                             None if delta is None else delta.data_ptr(), None, h_out.data_ptr(),
+                             float(eps), 1, K, 1, 0, -1, 0, 0))
+        return len(self.segs) - 1
+
+    def bit_quant(self, in_vec, norm_w, qa_out, meta_out, eps, dep=-1):
+        """OP_BIT_QUANT: v = rms_norm(in_vec, eps) * norm_w -> int8 absmax quant qa_out + HgrnActMeta {act_scale, sum_qa}"""
+        K = int(in_vec.numel())
+        assert in_vec.dtype == norm_w.dtype == torch.float32 and in_vec.is_contiguous() and norm_w.is_contiguous()
+        assert norm_w.numel() == K
+        assert qa_out.dtype == torch.int8 and qa_out.is_contiguous() and qa_out.numel() >= K and qa_out.data_ptr() % 16 == 0
+        assert meta_out.is_contiguous() and meta_out.numel() * meta_out.element_size() >= 8 and meta_out.data_ptr() % 4 == 0
+        self.keep += [in_vec, norm_w, qa_out, meta_out]
+        self.segs.append(Seg(OP_BIT_QUANT, 1, dep, 1, None, norm_w.data_ptr(), in_vec.data_ptr(), None,
+                             qa_out.data_ptr(), float(eps), 1, K, 0, 0, -1, 0, 0, 0, meta_out.data_ptr()))
+        return len(self.segs) - 1
+
+    def bit_mv(self, w_packed, alpha, N, K, qa_in, meta_in, out_f32, rows_per_task=16, dep=-1, ntask=None):
+        """OP_BIT_MV: packed 2-bit ternary matrix w_packed [N, K//16] (repack_ternary) x int8 qa_in [K] -> fp32 out_f32 [N].
+        If ntask is given (and N % 8 == 0), uses 1-round balanced 8-row-stripe grid partition (sg.work = 1)."""
+        N, K, rows_per_task = int(N), int(K), int(rows_per_task)
+        assert N > 0 and K > 0 and K % 16 == 0
+        assert w_packed.is_contiguous() and w_packed.numel() * w_packed.element_size() >= N * (K // 16) * 4 and w_packed.data_ptr() % 4 == 0
+        assert qa_in.dtype == torch.int8 and qa_in.is_contiguous() and qa_in.numel() >= K and qa_in.data_ptr() % 16 == 0
+        assert meta_in.is_contiguous() and meta_in.numel() * meta_in.element_size() >= 8 and meta_in.data_ptr() % 4 == 0
+        assert out_f32.dtype == torch.float32 and out_f32.is_contiguous() and out_f32.numel() >= N
+        self.keep += [w_packed, qa_in, meta_in, out_f32]
+        if ntask is not None:
+            ntask = int(ntask)
+            assert N % 8 == 0 and 1 <= ntask <= N // 8, f'bit_mv balanced: N={N}, ntask={ntask}'
+            s8 = N // 8
+            base = (s8 // ntask) * 8
+            rem = s8 % ntask
+            self.segs.append(Seg(OP_BIT_MV, ntask, dep, base,
+                                 w_packed.data_ptr(), None, qa_in.data_ptr(), None, out_f32.data_ptr(),
+                                 float(alpha), N, K, 1, 1, -1, 0, rem, 0, meta_in.data_ptr()))
+        else:
+            assert (1 <= rows_per_task <= 4) or (rows_per_task >= 8 and rows_per_task % 8 == 0)
+            self.segs.append(Seg(OP_BIT_MV, (N + rows_per_task - 1) // rows_per_task, dep, rows_per_task,
+                                 w_packed.data_ptr(), None, qa_in.data_ptr(), None, out_f32.data_ptr(),
+                                 float(alpha), N, K, 1, 0, -1, 0, 0, 0, meta_in.data_ptr()))
+        return len(self.segs) - 1
+
+    def bit_mv3(self, branches, D_branch, K, rows_per_task=16, dep=-1, tasks_per_branch=None):
+        """OP_BIT_MV3: fused 3-branch (i/f/g) 2-bit ternary matvec in one segment.
+        branches: sequence of 3 tuples (w_packed, alpha, qa_in, meta_in, out_f32).
+        If tasks_per_branch is given (and D_branch % 8 == 0), uses 1-round balanced 8-row-stripe partition (sg.work = 1)."""
+        D_branch, K, rows_per_task = int(D_branch), int(K), int(rows_per_task)
+        assert len(branches) == 3 and D_branch > 0 and K > 0 and K % 16 == 0
+        raw = bytearray()
+        for w_packed, alpha, qa_in, meta_in, out_f32 in branches:
+            assert w_packed.is_contiguous() and w_packed.numel() * w_packed.element_size() >= D_branch * (K // 16) * 4 and w_packed.data_ptr() % 4 == 0
+            assert qa_in.dtype == torch.int8 and qa_in.is_contiguous() and qa_in.numel() >= K and qa_in.data_ptr() % 16 == 0
+            assert meta_in.is_contiguous() and meta_in.numel() * meta_in.element_size() >= 8 and meta_in.data_ptr() % 4 == 0
+            assert out_f32.dtype == torch.float32 and out_f32.is_contiguous() and out_f32.numel() >= D_branch
+            self.keep += [w_packed, qa_in, meta_in, out_f32]
+            raw += struct.pack('<QQQQfI', w_packed.data_ptr(), qa_in.data_ptr(), meta_in.data_ptr(),
+                               out_f32.data_ptr(), float(alpha), 0)
+        desc = torch.frombuffer(raw, dtype=torch.uint8).cuda()
+        self.keep.append(desc)
+        N_tot = 3 * D_branch
+        if tasks_per_branch is not None:
+            tpb = int(tasks_per_branch)
+            assert D_branch % 8 == 0 and 1 <= tpb <= D_branch // 8
+            s8 = D_branch // 8
+            base = (s8 // tpb) * 8
+            rem = s8 % tpb
+            self.segs.append(Seg(OP_BIT_MV3, 3 * tpb, dep, base,
+                                 None, None, None, None, None, 0.0, N_tot, K, 1, 1, -1, D_branch, (tpb << 16) | rem, 0, desc.data_ptr()))
+        else:
+            assert (1 <= rows_per_task <= 4) or (rows_per_task >= 8 and rows_per_task % 8 == 0)
+            assert D_branch % rows_per_task == 0, f'bit_mv3: D_branch={D_branch} must be divisible by rows_per_task={rows_per_task}'
+            self.segs.append(Seg(OP_BIT_MV3, N_tot // rows_per_task, dep, rows_per_task,
+                                 None, None, None, None, None, 0.0, N_tot, K, 1, 0, -1, D_branch, 0, 0, desc.data_ptr()))
+        return len(self.segs) - 1
+
+    def hgrn_add_rms_quant(self, x_res, norm_w1, norm_w2, qa_out, meta_out, eps, delta=None, dep=-1):
+        """OP_HGRN_ADD_RMS_QUANT: fused optional x_res += delta, h = rms(x_res)*norm_w1, v = rms(h)*norm_w2 -> int8 qa + meta."""
+        K = int(x_res.numel())
+        assert x_res.dtype == norm_w1.dtype == norm_w2.dtype == torch.float32
+        assert x_res.is_contiguous() and norm_w1.is_contiguous() and norm_w2.is_contiguous()
+        assert norm_w1.numel() == K and norm_w2.numel() == K
+        assert qa_out.dtype == torch.int8 and qa_out.is_contiguous() and qa_out.numel() >= K and qa_out.data_ptr() % 16 == 0
+        assert meta_out.is_contiguous() and meta_out.numel() * meta_out.element_size() >= 8 and meta_out.data_ptr() % 4 == 0
+        if delta is not None:
+            assert delta.dtype == torch.float32 and delta.is_contiguous() and delta.numel() >= K
+        self.keep += [x_res, norm_w1, norm_w2, qa_out, meta_out] + ([] if delta is None else [delta])
+        self.segs.append(Seg(OP_HGRN_ADD_RMS_QUANT, 1, dep, 1, x_res.data_ptr(), norm_w1.data_ptr(),
+                             None if delta is None else delta.data_ptr(), norm_w2.data_ptr(), qa_out.data_ptr(),
+                             float(eps), 1, K, 0, 0, -1, 0, 0, 0, meta_out.data_ptr()))
+        return len(self.segs) - 1
+
+    def hgrn_add_rms_quant3(self, x_res, attn_norm_w, norm_ws, qa_outs, meta_outs, eps, delta=None, dep=-1):
+        """OP_HGRN_ADD_RMS_QUANT3: fused optional x_res += delta, h = rms(x_res)*attn_norm_w, + 3 BitLinear quants (i/f/g)."""
+        K = int(x_res.numel())
+        assert x_res.dtype == attn_norm_w.dtype == torch.float32 and x_res.is_contiguous() and attn_norm_w.is_contiguous()
+        assert attn_norm_w.numel() == K and len(norm_ws) == len(qa_outs) == len(meta_outs) == 3
+        if delta is not None:
+            assert delta.dtype == torch.float32 and delta.is_contiguous() and delta.numel() >= K
+        ptrs = []
+        for nw in norm_ws:
+            assert nw.dtype == torch.float32 and nw.is_contiguous() and nw.numel() == K
+            ptrs.append(nw.data_ptr())
+        for qa in qa_outs:
+            assert qa.dtype == torch.int8 and qa.is_contiguous() and qa.numel() >= K and qa.data_ptr() % 16 == 0
+            ptrs.append(qa.data_ptr())
+        for mt in meta_outs:
+            assert mt.is_contiguous() and mt.numel() * mt.element_size() >= 8 and mt.data_ptr() % 4 == 0
+            ptrs.append(mt.data_ptr())
+        desc = torch.frombuffer(bytearray(struct.pack('<9Q', *ptrs)), dtype=torch.uint8).cuda()
+        self.keep += [x_res, attn_norm_w, desc] + list(norm_ws) + list(qa_outs) + list(meta_outs) + ([] if delta is None else [delta])
+        self.segs.append(Seg(OP_HGRN_ADD_RMS_QUANT3, 1, dep, 1, x_res.data_ptr(), attn_norm_w.data_ptr(),
+                             None if delta is None else delta.data_ptr(), None, None,
+                             float(eps), 1, K, 0, 0, -1, 0, 0, 0, desc.data_ptr()))
+        return len(self.segs) - 1
+
+    def hgrn_recurr_quant(self, i_in, f_in, g_in, lb_in, h_cur, h_next, g_norm_w, o_norm_w,
+                          qa_out, meta_out, params, eps, dep=-1):
+        """OP_HGRN_RECURR_QUANT: fused HGRN_STEP (lazy commit) + HGRN_GNORM (rms(g)*g_norm * silu(h_next)) + BIT_QUANT(o_proj)."""
+        K = int(i_in.numel())
+        for t in (i_in, f_in, g_in, h_cur, h_next, g_norm_w, o_norm_w):
+            assert t.dtype == torch.float32 and t.is_contiguous() and t.numel() >= K
+        if lb_in is not None:
+            assert lb_in.dtype == torch.float32 and lb_in.is_contiguous() and lb_in.numel() >= K
+        assert qa_out.dtype == torch.int8 and qa_out.is_contiguous() and qa_out.numel() >= K and qa_out.data_ptr() % 16 == 0
+        assert meta_out.is_contiguous() and meta_out.numel() * meta_out.element_size() >= 8 and meta_out.data_ptr() % 4 == 0
+        assert params.dtype == torch.int32 and params.is_contiguous() and params.numel() >= 2
+        self._guard_replay()
+        ptrs = [
+            i_in.data_ptr(), f_in.data_ptr(), g_in.data_ptr(), 0 if lb_in is None else lb_in.data_ptr(),
+            h_cur.data_ptr(), h_next.data_ptr(), g_norm_w.data_ptr(), o_norm_w.data_ptr(),
+            qa_out.data_ptr(), meta_out.data_ptr(), params.data_ptr(),
+        ]
+        desc = torch.frombuffer(bytearray(struct.pack('<11Q', *ptrs)), dtype=torch.uint8).cuda()
+        self.keep += [i_in, f_in, g_in, h_cur, h_next, g_norm_w, o_norm_w, qa_out, meta_out, params, desc]
+        if lb_in is not None:
+            self.keep.append(lb_in)
+        self.segs.append(Seg(OP_HGRN_RECURR_QUANT, 1, dep, 1, None, None, None, None, None,
+                             float(eps), 1, K, 0, 0, -1, 0, 0, 0, desc.data_ptr()))
+        return len(self.segs) - 1
+
+    def hgrn_swiglu_quant(self, gate_up, down_norm_w, qa_out, meta_out, eps, dep=-1):
+        """OP_HGRN_SWIGLU_QUANT: fused sw = silu(gate_up[:K])*gate_up[K:] + rms(sw)*down_norm_w -> int8 qa + meta."""
+        K = int(down_norm_w.numel())
+        assert gate_up.dtype == down_norm_w.dtype == torch.float32 and gate_up.is_contiguous() and down_norm_w.is_contiguous()
+        assert gate_up.numel() >= 2 * K
+        assert qa_out.dtype == torch.int8 and qa_out.is_contiguous() and qa_out.numel() >= K and qa_out.data_ptr() % 16 == 0
+        assert meta_out.is_contiguous() and meta_out.numel() * meta_out.element_size() >= 8 and meta_out.data_ptr() % 4 == 0
+        self.keep += [gate_up, down_norm_w, qa_out, meta_out]
+        self.segs.append(Seg(OP_HGRN_SWIGLU_QUANT, 1, dep, 1, None, down_norm_w.data_ptr(), gate_up.data_ptr(), None,
+                             qa_out.data_ptr(), float(eps), 1, K, 0, 0, -1, 0, 0, 0, meta_out.data_ptr()))
+        return len(self.segs) - 1
+
+    def hgrn_step(self, i_in, f_in, lb_in, h_cur, h_next, params, dep=-1):
+        """OP_HGRN_STEP: recurrent HGRN update with lazy commit (commit = params[1]); lb_in None for layer 0"""
+        K = int(i_in.numel())
+        assert i_in.dtype == f_in.dtype == h_cur.dtype == h_next.dtype == torch.float32
+        assert i_in.is_contiguous() and f_in.is_contiguous() and h_cur.is_contiguous() and h_next.is_contiguous()
+        assert f_in.numel() == K and h_cur.numel() >= K and h_next.numel() >= K
+        if lb_in is not None:
+            assert lb_in.dtype == torch.float32 and lb_in.is_contiguous() and lb_in.numel() >= K
+        assert params.dtype == torch.int32 and params.is_contiguous() and params.numel() >= 2
+        self._guard_replay()
+        self.keep += [i_in, f_in, h_cur, h_next, params] + ([] if lb_in is None else [lb_in])
+        self.segs.append(Seg(OP_HGRN_STEP, 1, dep, 1, h_cur.data_ptr(), f_in.data_ptr(), i_in.data_ptr(),
+                             params.data_ptr(), h_next.data_ptr(), 0.0, 1, K, 1, 0, -1, 0, 0, 0,
+                             None if lb_in is None else lb_in.data_ptr()))
+        return len(self.segs) - 1
+
+    def hgrn_gnorm(self, g_in, o_hgrn, g_norm_w, out, eps, dep=-1):
+        """OP_HGRN_GNORM: out = (rms_norm(g_in, eps) * g_norm_w) * silu(o_hgrn)"""
+        K = int(g_in.numel())
+        assert g_in.dtype == o_hgrn.dtype == g_norm_w.dtype == out.dtype == torch.float32
+        assert g_in.is_contiguous() and o_hgrn.is_contiguous() and g_norm_w.is_contiguous() and out.is_contiguous()
+        assert o_hgrn.numel() >= K and g_norm_w.numel() == K and out.numel() >= K
+        self.keep += [g_in, o_hgrn, g_norm_w, out]
+        self.segs.append(Seg(OP_HGRN_GNORM, 1, dep, 1, o_hgrn.data_ptr(), g_norm_w.data_ptr(), g_in.data_ptr(),
+                             None, out.data_ptr(), float(eps), 1, K, 1, 0, -1, 0, 0))
+        return len(self.segs) - 1
+
+    def hgrn_swiglu(self, gate_up, out, dep=-1):
+        """OP_HGRN_SWIGLU: out[j] = silu(gate_up[j]) * gate_up[K + j]"""
+        K = int(out.numel())
+        assert gate_up.dtype == out.dtype == torch.float32 and gate_up.is_contiguous() and out.is_contiguous()
+        assert gate_up.numel() >= 2 * K
+        self.keep += [gate_up, out]
+        self.segs.append(Seg(OP_HGRN_SWIGLU, 1, dep, 1, None, None, gate_up.data_ptr(), None,
+                             out.data_ptr(), 0.0, 1, K, 1, 0, -1, 0, 0))
+        return len(self.segs) - 1
+
+    def hgrn_argmax(self, logits, out2, dep=-1):
+        """OP_HGRN_ARGMAX: single-WG argmax over fp32 logits [N] -> int32[2] {float_bits(max_val), argmax_idx}."""
+        N = int(logits.numel())
+        assert N > 0 and logits.dtype == torch.float32 and logits.is_contiguous()
+        assert out2.is_contiguous() and out2.numel() * out2.element_size() >= 8 and out2.data_ptr() % 4 == 0
+        self.keep += [logits, out2]
+        self.segs.append(Seg(OP_HGRN_ARGMAX, 1, dep, 1, None, None, logits.data_ptr(), None,
+                             out2.data_ptr(), 0.0, N, 1, 0, 0, -1, 0, 0))
+        return len(self.segs) - 1
+
     def inventory(self):
         """{(op, format): segment count} of the formatted segments"""
         inv = {}
@@ -1829,6 +2092,15 @@ class Engine:
         if da and self.module in ATTN_SPLIT_MODULES:
             raise ValueError(f'k3: module {self.module} runs attention only as the split pair (segments {da[:8]} are '
                              f'OP_ATTN_DEC / OP_ATTN_SEL: no device code there; Engine.attn_dec / attn_sel emit the pair)')
+        if self.module in HGRN_BIT_MODULES:
+            if self.T != 1 or self.teams is not None:
+                raise ValueError(f'k3: module {self.module} runs T = 1 k3_run tapes only (got T {self.T}, teams {self.teams})')
+            for i, sg in enumerate(self.segs):
+                if sg.op not in HGRN_BIT_OPS:
+                    raise ValueError(f'k3: module {self.module} has no op {sg.op} (segment {i}): it runs only {sorted(HGRN_BIT_OPS)}')
+        hb = [i for i, sg in enumerate(self.segs) if sg.op in HGRN_BIT_OP_NAMES]
+        if hb and (self.module not in HGRN_BIT_MODULES or self.teams is not None):
+            raise ValueError(f'k3: module {self.module} has no HGRN-Bit ops (segments {hb[:8]}; k3_run in {HGRN_BIT_MODULES} only)')
         bad, pend = self.unsupported(), self.pending()
         self.refuse = (f'k3: module {self.module} does not implement {sorted(bad)}' if bad else
                        f'k3: module {self.module} has no device code yet for {sorted(pend)}' if pend else None)
@@ -1863,6 +2135,19 @@ class Engine:
 
     def run(self, check=True, trace=None):
         if self.refuse: raise RuntimeError(self.refuse + ' (refusing to launch)')
+        if trace is not None:
+            need_bytes = self.grid * len(self.segs) * 8 * 8
+            if (not isinstance(trace, torch.Tensor) or not trace.is_cuda or not trace.is_contiguous()
+                    or trace.device != self.sync.device):
+                raise ValueError(f'k3: trace buffer must be a contiguous CUDA tensor on {self.sync.device}')
+            if trace.data_ptr() % 8 != 0:
+                raise ValueError(f'k3: trace buffer must be 8-byte aligned (ptr={trace.data_ptr():#x})')
+            got_bytes = trace.numel() * trace.element_size()
+            if got_bytes < need_bytes:
+                raise ValueError(
+                    f'k3: trace buffer too small ({got_bytes} B < {need_bytes} B = '
+                    f'grid {self.grid} x nseg {len(self.segs)} x 8 uint64)'
+                )
         check_resident(self.module, self.grid, 'k3_run2' if self.teams is not None else 'k3_run')
         gk = (self.guard_commit, tuple((k, c) for k, (_, c) in self.guard_caps.items()))   # the guard's bounds now
         if self.teams is not None or len(self.guard_caps) > 1 or self.guard_launch:

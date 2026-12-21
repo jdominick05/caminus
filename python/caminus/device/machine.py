@@ -10,8 +10,11 @@ Kill line (MiB of sysfs mem_info_vram_used): floor(floor(total_MiB * 97 / 100) /
 Display-driving: a connected connector (cardN-*/status == 'connected') or boot_vga == 1; such a card keeps the prompt cache's
 512 MiB reserve below its line (capacity.DISPLAY_RESERVE_MIB), the others the usual margin. Nothing here needs torch."""
 import glob
+import json
 import os
 import re
+import subprocess
+import sys
 
 GFX_TARGET = 110000         # gfx1100
 DISPLAY_RESERVE_MIB = 512   # kept free below the line of a card that drives a display (the desktop's own VRAM grows)
@@ -53,9 +56,102 @@ def _kfd_targets(root):
     return out
 
 
+_WIN32_CARDS_CACHE = None
+
+
+def _win32_display_names():
+    """Set of GPU names (lowercase) currently driving a Windows display mode."""
+    try:
+        out = subprocess.check_output(
+            ['powershell', '-NoProfile', '-Command',
+             'Get-CimInstance Win32_VideoController | Where-Object { $_.VideoModeDescription } | Select-Object -ExpandProperty Name'],
+            text=True, stderr=subprocess.DEVNULL, timeout=10,
+        )
+        return {line.strip().lower() for line in out.splitlines() if line.strip()}
+    except (OSError, subprocess.SubprocessError):
+        return set()
+
+
+def _win32_label(name):
+    n = (name or '').upper()
+    if '7900 XTX' in n:
+        return 'XTX'
+    if '7900 XT' in n:
+        return 'XT'
+    if '7900 GRE' in n:
+        return 'GRE'
+    if 'W7900D' in n:
+        return 'W7900D'
+    if 'W7900' in n:
+        return 'W7900'
+    if 'W7800' in n:
+        return 'W7800'
+    return (name or 'gpu').replace(' ', '-')
+
+
+def _win32_gfx_code(gcn):
+    m = re.match(r'gfx(\d+)(\d)(\d|[a-f])$', (gcn or '').lower())
+    if not m:
+        return None
+    return int(m.group(1)) * 10000 + int(m.group(2)) * 100 + int(m.group(3), 16)
+
+
+def _win32_cards():
+    """Enumerate AMD GPUs on Windows via an isolated child process so the parent's HIP runtime stays uninitialized."""
+    global _WIN32_CARDS_CACHE
+    if _WIN32_CARDS_CACHE is not None:
+        return [dict(c) for c in _WIN32_CARDS_CACHE]
+    probe = (
+        'import json, torch\n'
+        'out = []\n'
+        'if getattr(torch.version, "hip", None) and torch.cuda.is_available():\n'
+        '    for i in range(torch.cuda.device_count()):\n'
+        '        p = torch.cuda.get_device_properties(i)\n'
+        '        free, tot = torch.cuda.mem_get_info(i)\n'
+        '        dom = int(getattr(p, "pci_domain_id", 0))\n'
+        '        bus = int(getattr(p, "pci_bus_id", 0))\n'
+        '        dev = int(getattr(p, "pci_device_id", 0))\n'
+        '        out.append({"hip": i, "name": p.name, "pci": f"{dom:04x}:{bus:02x}:{dev:02x}.0",\n'
+        '                    "total_mib": int(p.total_memory) >> 20, "used_mib": (tot - free) / (1 << 20),\n'
+        '                    "gcn": getattr(p, "gcnArchName", ""), "wgp": int(p.multi_processor_count)})\n'
+        'print(json.dumps(out))\n'
+    )
+    env = dict(os.environ)
+    env.pop('HIP_VISIBLE_DEVICES', None)
+    raw = subprocess.check_output([sys.executable, '-c', probe], env=env, text=True, stderr=subprocess.DEVNULL, timeout=30)
+    devs = json.loads(raw.strip().splitlines()[-1])
+    disp = _win32_display_names()
+    out = []
+    for d in devs:
+        total_mib = int(d['total_mib'])
+        gfx = _win32_gfx_code(d.get('gcn', ''))
+        watched = gfx == GFX_TARGET
+        display = (d.get('name', '').strip().lower() in disp)
+        label = _win32_label(d.get('name', ''))
+        out.append(dict(
+            card=f'card{d["hip"]}',
+            dev=f'win32:hip:{d["hip"]}',
+            pci=d['pci'],
+            label=label,
+            total_mib=total_mib,
+            gfx=gfx,
+            watched=watched,
+            minor=d['hip'],
+            line_mib=line_mib(total_mib) if watched else None,
+            display=display,
+            reserve_mib=(DISPLAY_RESERVE_MIB if display else 0) if watched else None,
+            hip=int(d['hip']),
+            win_used_mib=float(d['used_mib']),
+        ))
+    _WIN32_CARDS_CACHE = out
+    return [dict(c) for c in out]
+
+
 def cards(root='/'):
     """every amdgpu DRM card under root: dicts (card, dev, pci, label, total_mib, gfx, watched, minor, line_mib, display, reserve_mib)
     in DRM order. line_mib / reserve_mib are None for a card the guard does not watch"""
+    if sys.platform == 'win32' and root == '/':
+        return _win32_cards()
     tgt = _kfd_targets(root)
     out = []
     drm = os.path.join(root, 'sys', 'class', 'drm')

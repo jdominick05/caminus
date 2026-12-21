@@ -30,6 +30,7 @@ import glob
 import math
 import os
 import re
+import sys
 import time
 
 from . import machine
@@ -219,6 +220,13 @@ def _status(c):
 
 def gpus(root='/'):
     """every GPU of the host (see the module docstring), the AMD cards in DRM order, then the other vendors' cards"""
+    if sys.platform == 'win32' and root == '/':
+        out = []
+        for c in machine.cards(root):
+            st, why = _status(c)
+            out.append(dict(c, vendor='AMD', status=st, why=why, integrated=c['total_mib'] < INTEGRATED_MIB,
+                            hip=c.get('hip'), link=None, link_ok=True))
+        return out
     hip = hip_order(root)
     out = []
     for c in machine.cards(root):
@@ -314,6 +322,8 @@ def gpu_users(root='/'):
     (port None)"""
     from .. import models
     kfd = os.path.join(root, 'sys', 'class', 'kfd', 'kfd')
+    if sys.platform == 'win32' and not os.path.isdir(kfd):
+        return {}
     minor_of = {}
     for p in glob.glob(os.path.join(kfd, 'topology', 'nodes', '*', 'gpu_id')):
         gid = _int(_read(p))
@@ -347,6 +357,8 @@ def gpu_users(root='/'):
 
 def used_mib(g):
     """the VRAM in use on card g now (sysfs mem_info_vram_used, MiB), None when it cannot be read"""
+    if g.get('win_used_mib') is not None:
+        return float(g['win_used_mib'])
     used = _int(_read(os.path.join(g['dev'], 'mem_info_vram_used'))) if g.get('dev') else None
     return None if used is None or used < 0 else used / 2 ** 20
 
