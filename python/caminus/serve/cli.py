@@ -52,7 +52,8 @@ DEFAULTS = dict(model=DEFAULT_GGUF, drafter=DEFAULT_DRAFTER, no_drafter=False, d
                 log_dir='', no_stats=False, no_side_route=False, no_loop_guard=False,
                 hw_root='' if sys.platform == 'win32' else '/', idle_park_s=28800.0, max_queue=16,
                 model_alias='', ping=10.0, incremental_tool_args=False, drain_s=60.0, park_s=90.0,
-                flight_dir=_config.flight_dir(), flight_cap_gb=10.0, cards=None, long_context=False)
+                flight_dir=_config.flight_dir(), flight_cap_gb=10.0, cards=None, long_context=False,
+                dflash_block_size=None)
 
 
 def load_config(path):
@@ -124,7 +125,10 @@ def parser():
     ap.add_argument('--cards', type=int, choices=(1, 2), help='the cards the model runs on (default: its own count; 2: the '
                     'dense own-code models swift-1.5 / thinkingcap and qwen3-30b-a3b on two cards, tensor parallel; one card stays '
                     'qwen3-30b-a3b\'s default)')
-    ap.add_argument('--drafter', help='the Coder\'s DFlash GGUF (default: caminus.config dflash)')
+    ap.add_argument('--drafter', '--dflash', dest='drafter', help='the DFlash2 drafter GGUF or HF assistant directory '
+                    '(default: caminus.config dflash; passing --dflash enables --draft dflash automatically on supported models)')
+    ap.add_argument('--dflash-block-size', type=int, choices=(8, 16), default=None,
+                    help='DFlash-2 draft block size for Muse-Glimmer (default: 8 for stochastic sampling; toggle 16)')
     ap.add_argument('--no-drafter', action='store_true', default=None, help='no DFlash drafter (plain decode)')
     ap.add_argument('--draft', choices=('off', 'mtp', 'dflash'), default=None, help='speculative decoding: off (plain '
                     'decode), dflash (the DFlash2 drafter: the Coder\'s sidecar, needs --drafter; swift-1.5 / thinkingcap / the '
@@ -218,7 +222,7 @@ def eos_ids_of(tok):
     (tok.eos_id, tok.special['<|endoftext|>']) (the Coder and Qwen3.6 / AREX-2: 248046, 248044; Qwen3-Coder-Next: 151645, 151643)."""
     multi = getattr(tok, 'eos_ids', None)
     if multi:
-        return tuple(dict.fromkeys(int(i) for i in multi if i is not None and i >= 0))
+        return tuple(dict.fromkeys(int(i) for i in multi if i is not None and int(i) >= 0))
     return tuple(dict.fromkeys(i for i in (tok.eos_id, tok.special.get('<|endoftext|>')) if i is not None and i >= 0))
 
 
@@ -251,7 +255,7 @@ def build_engine(opt, stats, log=print):
     except NumericalFailure as e:
         log(f'caminus serve: the startup self-check failed: {e}')
         raise SystemExit(EXIT_BROKEN)
-    disk = not opt['no_disk_cache']
+    disk = not opt['no_disk_cache'] and sys.platform != 'win32'
     pc = PC.PromptCache(m, pf, dr, cache_dir=opt['cache_dir'] if disk else None, disk=disk,
                         cap_gb=float(opt['cache_cap_gb']) if opt.get('cache_cap_gb') else PC.DEFAULT_CAP_GB,
                         keep_per_root=(PC.DEFAULT_KEEP_PER_ROOT if opt.get('cache_keep_per_root') is None
@@ -270,9 +274,9 @@ def build_engine(opt, stats, log=print):
 def recipe(opt, log=print):
     """Resolve model/card/drafter options identically for serving and a CPU fit query."""
     model_path = opt['model']
-    has_model = bool(model_path) and (os.path.isfile(model_path) or os.path.isdir(model_path))
+    has_model = bool(model_path) and (os.path.isfile(model_path) or _arch._is_hf_dir(model_path))
     if not has_model:
-        raise ValueError(f'the model GGUF {opt["model"]} does not exist: run `caminus download` (or caminus pull NAME), '
+        raise ValueError(f'the model {opt["model"]} does not exist: run `caminus download` (or caminus pull NAME), '
                          f'set CAMINUS_CODER (or coder in {_config.config_path()}), or pass --model')
     A = _arch.of(opt['model'])
     why = _arch.paused(A)
@@ -291,6 +295,8 @@ def recipe(opt, log=print):
     opt['arch'] = A.name
     draft = 'off' if opt.get('no_drafter') else opt.get('draft')
     defaulted = draft is None
+    if draft is None and A.name == 'muse_glimmer' and opt.get('drafter') and opt['drafter'] != DEFAULT_DRAFTER:
+        draft, defaulted = 'dflash', False
     if draft is None:
         draft = A.default_draft(opt)
         if draft != 'off':
@@ -301,15 +307,21 @@ def recipe(opt, log=print):
     own_dflash = draft == 'dflash' and A.drafter != 'dflash' and 'dflash' in getattr(A, 'drafters', ())
     if own_dflash:
         if opt['drafter'] == DEFAULT_DRAFTER:
-            from .. import models as _models
-            opt['drafter'] = os.path.join(_config.model_dir(), _models.local_rel(_models.BY_KEY['dflash2-27b']))
-        if not os.path.isfile(opt['drafter']) and defaulted:
+            if A.name == 'muse_glimmer':
+                cand = opt['model'].rstrip('/\\') + '-assistant'
+                if _arch._is_hf_dir(cand):
+                    opt['drafter'] = cand
+            else:
+                from .. import models as _models
+                opt['drafter'] = os.path.join(_config.model_dir(), _models.local_rel(_models.BY_KEY['dflash2-27b']))
+        has_drafter = bool(opt['drafter']) and (os.path.isfile(opt['drafter']) or _arch._is_hf_dir(opt['drafter']))
+        if not has_drafter and defaulted:
             # (the default drafter's file is optional: without it the default is plain decoding, not a refusal)
             log(f'caminus serve: --draft off (the default drafter file {opt["drafter"]} is not here: caminus pull fetches it)',
                 flush=True)
             draft, own_dflash = 'off', False
-        elif not os.path.isfile(opt['drafter']):
-            raise ValueError(f'the DFlash2 GGUF {opt["drafter"]} does not exist (pass --drafter)')
+        elif not has_drafter:
+            raise ValueError(f'the DFlash2 drafter {opt["drafter"]} does not exist (pass --drafter / --dflash)')
     elif draft == 'dflash' and A.drafter != 'dflash':
         raise ValueError(f'--draft dflash: no DFlash drafter for {A.name} (its drafter: {A.drafter or "none"})')
     if draft == 'mtp' and A.drafter != 'mtp':
@@ -455,6 +467,8 @@ def main(argv=None):
         return 2
     # the cards, chosen before the GPU runtime starts (D-292; caminus.device.host): by PCI address, the bigger card first for a
     # two-card model; HIP_VISIBLE_DEVICES, when given, limits the choice and is rewritten into the engine's order
+    if sys.platform == 'win32':
+        opt['hw_root'] = ''
     from ..device import host as _host
     keep_default_draft(A, opt, lambda fits: _host.place(A.cards, fits=fits, split_of=A.split))
     try:
@@ -490,7 +504,7 @@ def main(argv=None):
         # then the built-in ones (a request's own fields still win)
         from .sampler import model_defaults
         sampling, sampling_nothink, max_output = model_defaults(
-            None if os.path.isdir(opt['model']) else opt['model'],
+            opt['model'],
             getattr(tok.vocab, 'meta', None),
         )
         for label, sp in (('', sampling), (' without thinking', sampling_nothink)):
@@ -510,7 +524,8 @@ def main(argv=None):
                        proc_name=None if sys.platform == 'win32' else 'caminus',
                        loading=True, model_alias=opt['model_alias'], flight=flight, loop_guard=not opt['no_loop_guard'],
                        kv_cache={'type': opt.get('kv') or 'f16', 'format': None},   # (the built engine's below: kv_cache_of)
-                       sampling=sampling, sampling_nothink=sampling_nothink, max_output=max_output)
+                       sampling=sampling, sampling_nothink=sampling_nothink, max_output=max_output,
+                       parser_format=A.parser_format)
         srv.start(background=True)
         print(f'caminus serve: http://{opt["host"]}:{srv.port} (loading)  pid={os.getpid()}', flush=True)
         from ..device import kernels

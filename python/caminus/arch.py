@@ -270,6 +270,9 @@ class Arch:
     drafter = None
     engine = None            # 'module:Class' under caminus
     tokenizer = 'hf'         # caminus.serve.tokenizer.QwenTokenizer's BPE engine: 'hf' (the tokenizers library) or 'own'
+    parser_format = 'qwen'   # caminus.serve.toolparse.make_output_parser format ('qwen' | 'muse_glimmer')
+    sampling_defaults = None # optional dict of default sampling parameters for non-GGUF / HF directories
+    reasoning_efforts = ()   # optional tuple of supported reasoning_effort levels for template profiles
 
     # the KV cache formats opt['kv'] (caminus serve --kv) selects for this entry (kv_check); only the qwen3moe entries
     # (Q3MoE, Q3MoETP) build 'q8'. 'f16' is the switch's default and selects nothing on an entry without the choice: the
@@ -1467,9 +1470,15 @@ class MuseGlimmer(Arch):
     """Muse-Glimmer-1.5-30B-INT4 text language model (Shards 1-3, fractional_q4 g=256 W4A8 + 39 SWA BF16 rings +
     13 Global NoPE fractional_q4 g=32 KV layers, with DFlash-2 residual taps on layers [1, 13, 25, 37, 49])."""
     kind, cards, T, drafter, engine = 'one-card', 1, 1, None, 'engine.muse_glimmer:MuseGlimmerEngine'
+    drafters = ('dflash',)
     kv_formats = ('f16',)
     kv_fixed = 'fq4_g32_swa_bf16'
+    parser_format = 'muse_glimmer'
+    reasoning_efforts = ('low', 'medium', 'high', 'xhigh')
+    sampling_defaults = dict(temperature=1.0, top_p=0.95, top_k=64, min_p=0.0, presence_penalty=0.0, repeat_penalty=1.0)
     PREFILL_CHUNK = 16
+    DFLASH_T = 8
+    DFLASH_MIN_CTX = 4096
 
     def load_tokenizer(self, path):
         from .serve.tokenizer import HFTokenizer
@@ -1478,10 +1487,28 @@ class MuseGlimmer(Arch):
     def set_ids(self, alias, tok):
         from .serve.template import set_model_alias
         tpl = tok.vocab.chat_template or ''
-        set_model_alias(alias, thinking='<think>' in tpl, effort='reasoning_effort' in tpl)
+        efforts = self.reasoning_efforts if 'reasoning_effort' in tpl else None
+        set_model_alias(alias, thinking=True, effort=bool(efforts), effort_levels=efforts, default_effort='xhigh')
 
     def rope_refusal(self, path):
         return None
+
+    def min_ctx(self, opt):
+        if (opt.get('draft') or 'off') == 'dflash':
+            return opt.get('draft_floor') or self.DFLASH_MIN_CTX
+        return MIN_CTX
+
+    def _dflash(self, opt):
+        if (opt.get('draft') or 'off') != 'dflash':
+            return None
+        dpath = opt.get('drafter')
+        return dpath if _is_hf_dir(dpath) else None
+
+    @staticmethod
+    def _dfl_win_mib(path):
+        from . import ref_muse_glimmer_dflash as ref_df
+        c = ref_df.parse_mg_dflash_config(path)
+        return c['num_hidden_layers'] * (c['sliding_window'] + c['block_size']) * 2 * c['num_key_value_heads'] * c['head_dim'] * 2 / 2 ** 20
 
     def auto_need(self, opt, slots, cards=None):
         self.kv_check(opt)
@@ -1490,15 +1517,38 @@ class MuseGlimmer(Arch):
         hp = meta(path)['hp']
         n_ctx = int(hp.get('max_position_embeddings') or hp.get('context_length') or 131072)
         slot = (E.swa_ring_mib(path) + E.kv_pos_mib(path)) * 1.05 + 1.0
-        need = lambda c: [E.projection_mib(path, c, spec_T=self.PREFILL_CHUNK) + (slots + 2) * slot]
+        dpath = self._dflash(opt)
+        extra = 0.0
+        spec_T = int(opt.get('dflash_block_size') or self.DFLASH_T) if dpath is not None else self.PREFILL_CHUNK
+        if dpath is not None:
+            from .engine.muse_glimmer_dflash import MuseGlimmerDFlash
+            extra = MuseGlimmerDFlash.need_mib(dpath, vocab=hp.get('vocab_size'), T=spec_T)
+            slot += self._dfl_win_mib(dpath)
+        need = lambda c: [E.projection_mib(path, c, spec_T=self.PREFILL_CHUNK) + extra + (slots + 2) * slot]
         return n_ctx, [0], slot, need
 
     def build(self, opt, log=print, T=None):
         self.kv_check(opt)
         from .engine.muse_glimmer import MuseGlimmerEngine as E
         from .prefill.muse_glimmer import MuseGlimmerPrefill
-        m = E(opt['model'], device=0, max_ctx=int(opt['max_ctx']), spec_T=self.PREFILL_CHUNK)
-        return m, MuseGlimmerPrefill(m, chunk=self.PREFILL_CHUNK), None, None
+        dpath = self._dflash(opt)
+        extra = 0.0
+        spec_T = None
+        if dpath is not None:
+            spec_T = int(T or opt.get('dflash_block_size') or self.DFLASH_T)
+            if not 2 <= spec_T <= self.PREFILL_CHUNK:
+                raise ValueError(f'MuseGlimmer: DFlash block size T={spec_T} outside 2..{self.PREFILL_CHUNK}')
+            from .engine.muse_glimmer_dflash import MuseGlimmerDFlash
+            from .decode.dflash_mg import MuseGlimmerDFlashDrafter
+            extra = MuseGlimmerDFlash.need_mib(dpath, T=spec_T)
+        m = E(opt['model'], device=0, max_ctx=int(opt['max_ctx']), spec_T=self.PREFILL_CHUNK, vram_extra_mib=extra)
+        df = dr = None
+        if dpath is not None:
+            df = MuseGlimmerDFlash(dpath, m, T=spec_T)
+            dr = MuseGlimmerDFlashDrafter(df)
+            log(f'caminus serve: Muse-Glimmer DFlash-2 drafter {os.path.basename(os.path.normpath(dpath))} '
+                f'(target layers {list(df.layers_tgt)}, verify T {spec_T}): +{df.mib:.0f} MiB', flush=True)
+        return m, MuseGlimmerPrefill(m, chunk=self.PREFILL_CHUNK), df, dr
 
     def physics(self, d=0):
         from .device import capacity

@@ -158,7 +158,17 @@ def _openai_tools(tools):
     for i, t in enumerate(tools):
         if not isinstance(t, dict):
             raise RequestError(f'tools[{i}] must be an object')
-        if t.get('type', 'function') != 'function':
+        ttype = t.get('type', 'function')
+        if ttype == 'namespace':
+            ns_name = t.get('name')
+            if not isinstance(ns_name, str) or not ns_name:
+                raise RequestError(f'tools[{i}]: missing namespace name')
+            members = t.get('tools')
+            if members is not None and not isinstance(members, list):
+                raise RequestError(f'tools[{i}].tools must be a list')
+            out.append(t)
+            continue
+        if ttype != 'function':
             raise RequestError(f'tools[{i}]: unsupported tool type {t.get("type")!r}')
         fn = t.get('function') if 'function' in t else t
         if not isinstance(fn, dict) or not isinstance(fn.get('name'), str) or not fn['name']:
@@ -194,8 +204,15 @@ def openai_chat_to_template(req):
             raise RequestError(f'messages[{i}] must be an object')
         role = m.get('role')
         where = f'messages[{i}].content'
-        if role in ('system', 'developer', 'user', 'tool'):
+        if role in ('system', 'developer', 'user'):
             out.append({'role': role, 'content': text_of(m.get('content'), where)})
+        elif role == 'tool':
+            tm = {'role': 'tool', 'content': text_of(m.get('content'), where)}
+            if isinstance(m.get('tool_call_id'), str) and m['tool_call_id']:
+                tm['tool_call_id'] = m['tool_call_id']
+            if isinstance(m.get('name'), str) and m['name']:
+                tm['name'] = m['name']
+            out.append(tm)
         elif role == 'assistant':
             reasoning = m.get('reasoning_content')
             if reasoning is None and isinstance(m.get('reasoning'), str):
@@ -298,7 +315,10 @@ def anthropic_to_template(req):
                 calls.append({'id': b.get('id') or '', 'type': 'function',
                               'function': {'name': name, 'arguments': parse_tool_arguments(b.get('input'), name)}})
             elif kind == 'tool_result' and role == 'user':
-                out.append({'role': 'tool', 'content': text_of(b.get('content'), where + '.content')})
+                tm = {'role': 'tool', 'content': text_of(b.get('content'), where + '.content')}
+                if isinstance(b.get('tool_use_id'), str) and b['tool_use_id']:
+                    tm['tool_call_id'] = b['tool_use_id']
+                out.append(tm)
             else:
                 raise RequestError(f'{where}: unsupported block {kind!r} in a {role} message')
         if role == 'user':

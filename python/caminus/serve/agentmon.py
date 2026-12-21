@@ -20,10 +20,12 @@ SHELL_LANGS = frozenset(('bash', 'sh', 'shell', 'console', 'zsh', 'fish', 'power
                          'shell-session', 'terminal'))
 FENCE = '```'
 TOOL_OPEN, TOOL_CLOSE = '<tool_call>', '</tool_call>'
+ATEM_OPEN, ATEM_CLOSE = '<atem:function_calls>', '</atem:function_calls>'
 FN_OPEN = '<function='
+ATEM_FN_OPEN = '<atem:invoke name="'
 THINK_END = '</think>'
 THINK_OPEN = '<think>'
-_MARKERS = (TOOL_OPEN, TOOL_CLOSE, FN_OPEN, FENCE)
+_MARKERS = (TOOL_OPEN, TOOL_CLOSE, FN_OPEN, ATEM_OPEN, ATEM_CLOSE, ATEM_FN_OPEN, FENCE)
 _MARKER_RE = re.compile('|'.join(re.escape(m) for m in _MARKERS))
 _MARKER_PREFIXES = frozenset(m[:n] for m in _MARKERS for n in range(1, len(m)))
 
@@ -77,6 +79,9 @@ class ContentClass:
         """Finish a bounded function name or fence language between markers."""
         if self.fn_pending is not None:
             j = text.find('>')
+            q = text.find('"')
+            if q >= 0 and (j < 0 or q < j):
+                j = q
             part = text if j < 0 else text[:j]
             self.fn_long |= len(self.fn_pending) + len(part) > self.MAX_FN
             self.fn_pending = (self.fn_pending + part[:self.MAX_FN])[:self.MAX_FN]
@@ -93,13 +98,13 @@ class ContentClass:
                 self.lang_pending = None
 
     def _marker(self, marker):
-        if marker == TOOL_OPEN:
+        if marker in (TOOL_OPEN, ATEM_OPEN):
             self.in_call, self.shell_call = True, False
             self.fn_pending = None
-        elif marker == TOOL_CLOSE:
+        elif marker in (TOOL_CLOSE, ATEM_CLOSE):
             self.in_call = self.shell_call = False
             self.fn_pending = None
-        elif marker == FN_OPEN:
+        elif marker in (FN_OPEN, ATEM_FN_OPEN):
             if self.in_call:
                 self.fn_pending, self.fn_long = '', False
         elif not self.in_call:      # a fence outside a tool call
@@ -141,8 +146,9 @@ def harness_of(user_agent):
 
 # ------------------------------------------------------------------------------------------------ tool calls
 _FAIL_NOTES = (('undeclared tool', 'undeclared'), ('without a call', 'malformed'), ('JSON without a name', 'malformed'),
-               ('unterminated <parameter=', 'malformed'), ('parameter name too long', 'malformed'),
-               ('text inside <function> dropped', 'malformed'))
+               ('unterminated <parameter=', 'malformed'), ('unterminated <atem:parameter', 'malformed'),
+               ('parameter name too long', 'malformed'), ('text inside <function> dropped', 'malformed'),
+               ('text inside <atem:', 'malformed'), ('malformed <atem:', 'malformed'))
 
 
 def tool_call_report(msg, notes):
@@ -260,7 +266,7 @@ class AnswerLoopGuard:
     def _line(self, line):
         before = self.content.cls
         after = self.content.feed(line + '\n')
-        if before != 'prose' or after != 'prose' or any(m in line for m in (TOOL_OPEN, TOOL_CLOSE, FENCE)):
+        if before != 'prose' or after != 'prose' or any(m in line for m in (TOOL_OPEN, TOOL_CLOSE, ATEM_OPEN, ATEM_CLOSE, FENCE)):
             self._reset_run()
             return
         line = line.strip()

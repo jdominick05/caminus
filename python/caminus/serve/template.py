@@ -124,21 +124,40 @@ def jinja2_version_ok(v=None):
     return bool(m) and tuple(int(x or 0) for x in m.groups()) >= JINJA2_MIN
 
 
+class GenerationExtension(jinja2.ext.Extension):
+    """Sandbox-safe no-op {% generation %} ... {% endgeneration %} block tag (transformers assistant-mask extension)."""
+    tags = {'generation'}
+
+    def parse(self, parser):
+        lineno = next(parser.stream).lineno
+        body = parser.parse_statements(['name:endgeneration'], drop_needle=True)
+        return jinja2.nodes.CallBlock(self.call_method('_render_generation'), [], [], body).set_lineno(lineno)
+
+    def _render_generation(self, caller):
+        return caller()
+
+
 class ChatTemplate:
-    def __init__(self, source):
+    def __init__(self, source, bos_token=None, eos_token=None):
         if not jinja2_version_ok():
             raise RuntimeError(f'Jinja2 {jinja2.__version__} has known sandbox escapes and the chat template comes from the model '
                                f'file: pip install "jinja2>={".".join(map(str, JINJA2_MIN))}"')
         env = ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True,
-                                            extensions=[jinja2.ext.loopcontrols])
+                                            extensions=[jinja2.ext.loopcontrols, GenerationExtension])
         env.filters['tojson'] = _tojson
         env.globals['raise_exception'] = _raise_exception
         env.globals['strftime_now'] = _strftime_now
         self.source = source
+        self.bos_token = bos_token
+        self.eos_token = eos_token
         self._t = env.from_string(source)
 
     def render(self, messages, tools=None, add_generation_prompt=True, **kwargs):
         """the same call transformers makes: render(messages=, tools=, documents=None, add_generation_prompt=, **kw)"""
+        if self.bos_token is not None:
+            kwargs.setdefault('bos_token', self.bos_token)
+        if self.eos_token is not None:
+            kwargs.setdefault('eos_token', self.eos_token)
         return self._t.render(messages=messages, tools=tools, documents=None,
                               add_generation_prompt=add_generation_prompt, **kwargs)
 
@@ -155,7 +174,7 @@ MODEL_PROFILES = {
 DEFAULT_MODEL = 'k3-coder'
 
 
-def set_model_alias(alias, thinking=True, effort=False):
+def set_model_alias(alias, thinking=True, effort=False, effort_levels=None, default_effort='medium'):
     """the model ids of a server whose model is not the Coder (caminus serve --model-alias, the one-card engines): alias
     (thinking on) and alias-nothink (off) replace the k3-coder profiles in place (the server lists MODEL_PROFILES, imported
     by name), and alias becomes the default for unknown ids. The k3-coder ids (and their reasoning_effort profiles: the
@@ -163,15 +182,27 @@ def set_model_alias(alias, thinking=True, effort=False):
     template has no think block (Qwen3-Coder-Next): both ids render and parse with thinking off (the reply is content; a
     thinking parse would take all of it as reasoning, since no '</think>' ever comes). effort=True: the template also has
     a reasoning_effort line (the dense Qwen3.8-27B line: Swift 1.5, ThinkingCap), so alias-low / alias-xhigh are listed too,
-    the same effort ids the Coder has; a template without the effort line (Qwen3-30B-A3B) gets none of them"""
+    the same effort ids the Coder has; a template without the effort line (Qwen3-30B-A3B) gets none of them.
+    effort_levels: explicit iterable of effort levels (e.g. Muse-Glimmer's ('low', 'medium', 'high', 'xhigh')) to expose as
+    alias-<level> profiles alongside alias (at default_effort) and alias-nothink."""
     global DEFAULT_MODEL
     if alias == 'k3-coder': return
     MODEL_PROFILES.clear()
-    MODEL_PROFILES.update({alias: {'enable_thinking': bool(thinking), 'reasoning_effort': 'medium'},
-                           f'{alias}-nothink': {'enable_thinking': False, 'reasoning_effort': 'medium'}})
-    if effort and thinking:
-        MODEL_PROFILES.update({f'{alias}-low': {'enable_thinking': True, 'reasoning_effort': 'low'},
-                               f'{alias}-xhigh': {'enable_thinking': True, 'reasoning_effort': 'xhigh'}})
+    if effort_levels and thinking:
+        levels = tuple(effort_levels)
+        nothink_effort = 'low' if 'low' in levels else default_effort
+        MODEL_PROFILES.update({
+            alias: {'enable_thinking': True, 'reasoning_effort': default_effort},
+            f'{alias}-nothink': {'enable_thinking': False, 'reasoning_effort': nothink_effort},
+        })
+        for lvl in levels:
+            MODEL_PROFILES[f'{alias}-{lvl}'] = {'enable_thinking': True, 'reasoning_effort': lvl}
+    else:
+        MODEL_PROFILES.update({alias: {'enable_thinking': bool(thinking), 'reasoning_effort': default_effort},
+                               f'{alias}-nothink': {'enable_thinking': False, 'reasoning_effort': default_effort}})
+        if effort and thinking:
+            MODEL_PROFILES.update({f'{alias}-low': {'enable_thinking': True, 'reasoning_effort': 'low'},
+                                   f'{alias}-xhigh': {'enable_thinking': True, 'reasoning_effort': 'xhigh'}})
     DEFAULT_MODEL = alias
 CLIENT_KWARGS = ('enable_thinking', 'reasoning_effort', 'preserve_thinking')
 
@@ -290,13 +321,26 @@ class PromptBuilder:
 
     @classmethod
     def from_tokenizer(cls, tokenizer, **kw):
-        return cls(ChatTemplate(tokenizer.vocab.chat_template), tokenizer, **kw)
+        tpl_src = tokenizer.vocab.chat_template
+        vtoks = getattr(tokenizer.vocab, 'tokens', None)
+        bos_tok = (vtoks[tokenizer.bos_id] if vtoks is not None else tokenizer.decode([tokenizer.bos_id])) if tokenizer.bos_id is not None else None
+        eos_tok = (vtoks[tokenizer.eos_id] if vtoks is not None else tokenizer.decode([tokenizer.eos_id])) if tokenizer.eos_id is not None else None
+        # Templates that neutralize '<|' themselves (e.g. Muse-Glimmer's esc() macro: replace('<|', '< |')) must see
+        # raw '<|' in caller content so their rendered output stays byte-equal to transformers' apply_chat_template.
+        if 'mark_literals' not in kw and "replace('<|', '< |')" in (tpl_src or ''):
+            kw['mark_literals'] = False
+        return cls(ChatTemplate(tpl_src, bos_token=bos_tok, eos_token=eos_tok), tokenizer, **kw)
 
     def render_marked(self, messages, tools=None, kwargs=None, add_generation_prompt=True):
         if self.mark_literals:
             messages, tools = self.marker.mark_messages(messages, tools)
-        return self.template.render(messages, tools=tools, add_generation_prompt=add_generation_prompt,
-                                    **(kwargs or {}))
+        kw = dict(kwargs or {})
+        vtoks = getattr(self.tok.vocab, 'tokens', None)
+        if self.template.bos_token is None and self.tok.bos_id is not None:
+            kw.setdefault('bos_token', vtoks[self.tok.bos_id] if vtoks is not None else self.tok.decode([self.tok.bos_id]))
+        if self.template.eos_token is None and self.tok.eos_id is not None:
+            kw.setdefault('eos_token', vtoks[self.tok.eos_id] if vtoks is not None else self.tok.decode([self.tok.eos_id]))
+        return self.template.render(messages, tools=tools, add_generation_prompt=add_generation_prompt, **kw)
 
     def build(self, messages, tools=None, model=None, client_kwargs=None, add_generation_prompt=True, marks=False):
         """marks: also give prompt.marks, the prompt cache's message boundaries (caminus.cache.prompt, docs/specs/
@@ -312,12 +356,13 @@ class PromptBuilder:
         marked = self.render_marked(messages, tools, kw, add_generation_prompt)
         cuts = self.mark_cuts(marked) if marks else {}
         ids, at = self.tok.encode_prompt_cuts(marked, list(cuts.values()))
-        bos = self.prepend_bos and self.tok.bos_id is not None   # (no BOS in the vocabulary: none, as llama.cpp tokenizes it)
+        already_bos = self.tok.bos_id is not None and bool(ids) and ids[0] == self.tok.bos_id
+        bos = self.prepend_bos and self.tok.bos_id is not None and not already_bos
         if bos:
             ids = [self.tok.bos_id] + ids
         mk = None
         if marks:
-            b = 1 if self.prepend_bos else 0
+            b = 0 if already_bos else (1 if self.prepend_bos else 0)
             if b == int(bos):
                 mk = dict(dict(root=None, user=None), **{k: None if n is None else n + b for k, n in zip(cuts, at)})
             else:
@@ -337,6 +382,12 @@ class PromptBuilder:
         if marked.startswith('<|im_start|>system'):
             e = marked.find('<|im_end|>\n')
             if e >= 0: out['root'] = e + len('<|im_end|>\n')
+        elif '<|start|>system<|message|>' in marked[:64]:
+            s = marked.find('<|start|>system<|message|>')
+            e = marked.find('<|eot|>', s)
+            if e >= 0: out['root'] = e + len('<|eot|>')
         u = marked.rfind('<|im_start|>user')
+        if u < 0:
+            u = marked.rfind('<|start|>user<|message|>')
         if u >= 0: out['user'] = u
         return out

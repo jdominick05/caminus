@@ -110,9 +110,10 @@ class EngineWorker:
     bundles. recent: the last RECENT requests' records (token log, parameters, the prompt-end state) a bundle is made from."""
     RECENT = 8
     def __init__(self, session, tokenizer, max_queue=16, tool_open_id=None, stats=None, think_end_id=None, idle_s='session',
-                 flight=None, auto_per_hour=12):
+                 flight=None, auto_per_hour=12, parser_format='qwen'):
         self.sess = session
         self.flight = flight
+        self.parser_format = parser_format or 'qwen'
         self.auto_per_hour = auto_per_hour
         self._auto_t = collections.deque()
         self.recent = collections.OrderedDict()
@@ -447,9 +448,9 @@ class EngineWorker:
                 if ld.finish()[0]:
                     reason = 'loop'
             if reason is None and job.tools and job.parse_tools:
-                from .toolparse import OutputParser, ToolSet
-                p = OutputParser(ToolSet(job.tools), thinking=job.thinking, parse_tools=True, parallel=job.parallel,
-                                 think_open=job.think_open)
+                from .toolparse import ToolSet, make_output_parser
+                p = make_output_parser(self.parser_format, ToolSet(job.tools), thinking=job.thinking,
+                                       parse_tools=True, parallel=job.parallel, think_open=job.think_open)
                 if job.prefix_text:
                     p.feed(job.prefix_text)
                 p.feed(text)

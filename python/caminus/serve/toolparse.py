@@ -223,15 +223,32 @@ def _tool_fields(tool):
     return (name if isinstance(name, str) else None), (params if isinstance(params, dict) else {})
 
 
+def _iter_tool_defs(tools):
+    """Yield (name, parameters schema) for OpenAI function tools, bare functions, Anthropic tools,
+    and Muse-Glimmer namespace tools ({"type": "namespace", "name": ns, "tools": [...]})."""
+    for tool in tools or ():
+        if not isinstance(tool, dict):
+            continue
+        if tool.get('type') == 'namespace':
+            ns = tool.get('name')
+            if not isinstance(ns, str) or not ns:
+                continue
+            for m in tool.get('tools') or ():
+                mname, mschema = _tool_fields(m)
+                if mname:
+                    yield f'{ns}.{mname}', mschema
+        else:
+            name, schema = _tool_fields(tool)
+            if name:
+                yield name, schema
+
+
 class ToolSet:
     """declared tools: name -> {parameter: frozenset of JSON types}, plus the alias table"""
 
     def __init__(self, tools=None):
         self.params = {}
-        for tool in tools or ():
-            name, schema = _tool_fields(tool)
-            if not name:
-                continue
+        for name, schema in _iter_tool_defs(tools):
             props = schema.get('properties') if isinstance(schema, dict) else None
             types = {}
             if isinstance(props, dict):
@@ -605,6 +622,10 @@ class OutputParser:
         return self.msg
 
     @property
+    def message(self):
+        return self.msg
+
+    @property
     def held(self):
         """characters fed but not decided yet"""
         return len(self.buf)
@@ -913,9 +934,33 @@ class OutputParser:
         self.buf = ''
 
 
-def parse_text(text, tools=None, thinking=True, parse_tools=True, parallel=True):
+def detect_parser_format(tokenizer):
+    """Auto-detect the output parser format ('muse_glimmer' or 'qwen') from a serving tokenizer."""
+    if tokenizer is None:
+        return 'qwen'
+    vocab = getattr(tokenizer, 'vocab', None)
+    tpl = (getattr(vocab, 'chat_template', None) or '') if vocab is not None else ''
+    special = getattr(tokenizer, 'special', None) or {}
+    if '<atem:function_calls>' in tpl or ('<|message|>' in special and '<|eom|>' in special and '<|eot|>' in special):
+        return 'muse_glimmer'
+    return 'qwen'
+
+
+def make_output_parser(fmt, tools=None, thinking=True, parse_tools=True, parallel=True, think_open=True):
+    """Instantiate the incremental output parser for `fmt` ('qwen' or 'muse_glimmer')."""
+    if fmt in (None, '', 'qwen', 'qwen3'):
+        return OutputParser(tools, thinking=thinking, parse_tools=parse_tools, parallel=parallel,
+                            think_open=think_open)
+    if fmt == 'muse_glimmer':
+        from .muse_parse import MuseGlimmerOutputParser
+        return MuseGlimmerOutputParser(tools, thinking=thinking, parse_tools=parse_tools, parallel=parallel,
+                                       think_open=think_open)
+    raise ValueError(f'unknown output parser format {fmt!r}')
+
+
+def parse_text(text, tools=None, thinking=True, parse_tools=True, parallel=True, fmt='qwen'):
     """one-shot parse (the non-streaming path)"""
-    p = OutputParser(tools, thinking=thinking, parse_tools=parse_tools, parallel=parallel)
+    p = make_output_parser(fmt, tools, thinking=thinking, parse_tools=parse_tools, parallel=parallel)
     p.feed(text)
     p.finish()
     return p.result()

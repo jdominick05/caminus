@@ -3,7 +3,7 @@
 """
 import torch
 
-from .driver import PrefillDriver
+from .driver import PrefillDriver, PrefillRefused
 
 
 class MuseGlimmerPrefill(PrefillDriver):
@@ -16,6 +16,13 @@ class MuseGlimmerPrefill(PrefillDriver):
         self.chunk = int(chunk)
         self.crossover = int(crossover)
         self.n_vocab = int(m.vocab)
+        self._draft = None
+
+    def check_drafter(self, draft):
+        self._draft = draft
+        k = getattr(draft, 'kind', None) if draft is not None else None
+        if draft is not None and k != 'dflash_mg':
+            raise PrefillRefused('MuseGlimmerPrefill: only MuseGlimmerDFlashDrafter (kind dflash_mg) or none')
 
     def numerics(self):
         return dict(wmma_out='fq4_w4a8', router_logits='none', moe='none', q6k='none')
@@ -23,6 +30,7 @@ class MuseGlimmerPrefill(PrefillDriver):
     def _run_chunk(self, toks, k, j, a, b, segs, bounds):
         p = int(a)
         end = int(b)
+        dr = self._draft
         while p < end:
             rem = end - p
             step = 16 if rem >= 16 and self.chunk >= 16 else (
@@ -31,7 +39,9 @@ class MuseGlimmerPrefill(PrefillDriver):
                 )
             )
             sub = [int(toks[q]) for q in range(p, p + step)]
-            self.m.verify_t(sub, pos0=p, commit=0, want_argmax=False)
+            _, taps = self.m.verify_t(sub, pos0=p, commit=0, want_argmax=False)
+            if dr is not None and taps is not None:
+                dr.inject_chunk(taps, p, step)
             p += step
 
     def _run_settle(self):

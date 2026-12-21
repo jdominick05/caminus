@@ -311,14 +311,14 @@ class _PassTokens:
         yield from self.body
 
 
-# the host-accept drafters: their draft passes are the engine's T-wide verify passes (m.ver), the host compares the greedy
-# rows with the drafts (decode/mtp35.py: the MTP block, fed the passes' h; decode/dflash35.py: DFlash 2, fed their features)
-HOST_VERIFY = ('mtp', 'dflash35')
+# the host-accept drafters: their draft passes are the engine's T-wide verify passes (m.ver for Qwen3.5, m.verify_t
+# for Muse-Glimmer), the host compares greedy/sampled rows with the drafts (decode/mtp35.py, decode/dflash35.py, decode/dflash_mg.py)
+HOST_VERIFY = ('mtp', 'dflash35', 'dflash_mg')
 
 
 class K3Session(EngineSession):
-    _dk = None      # the drafter kind ('dflash' | 'mtp' | 'dflash35' | None); the test rigs build the session with __new__
-    _ver = None     # the verify tape of an MTP session (m.ver)
+    _dk = None      # the drafter kind ('dflash' | 'mtp' | 'dflash35' | 'dflash_mg' | None); the test rigs build the session with __new__
+    _ver = None     # the verify tape of an MTP / DFlash35 session (m.ver)
 
     def __init__(self, m, pf, dr, pc, stats=None, eos_ids=(248046, 248044), policy=None, max_recoveries=2, idle_s=IDLE_PARK_S,
                  marks=True, side_route=True):
@@ -330,16 +330,23 @@ class K3Session(EngineSession):
             raise ValueError('K3Session: the drafter must be DFlashK3Drafter(df) with device_accept (the default), '
                              f'or a host-accept drafter (kind {HOST_VERIFY}); got {type(dr).__name__}')
         self._ver = None
-        if self._dk in HOST_VERIFY:
+        if self._dk == 'dflash_mg':
+            spec_T = int(getattr(m, 'spec_T', 1))
+            if not hasattr(m, 'verify_t') or spec_T < 2:
+                raise ValueError('K3Session: kind dflash_mg needs MuseGlimmerEngine built with verify_t and spec_T >= 2')
+            self.T = self.ntok = min(spec_T, int(getattr(dr, 'T', spec_T)))
+        elif self._dk in HOST_VERIFY:
             # an MTP / DFlash 35 session's draft passes are the T = 4 verify passes on the decode engine's states (bitwise its
             # decode steps, engine/q35_dense_verify.py); plain passes run the engine's own T = 1 tape
             self._ver = getattr(m, 'ver', None)
             if self._ver is None or int(getattr(m, 'spec_T', 1)) < 4:
                 raise ValueError(f'K3Session: kind {self._dk} needs the engine built with spec_T 4 and its verify tape (m.ver)')
+            self.T = self.ntok = 4
+        else:
+            self.T = self.ntok = int(m.ntok)
         self.request_params = None   # the worker sets it per request (sampled requests on a host-verified drafter: sample_and_match over the verify rows)
         if getattr(m, '_pass_police', None) is None:
             m._pass_police = NullPolice()
-        self.T = self.ntok = 4 if self._dk in HOST_VERIFY else int(m.ntok)
         # a generation of n_new tokens after n prompt tokens needs n + n_new + T - 2 positions (spec.positions_needed): the server
         # keeps prompt + max_new <= max_ctx, so the session's limit is the engine's less T - 2 (never above the engine's rows: a
         # T = 1 engine, the one-card Qwen35One, keeps its max_ctx; arch.usable_ctx, which the loading server reports too)
@@ -703,11 +710,14 @@ class K3Session(EngineSession):
         if self._pass is not None:
             raise EngineStateError('verify without accept')
         i0, seq = self._seq(feed, [])
+        mg_taps = None
         while True:
             self._arm()
             try:
                 if self.df is not None: self.df.flush()
-                if self._dk in HOST_VERIFY:
+                if self._dk == 'dflash_mg':
+                    _, mg_taps = self.m.verify_t(list(seq[i0:i0 + len(feed)]), pos0=i0, commit=int(self.st['commit']), want_argmax=False)
+                elif self._dk in HOST_VERIFY:
                     self._ver.run(list(seq[i0:i0 + self.T]), i0, int(self.st['commit']), argmax=False)
                     self._take_h(i0, self.T, [int(x) for x in seq[i0 + 1:i0 + self.T]] + [int(seq[i0 + self.T - 1])])
                 else:
@@ -721,7 +731,7 @@ class K3Session(EngineSession):
                 self._recover(e)
         self._armed = False
         self._bail_stats()
-        self._pass = dict(i0=i0, F=len(feed), seq=seq)
+        self._pass = dict(i0=i0, F=len(feed), seq=seq, taps=mg_taps)
         self._dev = None
         return None
 
@@ -732,6 +742,12 @@ class K3Session(EngineSession):
         if not 0 <= n <= p['F'] + (self.T - p['F']):
             raise EngineStateError(f'accept {n} of a {self.T}-token pass')
         i0 = p['i0']
+        if self._dk == 'dflash_mg':
+            if hasattr(self.m, 'set_pos'):
+                self.m.set_pos(i0 + n)
+            taps = p.get('taps')
+            if self.dr is not None and taps is not None and n > 0:
+                self.dr.inject_taps(i0, taps[:n])
         self.pc.append(p['seq'][i0:i0 + n], dict(i0=i0 + n, commit=n))   # (the pass's accepted tokens: the cache's live state moves)
         self._pass = None
 
@@ -750,6 +766,7 @@ class K3Session(EngineSession):
         t0 = clock()
         tw = None
         step_ms = None
+        mg_taps = None
         while True:
             i0, seq = self._seq(feed, drafts)
             commit = int(self.st['commit'])
@@ -769,6 +786,21 @@ class K3Session(EngineSession):
                         except Exception: step_ms = None       # noqa: BLE001 - a timing read only
                     self.counters['device_passes'] += 1
                     tw = clock()
+                elif not greedy_plain and self._dk == 'dflash_mg' and kind == 'mtp' and k > 0:
+                    # Muse-Glimmer DFlash-2 sampled verify pass (e.g. temperature=1.0, top_p=0.95, top_k=64):
+                    # run exact T = F + k verify_t pass, sample rows F - 1 .. F - 1 + k via candsample,
+                    # and rewind/inject ONLY the accepted prefix in accept(n).
+                    self._arm()
+                    verify_toks = [int(seq[i0 + r]) for r in range(F + k)]
+                    lg_dev, mg_taps = self.m.verify_t(verify_toks, pos0=i0, commit=commit, want_argmax=False)
+                    tw = clock()
+                    src = (lg_dev[:, :self.vh], lg_dev[:, self.vh:])
+                    pid, kp = self._penalty_rows(sampler.params, history, drafts)
+                    self.queue_rows(F - 1, k + 1, pid, kp, src=src)
+                    out = self._sample_rows(F, k, drafts, sampler, history, stop, pid, kp, False, src=src)
+                    self._dev = None
+                    self.counters['sampled_passes'] += 1
+                    self.counters['sampled_draft_passes'] += 1
                 elif not greedy_plain and self._dk in HOST_VERIFY and kind == 'mtp' and k > 0:
                     # a sampled request on a host-verified drafter (MTP, the 27B DFlash2): the T = 4 verify pass, then its
                     # rows F - 1 .. F - 1 + k sampled in turn, each draft kept while it equals the draw (candsample's
@@ -790,7 +822,10 @@ class K3Session(EngineSession):
                 elif greedy_plain:
                     self._arm()
                     if self.df is not None: self.df.flush()
-                    if self._dk in HOST_VERIFY and kind == 'mtp':
+                    if self._dk == 'dflash_mg' and kind == 'mtp' and k > 0:
+                        verify_toks = [int(seq[i0 + r]) for r in range(F + k)]
+                        a, mg_taps = self.m.verify_t(verify_toks, pos0=i0, commit=commit, want_argmax=True)
+                    elif self._dk in HOST_VERIFY and kind == 'mtp':
                         # the T = 4 verify pass on the engine's states (any feed width: the pass runs the whole
                         # padded seq, and the accepted row is F - 1 + j); its h rows go to the drafter with the
                         # pass's tokens (the last row's bonus as the last token: a rejected one is rewritten by
@@ -799,10 +834,13 @@ class K3Session(EngineSession):
                         self._take_h(i0, self.T, [int(x) for x in seq[i0 + 1:i0 + self.T]] + [int(a[self.T - 1])])
                     else:
                         a = self.m.verify_tokens(seq, i0, commit)
-                        if self.dr is not None: self.dr.inject(i0, self.m.features)
+                        if self._dk == 'dflash_mg':
+                            mg_taps = getattr(self.m, 'tap_buf', None)
+                        elif self.dr is not None:
+                            self.dr.inject(i0, self.m.features)
                         if self._dk == 'mtp': self._take_h(i0, 1, [int(a[0])])
                     tw = clock()
-                    if len(a) == self.T:
+                    if len(a) >= F + k and k > 0:
                         j = 0
                         while j < k and drafts[j] == a[F - 1 + j]: j += 1
                         out = [int(x) for x in drafts[:j]] + [int(a[F - 1 + j])]
@@ -818,7 +856,10 @@ class K3Session(EngineSession):
                     if self.df is not None and kind != 'dflash': self.df.flush()
                     tw, out = self._sampled_pass(seq, i0, commit, F, k, drafts, sampler, history, stop, clock,
                                                  plain=kind not in ('dflash', 'device'))
-                    if self.dr is not None: self.dr.inject(i0, self.m.features)
+                    if self._dk == 'dflash_mg':
+                        mg_taps = getattr(self.m, 'tap_buf', None)
+                    elif self.dr is not None:
+                        self.dr.inject(i0, self.m.features)
                     self._dev = None
                     self.counters['sampled_passes'] += 1
                 break
@@ -836,7 +877,7 @@ class K3Session(EngineSession):
             if t in stop:
                 out = out[:jj + 1]
                 break
-        self._pass = dict(i0=i0, F=F, seq=seq)
+        self._pass = dict(i0=i0, F=F, seq=seq, taps=mg_taps)
         self._bail_stats()
         t1 = clock()
         if on:
