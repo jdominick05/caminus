@@ -129,13 +129,38 @@ def make_synthetic_model(nl=8, D=512, ffn=1024, nh=4, nkv=2, hd=128, vocab=256, 
 
 def write_synthetic_dir(dirpath, cfg, weights):
     """Write a synthetic Muse-Glimmer HF directory (config.json, generation_config.json, model.safetensors)."""
-    from safetensors.torch import save_file
-
     os.makedirs(dirpath, exist_ok=True)
     with open(os.path.join(dirpath, 'config.json'), 'w', encoding='utf-8') as f:
         json.dump(cfg, f)
     with open(os.path.join(dirpath, 'generation_config.json'), 'w', encoding='utf-8') as f:
         json.dump({'bos_token_id': 1, 'eos_token_id': [2, 3], 'pad_token_id': 0}, f)
+    st_path = os.path.join(dirpath, 'model.safetensors')
+    try:
+        from safetensors.torch import save_file
+    except ModuleNotFoundError:
+        import struct
+        header = {}
+        chunks = []
+        off = 0
+        for k, v in weights.items():
+            if v.dtype == np.uint8:
+                dtype_s, raw = 'U8', np.ascontiguousarray(v).tobytes()
+            elif v.dtype == np.float16:
+                dtype_s, raw = 'F16', np.ascontiguousarray(v).tobytes()
+            else:
+                u16 = (np.ascontiguousarray(v, dtype=np.float32).view(np.uint32) >> np.uint32(16)).astype(np.uint16)
+                dtype_s, raw = 'BF16', u16.tobytes()
+            end = off + len(raw)
+            header[k] = {'dtype': dtype_s, 'shape': list(v.shape), 'data_offsets': [off, end]}
+            chunks.append(raw)
+            off = end
+        hb = json.dumps(header, separators=(',', ':')).encode('utf-8')
+        with open(st_path, 'wb') as f:
+            f.write(struct.pack('<Q', len(hb)))
+            f.write(hb)
+            for c in chunks:
+                f.write(c)
+        return
     tensors = {}
     for k, v in weights.items():
         if v.dtype == np.uint8:
@@ -144,7 +169,7 @@ def write_synthetic_dir(dirpath, cfg, weights):
             tensors[k] = torch.from_numpy(v.copy())
         else:
             tensors[k] = torch.from_numpy(v.copy()).to(torch.bfloat16)
-    save_file(tensors, os.path.join(dirpath, 'model.safetensors'))
+    save_file(tensors, st_path)
 
 
 def run_cpu_tests(model_dir=None):
@@ -326,6 +351,15 @@ def run_cpu_tests(model_dir=None):
         check(arch.kv_cache_of(A, object()) == {'type': 'fq4_g32_swa_bf16', 'format': 'fq4_g32_swa_bf16'},
               'arch: kv_cache_of reports fq4_g32_swa_bf16')
 
+    # Multi-EOS bridge (serve/cli.eos_ids_of -> K3Session stop set) + legacy fallback
+    import types
+    from caminus.serve import cli as serve_cli
+    mg_tok_stub = types.SimpleNamespace(eos_id=200001, eos_ids=(200001, 200008, 200001), special={'<|end_of_text|>': 200001, '<|eot|>': 200008})
+    legacy_stub = types.SimpleNamespace(eos_id=248046, special={'<|endoftext|>': 248044})
+    check(serve_cli.eos_ids_of(mg_tok_stub) == (200001, 200008)
+          and serve_cli.eos_ids_of(legacy_stub) == (248046, 248044),
+          'cli: eos_ids_of forwards multi-EOS (200001, 200008) and keeps legacy fallback')
+
     # k3 module routing & caps
     check(k3.module_for('dec_muse_glimmer', 1) == 'dec_muse_glimmer'
           and k3.module_for('dec_muse_glimmer', 8) == 'dec_muse_glimmer_ver'
@@ -376,11 +410,13 @@ def run_real_weights_cpu_smoke(model_dir):
           f'real_vram: projection_mib(16K, spec_T=16) = {proj_16k:.1f} MiB (fits 20 GB XT + DFlash-2)')
 
     # Verify HFTokenizer loads tokenizer.json + multi-EOS [200001, 200008] + chat_template.jinja
+    from caminus.serve import cli as serve_cli
     tok = HFTokenizer.from_dir(model_dir)
     sample = 'Hello, Muse-Glimmer 1.5! Testing UTF-8: café 日本語.'
     ids = tok.encode(sample, parse_special=False)
     dec = tok.decode(ids)
     check(tok.n_vocab == 202048 and tok.bos_id == 200000 and tok.eos_ids == (200001, 200008)
+          and serve_cli.eos_ids_of(tok) == (200001, 200008)
           and dec == sample and len(tok.vocab.chat_template) > 1000,
           f'real_tok: HFTokenizer V={tok.n_vocab}, bos={tok.bos_id}, eos_ids={tok.eos_ids}, roundtrip exact')
 
