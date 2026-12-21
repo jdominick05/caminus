@@ -246,6 +246,7 @@ class GenSpec:
     think_open: bool = True     # the prompt itself opened the think block (it ends '<think>\n'); False: the model opens it
     parse_tools: bool = True
     parallel: bool = True
+    tool_choice: object = 'auto'
     include_usage: bool = False
     profile: str = ''
     n_tools: int = 0
@@ -521,7 +522,7 @@ class K3Server:
             raise HttpError(400, str(e)) from None
         tools = norm['tools']
         names = list(ToolSet(tools).params)
-        parse_tools, force_name, required, parallel = True, None, False, True
+        parse_tools, force_name, required, parallel, resp_tc = True, None, False, True, 'auto'
         if api == 'openai':
             for k in ('n', 'best_of'):
                 if req.get(k) not in (None, 1):
@@ -559,16 +560,19 @@ class K3Server:
             parallel = _bool(req, 'parallel_tool_calls', True)
             tc = req.get('tool_choice')
             if tc is None or tc == 'auto':
-                pass
+                resp_tc = 'auto'
             elif tc == 'none':
                 parse_tools = False
+                resp_tc = 'none'
             elif tc == 'required':
                 required = True
+                resp_tc = 'required'
             elif isinstance(tc, dict) and tc.get('type') == 'function':
                 fn = tc.get('function') if isinstance(tc.get('function'), dict) else tc
                 force_name = fn.get('name')
                 if not isinstance(force_name, str) or not force_name:
                     raise HttpError(400, 'tool_choice function name must be a non-empty string')
+                resp_tc = {'type': 'function', 'name': force_name}
             else:
                 raise HttpError(400, "tool_choice must be 'none', 'auto', 'required' or a named function")
             text_cfg = req.get('text')
@@ -624,7 +628,7 @@ class K3Server:
         return GenSpec(api=api, model=model, stream=stream, prompt_ids=ids, params=params, hint=hint,
                        max_new=max_new, stops=stops, force=force, prefix_text=prefix_text,
                        tools=tools, thinking=thinking, think_open=think_open, parse_tools=parse_tools, parallel=parallel,
-                       include_usage=include_usage, profile=prompt.profile, n_tools=len(names),
+                       tool_choice=resp_tc, include_usage=include_usage, profile=prompt.profile, n_tools=len(names),
                        n_predict=-1 if mt is None else mt, marks=prompt.marks)
 
     def completion_spec(self, req):
@@ -1495,6 +1499,7 @@ class K3Handler(BaseHTTPRequestHandler):
         msg = parser.result()
 
         def reasoning_tokens():
+            # Count plain reasoning text tokens (channel/ATEM markup ids in gen_ids are excluded).
             if not msg.reasoning_content:
                 return 0
             try:
@@ -1517,12 +1522,16 @@ class K3Handler(BaseHTTPRequestHandler):
             _withhold_unclosed(msg, r.finish)
             self._tool_rep(msg, parser)
             body = D.openai_response_object(msg, spec.model, stop=self._stop_kind(r.finish), usage=usage(r),
-                                            timings=srv.timings(job, t_recv), resp_id=rid, created_at=created_at)
+                                            timings=srv.timings(job, t_recv), resp_id=rid, created_at=created_at,
+                                            parallel_tool_calls=spec.parallel, tool_choice=spec.tool_choice,
+                                            tools=spec.tools)
             self._send(200, body)
             return 200
 
         gate = CallGate(msg, srv.incremental_tool_args)
-        rstream = D.ResponsesStream(resp_id=rid, model=spec.model, created_at=created_at)
+        rstream = D.ResponsesStream(resp_id=rid, model=spec.model, created_at=created_at,
+                                    parallel_tool_calls=spec.parallel, tool_choice=spec.tool_choice,
+                                    tools=spec.tools)
 
         def send(evs):
             for e in rstream.events(gate.filter(evs)):

@@ -360,6 +360,9 @@ class TestResponsesNormalize(unittest.TestCase):
             {'input': 'hi', 'tools': [{'type': 'namespace', 'name': 'ns', 'tools': [{'type': 'function'}]}]},
             {'input': 'hi', 'reasoning': 'high'},
             {'input': 'hi', 'reasoning': {'effort': 'extreme'}},
+            {'previous_response_id': 'resp_123',
+             'input': [{'type': 'function_call_output', 'call_id': 'call_1', 'output': 'ok'}]},
+            {'conversation': 'conv_123', 'input': 'hi'},
         ]
         for b in bad_bodies:
             with self.subTest(body=repr(b)[:80]):
@@ -396,6 +399,11 @@ class TestResponsesDeltas(unittest.TestCase):
         self.assertEqual(evs[0]['type'], 'response.created')
         self.assertEqual(evs[1]['type'], 'response.in_progress')
         self.assertEqual(evs[-1]['type'], 'response.completed')
+        for k in ('parallel_tool_calls', 'tool_choice', 'tools'):
+            self.assertIn(k, evs[0]['response'])
+        for ev in evs:
+            if ev['type'] in ('response.output_text.delta', 'response.output_text.done'):
+                self.assertEqual(ev['logprobs'], [])
         final = evs[-1]['response']
         self.assertEqual(final['status'], 'completed')
         self.assertEqual(final['usage'], usage)
@@ -507,6 +515,9 @@ class TestResponsesHTTP(unittest.TestCase):
                 j = json.loads(raw)
                 self.assertEqual(j['object'], 'response')
                 self.assertEqual(j['status'], 'completed')
+                self.assertEqual(j['parallel_tool_calls'], True)
+                self.assertEqual(j['tool_choice'], 'auto')
+                self.assertEqual(j['tools'], [])
                 self.assertEqual(j['output'][0]['type'], 'message')
                 self.assertEqual(j['output'][0]['content'][0]['text'], 'Hello world!')
                 self.assertEqual(j['usage']['input_tokens'], len(p.ids))
@@ -517,6 +528,11 @@ class TestResponsesHTTP(unittest.TestCase):
                 self.assertEqual([e[1]['sequence_number'] for e in evs], list(range(len(evs))))
                 self.assertEqual(evs[0][0], 'response.created')
                 self.assertEqual(evs[-1][0], 'response.completed')
+                for k in ('parallel_tool_calls', 'tool_choice', 'tools'):
+                    self.assertIn(k, evs[0][1]['response'])
+                for nm, payload in evs:
+                    if nm in ('response.output_text.delta', 'response.output_text.done'):
+                        self.assertEqual(payload['logprobs'], [])
                 deltas = ''.join(e[1]['delta'] for e in evs if e[0] == 'response.output_text.delta')
                 self.assertEqual(deltas, 'Hello world!')
                 self.assertEqual(evs[-1][1]['response']['output'][0]['content'][0]['text'], 'Hello world!')
@@ -661,10 +677,15 @@ class TestResponsesHTTP(unittest.TestCase):
             {'input': 'hi', 'tool_choice': 'required'},
             {'input': 'hi', 'tools': MUSE_TOOLS_FLAT, 'tool_choice': {'type': 'function', 'name': 'no.such'}},
             {'input': 'hi', 'text': 'not-an-object'},
+            {'previous_response_id': 'resp_prev',
+             'input': [{'type': 'function_call_output', 'call_id': 'call_1', 'output': 'ok'}]},
+            {'conversation': 'conv_prev', 'input': 'hi'},
         ):
             with self.subTest(body=body):
-                st, _, _ = _http_req(self.srv, 'POST', '/v1/responses', body)
+                st, _, raw = _http_req(self.srv, 'POST', '/v1/responses', body)
                 self.assertEqual(st, 400)
+                if 'previous_response_id' in body:
+                    self.assertIn('previous_response_id', json.loads(raw)['error']['message'])
 
 
 if __name__ == '__main__':

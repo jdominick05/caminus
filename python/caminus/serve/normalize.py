@@ -310,6 +310,10 @@ def openai_responses_to_template(req):
     """OpenAI /v1/responses body -> {'model', 'messages', 'tools', 'client_kwargs'}"""
     if not isinstance(req, dict):
         raise RequestError('body must be a JSON object')
+    if req.get('previous_response_id') is not None:
+        raise RequestError("'previous_response_id' is not supported (stateless server; resend full input)")
+    if req.get('conversation') is not None:
+        raise RequestError("'conversation' is not supported (stateless server; resend full input)")
     out = []
     instructions = req.get('instructions')
     if instructions is not None:

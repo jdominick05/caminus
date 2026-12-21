@@ -205,7 +205,8 @@ def responses_usage(input_tokens, cached_tokens, output_tokens, reasoning_tokens
 
 
 def _response_envelope(resp_id, model, created_at, status, output=None, usage=None,
-                       incomplete_details=None, timings=None):
+                       incomplete_details=None, timings=None,
+                       parallel_tool_calls=True, tool_choice='auto', tools=None):
     resp = {
         'id': resp_id,
         'object': 'response',
@@ -213,6 +214,9 @@ def _response_envelope(resp_id, model, created_at, status, output=None, usage=No
         'status': status,
         'model': model,
         'output': list(output or ()),
+        'parallel_tool_calls': bool(parallel_tool_calls),
+        'tool_choice': 'auto' if tool_choice is None else tool_choice,
+        'tools': list(tools or ()),
     }
     if incomplete_details is not None:
         resp['incomplete_details'] = incomplete_details
@@ -227,11 +231,15 @@ class ResponsesStream:
     """events -> list of OpenAI Responses SSE event dicts (their 'type' is the SSE event name, with monotonic
     sequence_number starting at 0). id_fn(prefix) produces item/call ids."""
 
-    def __init__(self, resp_id=None, model='', created_at=None, id_fn=None):
+    def __init__(self, resp_id=None, model='', created_at=None, id_fn=None,
+                 parallel_tool_calls=True, tool_choice='auto', tools=None):
         self.id_fn = id_fn or new_id
         self.resp_id = resp_id or self.id_fn('resp_')
         self.model = model
         self.created_at = int(time.time()) if created_at is None else int(created_at)
+        self.parallel_tool_calls = bool(parallel_tool_calls)
+        self.tool_choice = 'auto' if tool_choice is None else tool_choice
+        self.tools = list(tools or ())
         self.seq = 0
         self.output = []
         self.open = None            # ('reasoning', out_idx, id, parts) | ('message', ...) | ('tool', i, ...)
@@ -244,7 +252,9 @@ class ResponsesStream:
 
     def start(self):
         out = []
-        env = _response_envelope(self.resp_id, self.model, self.created_at, 'in_progress', output=[])
+        env = _response_envelope(self.resp_id, self.model, self.created_at, 'in_progress', output=[],
+                                 parallel_tool_calls=self.parallel_tool_calls,
+                                 tool_choice=self.tool_choice, tools=self.tools)
         self._emit(out, 'response.created', {'response': env})
         self._emit(out, 'response.in_progress', {'response': env})
         return out
@@ -274,7 +284,7 @@ class ResponsesStream:
             _, out_idx, item_id, parts = self.open
             full = ''.join(parts)
             self._emit(out, 'response.output_text.done', {
-                'item_id': item_id, 'output_index': out_idx, 'content_index': 0, 'text': full,
+                'item_id': item_id, 'output_index': out_idx, 'content_index': 0, 'text': full, 'logprobs': [],
             })
             self._emit(out, 'response.content_part.done', {
                 'item_id': item_id, 'output_index': out_idx, 'content_index': 0,
@@ -341,7 +351,7 @@ class ResponsesStream:
                 _, out_idx, item_id, parts = self.open
                 parts.append(ev[1])
                 self._emit(out, 'response.output_text.delta', {
-                    'item_id': item_id, 'output_index': out_idx, 'content_index': 0, 'delta': ev[1],
+                    'item_id': item_id, 'output_index': out_idx, 'content_index': 0, 'delta': ev[1], 'logprobs': [],
                 })
             elif kind == 'tool_start':
                 _, i, name = ev
@@ -377,13 +387,16 @@ class ResponsesStream:
         else:
             status, incomplete_details, ev_type = 'completed', None, 'response.completed'
         final = _response_envelope(self.resp_id, self.model, self.created_at, status, output=self.output,
-                                   usage=usage, incomplete_details=incomplete_details, timings=timings)
+                                   usage=usage, incomplete_details=incomplete_details, timings=timings,
+                                   parallel_tool_calls=self.parallel_tool_calls,
+                                   tool_choice=self.tool_choice, tools=self.tools)
         self._emit(out, ev_type, {'response': final})
         return out
 
 
 def openai_response_object(msg, model, stop='eos', usage=None, timings=None, resp_id=None,
-                           created_at=None, ids=None, id_fn=None, keep_cut=False):
+                           created_at=None, ids=None, id_fn=None, keep_cut=False,
+                           parallel_tool_calls=True, tool_choice='auto', tools=None):
     """Non-streaming OpenAI Responses API response object from a ParsedMessage. Cut calls are left out unless
     keep_cut is True."""
     id_fn = id_fn or new_id
@@ -416,4 +429,5 @@ def openai_response_object(msg, model, stop='eos', usage=None, timings=None, res
     else:
         status, incomplete_details = 'completed', None
     return _response_envelope(resp_id, model, created_at, status, output=output,
-                              usage=usage, incomplete_details=incomplete_details, timings=timings)
+                              usage=usage, incomplete_details=incomplete_details, timings=timings,
+                              parallel_tool_calls=parallel_tool_calls, tool_choice=tool_choice, tools=tools)
