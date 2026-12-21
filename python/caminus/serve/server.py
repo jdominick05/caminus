@@ -752,7 +752,7 @@ class K3Server:
             return [], []
         try:
             return self.hw.read(), self.hw.energy()
-        except Exception:       # noqa: BLE001 - a hardware reading never fails a scrape
+        except Exception:       # noqa: BLE001 - silent: a hardware reading never fails a scrape (its sampler logs)
             return [], []
 
     # the scrapes: one snapshot under the stats lock (a copy, ~0.1 ms), then quantiles and text on this HTTP thread with the

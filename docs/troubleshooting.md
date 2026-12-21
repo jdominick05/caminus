@@ -28,7 +28,7 @@ starting anything on a GPU. Every line starts with a level and an area:
 | `clocks` | Whether the cards run at high clocks for full speed | WARN: about 13% slower; see [getting full speed](hardware.md#getting-full-speed). |
 | `guard` | The GPU guard script, its memory lines per card, a recorded fault, the kernel log | FAIL "a GPU fault was recorded": see [Exit 99](#while-it-runs) below. WARN "kernel log not readable": join the `systemd-journal` group and log in again, so the guard can watch for faults. |
 | `host` | System memory | WARN below 28 GiB: Caminus was tested with 29 GiB, and the guard stops a run when less than 1,500 MiB is left available; close other programs, or pick a smaller model. |
-| `models` | The Coder's files and its drafter: present, the size the release was tested with (`--verify`: the hash) | INFO "not downloaded": fine unless you want the Coder (`caminus pull coder`, or the panel's `p`). FAIL "does not exist" for a path you set yourself (`CAMINUS_CODER`, config.toml): fix the path or download it. FAIL on size or hash: a damaged or different file: download it again. The other models are checked when they start. |
+| `models` | The Coder's files and its drafter: present, the size the release was tested with (`--verify`: the hash) | INFO "not downloaded": fine unless you want the Coder (`caminus pull coder`). FAIL "does not exist" for a path you set yourself (`CAMINUS_CODER`, config.toml): fix the path or download it. FAIL on size or hash: a damaged or different file: download it again. The other models are checked when they start. |
 | `disk` | Free space where the models, the prompt cache and the request log live | WARN: free some space, or point them elsewhere ([configuration](configuration.md)); `caminus purge` lists what the caches hold. |
 | `gpu-run` (`--gpu` only) | A tiny kernel on each card, then peer access between two cards | FAIL: see Exit 99 below. WARN "peer access ... no": see [Your cards](#your-cards). |
 | `port` | Whether port 8092 is free | WARN: a server already runs there (`caminus ps`), or start the next one with `--port`. |
@@ -39,11 +39,6 @@ starting anything on a GPU. Every line starts with a level and an area:
 **"PyTorch is not installed" or "not a ROCm build"**: install PyTorch's AMD build before Caminus:
 `pip install torch --index-url https://download.pytorch.org/whl/rocm7.2`. The default PyTorch from PyPI is built for
 NVIDIA cards and won't work.
-
-**"caminus-panel is not installed"**: your Caminus package came without the panel. Reinstall it with
-`pip install --force-reinstall caminus`, or use the [commands](cli.md) instead.
-
-**Qwen Code won't install**: `i` in the panel and `caminus qwen-code setup --install` need Node.js 22 or newer with npm.
 
 ## Your cards
 
@@ -73,7 +68,7 @@ card, or start with a smaller `--ctx`.
 
 **"Loading model" (HTTP 503)** for the first minute: the model is still loading. `caminus logs NAME` shows its progress.
 
-**The port is in use**: another program took port 8092. `caminus start` and the panel take the next free port (`caminus ps`
+**The port is in use**: another program took port 8092. `caminus start` takes the next free port (`caminus ps`
 shows which); `caminus serve --port N` picks one yourself.
 
 ## While it runs
@@ -89,7 +84,7 @@ start anything (exit 98) until you've looked at it: read `journalctl -k` around 
 **Exit 75, or "ENGINE BROKEN" / "engine broken (restart the server)"**: the model produced NaN or infinite logits, which
 means a weight or state in that server process is corrupt (seen once: every reply was the token `!` repeated). The server
 stops answering (`/health` returns 503 with the reason), skips parking the conversation so the bad state never reaches the
-disk cache, and exits 75. `caminus start` and the systemd unit reload it once by themselves; a fresh load uploads the
+disk cache, and exits 75. `caminus start` reloads it once by itself; a fresh load uploads the
 weights again. If it breaks again right away, the log line names the weight that changed (`changed on the card since load`
 or `differ from the file`): please report it with that line and `caminus doctor`.
 
@@ -135,12 +130,6 @@ HTTP 422 with `generation_loop` (OpenAI), or an error event if streaming already
 completion. The flight recorder attempts a `loop` replay bundle, subject to its usual size and rate limits. Use
 `--no-loop-guard` for intentional repeated prose. This limits runaway output; it does not establish model accuracy over
 long sessions. Raw `/v1/completions` output is unchanged.
-
-## Ember
-
-`caminus ember setup` ends with a PASS / FAIL line per check, like the doctor; the
-[Ember guide](ember.md#troubleshooting) explains each one, and `caminus ember agent status NAME` shows an agent's goals
-and the last error. Ember is an experiment: check [its known limits](ember.md#known-limits) too.
 
 ## Disk space
 

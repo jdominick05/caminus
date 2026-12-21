@@ -1,0 +1,46 @@
+name: Slice
+description: Scoped engineering slice following the agent-workflow 4-section contract.
+labels: ["slice"]
+body:
+  - type: textarea
+    id: goal
+    attributes:
+      label: Goal
+      description: One paragraph stating what becomes true when this slice lands.
+    validations:
+      required: true
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Acceptance
+      description: Observable checkboxes (behavior implemented or refused with a named error, tests/E2E/demo proof wired into CI, relevant docs updated without pinned test counts).
+      value: |
+        - [ ] Behavior implemented, or invalid inputs refused with a named error.
+        - [ ] Automated test or E2E demo proves acceptance and runs in CI.
+        - [ ] Relevant docs updated (never pin exact test counts in `AGENTS.md` or `README.md`).
+    validations:
+      required: true
+  - type: textarea
+    id: verification
+    attributes:
+      label: Verification
+      description: Exact commands and expected output (Linux, Windows, and GPU gates when touching kernels or tape builders).
+      value: |
+        - `python -I tests/ci_cpu.py --scratch <tmp>`
+        - `python -I tools/release/privacy_scan.py --self-test && python -I tools/release/privacy_scan.py .`
+    validations:
+      required: true
+  - type: textarea
+    id: out_of_scope
+    attributes:
+      label: Out of scope
+      description: What this slice deliberately excludes so follow-up slices stay clear.
+    validations:
+      required: true
+  - type: textarea
+    id: notes
+    attributes:
+      label: Notes / Design plan (optional)
+      description: Pointer to `designs/<slug>-plan.md`, traps, invariants, or decisions not to relitigate.
+    validations:
+      required: false

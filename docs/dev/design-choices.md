@@ -12,6 +12,6 @@ page replaces them going forward.
 | Serve mixture-of-experts and low-active-parameter models; the dense exceptions are the Qwen3.8 27B line (Swift 1.5, ThinkingCap, the plain GSQ-RCO). | Decode speed on these cards is bound by bytes read per token. |
 | Drafters are DFlash and MTP only. | Measured to pay on agent workloads; copy and n-gram drafters weren't kept. |
 | One persistent kernel launch per pass. | Launch overhead dominates small-batch decoding on these cards. |
-| Development happens in the public repository: topic branches into `testing`, then `main` for releases. | Contributors see and review the real history. |
+| Development happens in the public repository on a single protected `main` branch via scoped slice PRs (Pullfrog + GitHub-hosted CI + squash-only ruleset). | Linear history, reproducible gates, and clean review audit trail. |
 | Outside contributions need a CLA. | It keeps the option to offer the project under another licence next to the AGPL. |
 | Every GPU process runs under the guard; new kernel code runs first on a non-display card. | Repeated GPU faults once reset both cards nine times and lost the desktop session. |

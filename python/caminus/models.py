@@ -214,7 +214,7 @@ PREVIOUS_FILES = {'qwen3-30b-a3b': (('Qwen3-30B-A3B-Q4_K_M.gguf', 18556685824),)
 
 
 # Paused models: in the tree (their engines, kernels and files stay) but not offered: `caminus models`, `caminus pull`,
-# `caminus start` and the panel leave them out, and caminus serve refuses their architectures (caminus.arch.PAUSED), until
+# and `caminus start` leave them out, and caminus serve refuses their architectures (caminus.arch.PAUSED), until
 # they are measured again on the current code. CAMINUS_ALLOW_PAUSED=1 offers them anyway (development and gates).
 PAUSED = {
     'qwen3.6-hauhau': 'The HauhauCS Qwen3.6 file is paused: not in this release (its Q3_K_P formats run on llama.cpp math, not measured on the current code; the GSQ file `qwen3.6` runs on own code)',
@@ -223,10 +223,10 @@ PAUSED = {
 }
 
 
-# The model to start with on each setup: the README's "Get started" table (tests/docs/test_docs.py compares it with this row
-# by row) and what `caminus wizard` preselects. A plain literal, so the docs check reads it without importing the package.
+# The model to start with on each setup: the README's setup table (tests/docs/test_docs.py compares it with this row
+# by row) and what `caminus doctor` reports. A plain literal, so the docs check reads it without importing the package.
 # cards: the setup's card classes, the bigger first ('XTX': a 24 GB card, 'XT': a 20 GB card; setup_of); runs: the catalog
-# models that run there, a two-card form as 'name:2' (the wizard's list before the files are on disk: the real projection
+# models that run there, a two-card form as 'name:2' (the list before the files are on disk: the real projection
 # runs at caminus start); row / what / start_text: the README cells.
 SETUPS = (
     {'cards': ('XT',), 'runs': ('thinkingcap', 'qwen3.8-27b', 'qwen3.6'), 'start': 'thinkingcap',
@@ -266,7 +266,7 @@ def setup_of(cards):
 def setup_here(gs):
     """(row, why) for a host's GPUs (caminus.device.host.gpus): setup_of the pair host.pair allows, else of the first
     usable card alone (a second card on too slow a link, or one card); why: the pair's refusal when two or more usable
-    cards make no pair, else None. caminus wizard and Ember's default brain both read it"""
+    cards make no pair, else None."""
     from .device import host
     cards = host.ranked(gs)
     try:

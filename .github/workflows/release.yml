@@ -1,26 +1,25 @@
-# The PyPI release (docs/dev/releasing.md). The maintainer builds the wheel and sdist in the release build image
-# (tools/release/release_build.sh) and attaches them with SHA256SUMS to a GitHub Release; publishing that Release (or running
-# this workflow by hand with its tag) verifies the attached files against the tag, builds the same tag again on GitHub's
-# runners in the same image with SLSA Build L3 provenance (build.yml), requires the two SHA256SUMS to be equal, and then
-# waits for the `pypi` environment's required reviewer. PyPI gets the files CI built, through Trusted Publishing, each
-# with a PEP 740 attestation. Pre-releases are skipped (the nightlies: nightly.yml).
-# Every action is pinned by its commit SHA, the release tag in the trailing comment.
+# Option A PyPI & GitHub Release workflow (docs/dev/releasing.md).
+# Triggered on tagged `v*` releases (or manual workflow_dispatch on a tag). Builds a clean reproducible sdist + wheel
+# on GitHub-hosted ubuntu-24.04 (no local Docker/TheRock SHA256SUMS lockstep), runs privacy and install sanity checks,
+# attaches artifacts to the GitHub Release, and publishes to PyPI via Trusted Publishing (`pypi` environment).
+# Every action is pinned by its commit SHA with the release tag in a trailing comment.
 name: release
 
 on:
-  release:
-    types: [published]
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
   workflow_dispatch:
     inputs:
       tag:
-        description: 'the release tag (vX.Y.Z) whose attached files to verify and publish'
+        description: 'Release tag (vX.Y.Z) to build and publish'
         required: true
         type: string
 
 permissions: {}
 
 concurrency:
-  group: release
+  group: release-${{ github.ref }}
   cancel-in-progress: false
 
 defaults:
@@ -28,25 +27,21 @@ defaults:
     shell: bash
 
 jobs:
-  verify:
-    name: verify the Release's files against the tag
-    # (a pre-release is not this workflow's: a nightly, vX.Y.Z.devYYYYMMDD, goes through nightly.yml)
-    if: github.repository == 'jdominick05/caminus' && (github.event_name != 'release' || !github.event.release.prerelease)
+  build:
+    name: build and verify release distributions
+    if: github.repository == 'jdominick05/caminus'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
       contents: read
-    outputs:
-      sha256sums: ${{ steps.sums.outputs.sha256sums }}
     env:
-      TAG: ${{ github.event_name == 'release' && github.event.release.tag_name || inputs.tag }}
+      TAG: ${{ github.event_name == 'push' && github.ref_name || inputs.tag }}
       PIP_DISABLE_PIP_VERSION_CHECK: '1'
     steps:
-      # the provenance (build.yml) names this run's ref and commit as the source: a run by hand must be started on the tag
-      - name: The tag has the form vX.Y.Z, and the run is on it
+      - name: Validate release tag and ref
         run: |
           if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "::error::not a release tag: '$TAG' (vX.Y.Z)"; exit 1
+            echo "::error::not a release tag: '$TAG' (expected vX.Y.Z)"; exit 1
           fi
           if [ "$GITHUB_REF" != "refs/tags/$TAG" ]; then
             echo "::error::this run is on $GITHUB_REF: start it on the tag (gh workflow run release.yml --ref $TAG -f tag=$TAG)"; exit 1
@@ -62,61 +57,70 @@ jobs:
         with:
           python-version: '3.12'
 
-      - name: twine
-        run: python -m pip install twine==6.1.0 'pkginfo>=1.12'
+      - name: Install build and verification tools
+        run: python -m pip install build==1.2.2.post1 twine==6.1.0 'pkginfo>=1.12' setuptools==84.2.1
 
-      - name: Download the Release's wheel, sdist and SHA256SUMS
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - name: Privacy scan (self-test and tree)
         run: |
-          mkdir -p "$RUNNER_TEMP/dist"
-          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir "$RUNNER_TEMP/dist" \
-             --pattern 'caminus-*.whl' --pattern 'caminus-*.tar.gz' --pattern SHA256SUMS
-          ls -l "$RUNNER_TEMP/dist"
+          python -I tools/release/privacy_scan.py --self-test
+          python -I tools/release/privacy_scan.py .
 
-      - name: Verify (versions, SHA256SUMS, provenance == this commit, each code object == packaging/gfx1100-kernels.sha256)
-        run: python -I tools/release/verify_release.py "$RUNNER_TEMP/dist" --tag "$TAG"
-
-      - name: twine check
-        run: python -m twine check --strict "$RUNNER_TEMP"/dist/caminus-*
-
-      - name: The maintainer's SHA256SUMS (for the comparison with CI's build)
-        id: sums
+      - name: Build clean sdist and wheel
         run: |
-          { echo 'sha256sums<<EOF'; cat "$RUNNER_TEMP/dist/SHA256SUMS"; echo EOF; } >> "$GITHUB_OUTPUT"
+          export SOURCE_DATE_EPOCH=$(git log -1 --format=%ct HEAD)
+          python -m build --outdir dist .
+          python -I tools/release/repro_dist.py dist
+          (cd dist && sha256sum caminus-*.whl caminus-*.tar.gz > SHA256SUMS)
+          cat dist/SHA256SUMS
 
-  build:
-    name: build the tag on GitHub's runners (SLSA Build L3)
-    if: github.repository == 'jdominick05/caminus' && (github.event_name != 'release' || !github.event.release.prerelease)
-    permissions:
-      contents: read
-      packages: read
-      id-token: write
-      attestations: write
-    uses: ./.github/workflows/build.yml
-    with:
-      ref: ${{ github.event_name == 'release' && github.event.release.tag_name || inputs.tag }}
+      - name: Verify release archives and twine check
+        run: |
+          python -I tools/release/verify_release.py dist --tag "$TAG" --no-kernels
+          python -m twine check --strict dist/caminus-*.whl dist/caminus-*.tar.gz
 
-  match:
-    name: CI's files == the maintainer's files
-    needs: [verify, build]
+      - name: Install-and-help smoke test in fresh venv
+        run: |
+          python -m venv "$RUNNER_TEMP/release-smoke"
+          "$RUNNER_TEMP/release-smoke/bin/python" -m pip install --no-deps dist/caminus-*.whl
+          "$RUNNER_TEMP/release-smoke/bin/python" -I -m caminus --help
+          "$RUNNER_TEMP/release-smoke/bin/python" -I -m caminus serve --help > /dev/null
+          "$RUNNER_TEMP/release-smoke/bin/python" -I -m caminus version
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-dist
+          path: dist/
+          retention-days: 7
+
+  github-release:
+    name: attach artifacts to GitHub Release
+    needs: build
+    if: github.repository == 'jdominick05/caminus'
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    permissions: {}
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ github.event_name == 'push' && github.ref_name || inputs.tag }}
+      GH_TOKEN: ${{ github.token }}
     steps:
-      - name: The two SHA256SUMS are equal
-        env:
-          MAINTAINER: ${{ needs.verify.outputs.sha256sums }}
-          CI: ${{ needs.build.outputs.sha256sums }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-dist
+          path: dist/
+
+      - name: Create or update GitHub Release with dist artifacts
         run: |
-          echo "maintainer:"; echo "$MAINTAINER"; echo "CI:"; echo "$CI"
-          if [ -z "$CI" ] || [ "$MAINTAINER" != "$CI" ]; then
-            echo "::error::CI's build differs from the Release's files: not published (docs/dev/releasing.md, \"SLSA\")"; exit 1
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber dist/caminus-*.whl dist/caminus-*.tar.gz dist/SHA256SUMS
+          else
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --title "Caminus ${TAG#v}" --generate-notes \
+              dist/caminus-*.whl dist/caminus-*.tar.gz dist/SHA256SUMS
           fi
 
   publish:
-    name: publish to PyPI (after the pypi environment's reviewer approves)
-    needs: match
+    name: publish to PyPI (after pypi environment approval)
+    needs: build
     if: github.repository == 'jdominick05/caminus'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -124,34 +128,21 @@ jobs:
       name: pypi
       url: https://pypi.org/project/caminus/
     permissions:
-      id-token: write   # the OIDC identity for PyPI's upload token and the PEP 740 attestations' Sigstore signatures
+      id-token: write   # OIDC identity for PyPI Trusted Publishing and PEP 740 attestations
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: dist-built
-          path: built/
+          name: release-dist
+          path: dist/
 
-      - name: The files CI built (the wheel and the sdist; SHA256SUMS stays on the Release)
-        run: mkdir dist && cp built/caminus-*.whl built/caminus-*.tar.gz dist/
-
-      - name: The files to upload
-        run: ls -l dist/ && sha256sum dist/*
-
-      # twine directly (pinned): pypa/gh-action-pypi-publish runs a Docker image tagged by release, so a commit-SHA pin finds no
-      # image ("manifest unknown", the first v0.1.0 run)
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.12'
 
-      # PyPI's documented manual exchange (docs.pypi.org/trusted-publishers/using-a-publisher), as nightly.yml: this job's OIDC
-      # token, audience pypi, for a short-lived upload token; no stored secret. pypi-attestations signs each file with
-      # this job's identity (PEP 740), the same signing the pypa publish action does, and twine uploads the attestations
-      # (twine attaches only the .attestation files named on its command line, so they are passed beside the files; with
-      # the distributions alone, 0.3.0's first upload stopped at "has no associated attestations")
-      - name: Sign (PEP 740) and upload to PyPI (twine 6.1.0, a token minted from this job's identity)
+      - name: Sign (PEP 740) and upload to PyPI via Trusted Publishing
         run: |
           python -m pip install --disable-pip-version-check 'twine==6.1.0' 'pypi-attestations==0.0.31'
-          python -m twine check dist/*
+          python -m twine check --strict dist/caminus-*.whl dist/caminus-*.tar.gz
           python -m pypi_attestations sign dist/caminus-*.whl dist/caminus-*.tar.gz
           ls -l dist/
           resp=$(curl -fsS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=pypi")
@@ -160,7 +151,7 @@ jobs:
           api_token=$(jq -r '.token // empty' <<< "$resp")
           if [ -z "$api_token" ]; then
             jq -r '.message // empty, (.errors // [] | .[] | "\(.code): \(.description)")' <<< "$resp" || true
-            echo "::error::PyPI minted no token (is the trusted publisher set for release.yml and the environment pypi?)"; exit 1
+            echo "::error::PyPI minted no token (check trusted publisher for release.yml and environment pypi)"; exit 1
           fi
           echo "::add-mask::$api_token"
           TWINE_USERNAME=__token__ TWINE_PASSWORD="$api_token" TWINE_NON_INTERACTIVE=1 python -m twine upload --verbose --skip-existing --attestations dist/caminus-*.whl dist/caminus-*.tar.gz dist/caminus-*.attestation

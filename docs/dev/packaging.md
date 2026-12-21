@@ -9,7 +9,7 @@ the branch `release`; `main` stays what the user runs.
 | Part | Choice | Why |
 |---|---|---|
 | Distribution | `caminus` (first release 0.1.0; the version is `python/caminus/__init__.py`'s), AGPL-3.0-or-later, Python >= 3.12 | 3.12 is the only version tested; `tomllib` alone would allow 3.11 |
-| Wheel tag | **`py3-none-manylinux_2_17_x86_64`**, `Root-Is-Purelib: false` (setup.py's `WHEEL_TAG`; until 0.3.1 it was `py3-none-any`) | The wheel carries the panel (`caminus/share/caminus-panel`), an x86-64 Go binary, so pip must not install it on aarch64 or macOS. There pip falls back to the sdist and would install the wheel it builds whatever its tag, so the wheel build itself refuses a host that is not x86-64 Linux (setup.py's `check_host`; the sdist, metadata and editable builds still work). The panel is linked statically (`CGO_ENABLED=0`: no glibc symbols), so the oldest manylinux tag, `manylinux_2_17`, is the honest one; every pip that installs Python 3.12 reads PEP 600 tags, so no `manylinux2014` alias is added, and no musllinux tag: PyTorch's ROCm build, which the engine needs, has no musl wheel. No Python extension module ships (`py3-none`): the engine reaches the HIP runtime through `ctypes` on the `libamdhip64.so` that PyTorch already loaded (`caminus.device.hip`), and libc / libm through `ctypes`; the GPU code objects are gfx1100 ELF images loaded with `hipModuleLoadData`. PyPI rejects `linux_x86_64` wheels and takes manylinux ones. The C++ runtime tests (`runtime/`), `tools/reference/*.cpp` and the reference builds stay in the repository |
+| Wheel tag | **`py3-none-any`** (`setup.py`'s `WHEEL_TAG`) | Pure Python package (`caminus`, vendored `gguf`, `guard.sh`, chat templates), installable on both Linux and Windows. No Python extension module or compiled host binary ships: the engine reaches HIP through `ctypes` on PyTorch's loaded HIP runtime (`caminus.device.hip`). Local ROCm builds can still stage prebuilt `gfx1100` `.hsaco` objects (`CAMINUS_REQUIRE_KERNELS=1`), validated by `setup.py`'s `check_staged`. |
 | Python package | `python/caminus` (with `caminus.serve`, `caminus.cmd`, the vendored `caminus._vendor.gguf`) | the package |
 | GPU code | the **prebuilt gfx1100 runtime set** as package data (`caminus/hsaco/gfx1100/*.hsaco`) plus `provenance.json` | see "Code objects" |
 | Guard | `caminus/share/guard.sh` (`tools/guard.sh` is a symlink to it) | `caminus serve` runs under it; see "Guard" |
@@ -158,8 +158,6 @@ checks P2P access.
   VRAM parts in `caminus.device.capacity` were measured on the XTX + XT (another pair is checked against its own guard lines with
   these measured parts), and an unmeasured model is refused rather than guessed. The guard, the paths and the package are
   portable; the engine's capacity tables are not (yet).
-- `packaging/systemd/caminus.service` runs a checkout (`%h/src/caminus/tools/guard.sh` and a conda env's python): an example for
-  a checkout, not for the installed package (docs/quickstart.md).
 - `tools/` and `tests/` take their paths from the environment (`caminus.devpaths`: CODER, DFLASH, MTP, REAP, ARTIFACTS); the
   reference dumps the gates read are not distributed; neither directory is shipped in the wheel.
 

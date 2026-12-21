@@ -1,6 +1,6 @@
 ---
 name: kernel-change-evidence
-description: Use after editing a file under kernels/, or when comparing two kernel builds (an A/B, a rebase, a merge of testing), to prove which built code objects changed and that the persistent kernel stays inside its register budget, before any GPU run or pull request.
+description: Use after editing a file under kernels/, or when comparing two kernel builds (an A/B, a rebase, a merge of main), to prove which built code objects changed and that the persistent kernel stays inside its register budget, before any GPU run or pull request.
 ---
 
 # Kernel change evidence
@@ -17,7 +17,7 @@ then run from. The rules it checks are AGENTS.md's ("Layout" says which modules 
    python -I tools/gates/objcheck.py snap build -o SCRATCH/before.txt
    ```
 
-   Already edited? Build the merge base with `testing` in a second checkout and snapshot its `build/`.
+   Already edited? Build the merge base with `main` in a second checkout and snapshot its `build/`.
    Done when `before.txt` exists and its last line counts every object of the base build.
 
 2. **Build the whole tree with `./build.sh`.** It records each object's compile command and the state of the sources

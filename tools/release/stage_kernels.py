@@ -31,7 +31,7 @@ def kernel_tree_sha256(root):
         for f in fs:
             p = os.path.join(d, f)
             if os.path.isfile(p) and not os.path.islink(p):
-                paths.append(os.path.relpath(p, root))
+                paths.append(os.path.relpath(p, root).replace(os.sep, '/'))
     lines = ''.join(f'{sha256(os.path.join(root, p))}  {p}\n' for p in sorted(paths, key=lambda s: s.encode()))
     return hashlib.sha256(lines.encode()).hexdigest()
 

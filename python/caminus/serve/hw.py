@@ -30,6 +30,7 @@ PM control; 'high' with runtime PM 'on' is what gpu-high sets (tools/guard.sh ru
 auto clocks while the level still reads 'high' (the gpu-high note)."""
 import glob
 import os
+import sys
 import threading
 import time
 
@@ -234,11 +235,19 @@ class HwReader:
             return self
 
         def run():
+            last = None
             while not self._stop.wait(interval):
                 try:
                     self.sample()
-                except Exception:       # noqa: BLE001 - a reading must never take the server down
-                    pass
+                    last = None
+                except Exception as e:  # noqa: BLE001 - a reading must never take the server down: logged when it changes
+                    why = f'{type(e).__name__}: {e}'
+                    if why != last:
+                        try:
+                            print(f'caminus serve: hardware reading failed: {why}', file=sys.stderr, flush=True)
+                        except OSError:     # (a stderr on a full disk or a closed pipe never ends the sampler)
+                            pass
+                    last = why
         self.sample()
         self._thread = threading.Thread(target=run, name='caminus-hw', daemon=True)
         self._thread.start()

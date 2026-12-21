@@ -7,7 +7,7 @@ together. The detailed contracts are in [docs/specs/](../specs/); the engine's f
 ## The pieces
 
 ```
-caminus panel / caminus start          (cmd/manage.py, panel/: start servers, pick cards)
+caminus start / caminus ps             (cmd/manage.py: start servers, pick cards)
           |
 caminus serve                          (serve/: OpenAI + Anthropic HTTP, templates, tool calls, sampling)
           |
