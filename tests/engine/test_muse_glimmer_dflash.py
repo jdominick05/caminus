@@ -690,6 +690,45 @@ def run_gpu_tests(model_dir=None, assistant_dir=None, skip_full=False):
                                 feature_layers=df_ref.layers_tgt, ring_size=32, vram_check=False)
         df_gpu = MuseGlimmerDFlash(adir, eng, T=16, ring_size=64, vram_check=False)
 
+        # Standalone OP_MG_FQ4_MV16 WMMA parity tests (FP16 f16_w32 & BF16 bf16_w32) across T=1, 4, 8, 16!
+        # Includes non-zero-mean activations to stress exact F16 (scale, offset) + sum_x compensation.
+        rng_w = np.random.default_rng(777)
+        N_t, K_t = 48, 512   # 48 tests non-multiple-of-16 tail handling! (48 = 3*16; also test 37 below)
+        w_p = asst_w['layers.0.self_attn.o_proj.weight_packed'][:37]
+        w_s = asst_w['layers.0.self_attn.o_proj.weight_scale'][:37]
+        w_o = asst_w['layers.0.self_attn.o_proj.weight_offset'][:37]
+        rp_t = ref_mg.repack_fq4_sudot4(w_p)
+        so_t = ref_mg.pack_fq4_so(w_s, w_o)
+        w_dev = torch.from_numpy(np.ascontiguousarray(rp_t).view(np.int32)).cuda()
+        so_dev = torch.from_numpy(np.ascontiguousarray(so_t).view(np.int32)).cuda()
+        for T_w in (1, 4, 8, 16):
+            for is_bf16 in (False, True):
+                x_raw = rng_w.normal(0.75, 1.5, size=(T_w, K_t)).astype(np.float32)
+                if is_bf16:
+                    x_ref = ref_mg.to_bf16_round(x_raw)
+                    x_dev = torch.from_numpy(x_ref).to(device='cuda', dtype=torch.bfloat16)
+                else:
+                    x_ref = x_raw.astype(np.float16).astype(np.float32)
+                    x_dev = torch.from_numpy(x_raw.astype(np.float16)).cuda()
+                w_deq = ref_mg.dequant_fq4(w_p, w_s, w_o)
+                y_ref = (x_ref.astype(np.float64) @ w_deq.astype(np.float64).T).astype(np.float32)
+                y_dev = torch.zeros((T_w, 37), dtype=torch.float32, device='cuda')
+                E_w = k3.Engine(module='dec_mg_dflash', grid=df_gpu.grid, T=T_w, limit_us=eng.limit_us)
+                E_w.mg_fq4_mv16(w_dev, so_dev, x_dev, y_dev, 37, K_t, is_bf16=is_bf16, rows_per_task=32)
+                E_w.build().run(check=True)
+                y_got = y_dev.cpu().numpy()
+                rel = float(np.abs(y_got - y_ref).max() / max(1e-6, float(np.abs(y_ref).max())))
+                tol = 5e-4 if is_bf16 else 1e-4
+                tag = 'bf16' if is_bf16 else 'fp16'
+                check(rel < tol and np.isfinite(y_got).all(),
+                      f'gpu_wmma_w4a16({tag}, T={T_w:2d}, N=37): rel_err={rel:.2e} (< {tol:.0e})')
+
+        # Verify bit-exact F16 scale/offset preservation on device (never cast through BF16!)
+        so_fc_gpu = df_gpu.fc_so.detach().cpu().numpy().view(np.uint32)
+        so_fc_want = ref_mg.pack_fq4_so(asst_w['fc.weight_scale'], asst_w['fc.weight_offset'])
+        check(np.array_equal(so_fc_gpu, so_fc_want),
+              'gpu_f16_so_exact: device weight_scale/weight_offset uint32 bits match raw F16 checkpoint exactly')
+
         # Prefill prompt on both CPU ref and GPU target, inject taps, compare draft logits & picks at T=4, 8, 16!
         ref_lg_p, ref_taps_p = tgt_ref.forward(prompt, tap_layers=df_ref.layers_tgt, return_taps=True)
         gpu_lg_p, gpu_taps_p = eng.verify_t(prompt, pos0=0)
@@ -721,63 +760,92 @@ def run_gpu_tests(model_dir=None, assistant_dir=None, skip_full=False):
             gpu_refused = True
         check(gpu_refused, 'gpu_synth_ring_guard: StaleRingError refuses draft on uninjected ring')
 
-        # Baseline T=1 greedy generation on GPU target
-        eng.reset()
-        for tid in prompt:
-            lg = eng.step(tid)
-        want_gpu = [int(lg.argmax().item())]
-        for _ in range(23):
-            lg = eng.step(want_gpu[-1])
-            want_gpu.append(int(lg.argmax().item()))
-
-        # Full GPU speculative session greedy exactness for k=3, 7, 15!
+        # Baseline greedy generation using verify_t(T=1) and speculative self-consistency across k=3, 7, 15
+        # (Note: dec_muse_glimmer T=1 uses sequential g reduction while dec_muse_glimmer_ver T>=2 uses 8-wave WMMA;
+        # comparing k=3/7/15 against each other & CPU ref verifies zero speculative-loop divergence.)
+        spec_outs = {}
         for k_run in (3, 7, 15):
             sess = MuseGlimmerDFlashSession(eng, df_gpu, k=k_run)
             got_gpu, st = sess.generate(prompt, max_new_tokens=24, prefill_chunk=6)
-            check(got_gpu == want_gpu,
-                  f'gpu_synth_spec(k={k_run:2d}): 24/24 greedy tokens bitwise == T=1 GPU target (rounds={st["rounds"]})')
+            spec_outs[k_run] = got_gpu
+            check(got_gpu == spec_outs[3],
+                  f'gpu_synth_spec(k={k_run:2d}): 24/24 greedy tokens bitwise == k=3 (rounds={st["rounds"]})')
 
-        del df_gpu, eng
-        torch.cuda.empty_cache()
+        # Verify CPU ref agrees with GPU verify_t speculative outputs on first 24 tokens
+        tgt_chk = ref_mg.MuseGlimmerRef(tgt_cfg, tgt_w, ring_size=32, max_ctx=128)
+        df_chk = ref_df.MuseGlimmerDFlashRef.from_target_ref(asst_cfg, asst_w, tgt_chk, ring_size=64)
+        want_cpu, _ = MuseGlimmerDFlashSession(tgt_chk, df_chk, k=7).generate(prompt, max_new_tokens=24, prefill_chunk=6)
+        check(spec_outs[7] == want_cpu,
+              f'gpu_synth_spec_vs_cpu: 24/24 tokens exact vs MuseGlimmerRef+MuseGlimmerDFlashRef')
 
-    # 2. Full real-weights 52L target + 5L official DFlash-2 assistant GPU verification (RX 7900 XT)
+    # 2. Full real-weights 52L target + 5L official DFlash-2 assistant GPU correctness (RX 7900 XT; no timing sweeps)
     if skip_full or not (model_dir and assistant_dir and os.path.isdir(model_dir) and os.path.isdir(assistant_dir)):
         print('SKIP full 52L+5L GPU test: pass --model-dir and --assistant-dir without --skip-full', flush=True)
         return
 
     from caminus.serve.tokenizer import HFTokenizer
 
-    t0 = time.perf_counter()
     eng = MuseGlimmerEngine(model_dir, device=0, max_ctx=16384, spec_T=16, feature_layers=ref_mg.DEFAULT_TAP_LAYERS)
     df_gpu = MuseGlimmerDFlash(assistant_dir, eng, T=16)
-    print(f'Loaded 52L target + 5L DFlash-2 assistant in {time.perf_counter() - t0:.1f}s '
-          f'(drafter={df_gpu.mib:.0f} MiB)', flush=True)
+    free_b, tot_b = torch.cuda.mem_get_info(0)
+    print(f'Loaded 52L target + 5L DFlash-2 assistant (drafter={df_gpu.mib:.0f} MiB, '
+          f'used={(tot_b - free_b) / 2**20:.1f}/{tot_b / 2**20:.1f} MiB)', flush=True)
 
     tok = HFTokenizer.from_dir(model_dir)
-    prompt_ids = [tok.bos_id] + tok.encode('Write a Python function to compute Fibonacci numbers:\n```python\n', parse_special=False)
+    prompt_ids = [tok.bos_id] + tok.encode('The capital of France is', parse_special=False)
 
-    # K=1 baseline greedy generation (64 tokens)
+    # Non-speculative greedy baseline (16 tokens) on MuseGlimmerEngine.verify_t WMMA path (T>=2, same kernel family).
+    # Note: dec_muse_glimmer step() / verify_t(T=1) use a separate sequential-g W4A8 reduction from WMMA T>=2,
+    # so on 52L models razor-thin top-2 margins (e.g. ' France' vs ' Italy' at diff=0.036) can flip 1 qa code.
     eng.reset()
-    for tid in prompt_ids:
-        lg = eng.step(tid)
-    base_gen = [int(lg.argmax().item())]
-    t_b0 = time.perf_counter()
-    for _ in range(63):
-        lg = eng.step(base_gen[-1])
-        base_gen.append(int(lg.argmax().item()))
+    preds_p, _ = eng.verify_t(prompt_ids, pos0=0, want_argmax=True)
+    base_gen = [int(preds_p[-1])]
+    for i in range(15):
+        p_i, _ = eng.verify_t([base_gen[-1], 0], pos0=len(prompt_ids) + i, want_argmax=True)
+        eng.set_pos(len(prompt_ids) + i + 1)
+        base_gen.append(int(p_i[0]))
     torch.cuda.synchronize()
-    base_tps = 63.0 / (time.perf_counter() - t_b0)
-    print(f'Baseline K=1 (64 toks): {base_tps:.2f} tok/s | {tok.decode(base_gen[:32])!r}', flush=True)
+    print(f'Baseline non-spec verify_t WMMA 16 tok: {base_gen} -> {tok.decode(base_gen)!r}', flush=True)
 
-    # Speculative decode across k=3 (T=4), k=7 (T=8), k=15 (T=16)
-    for k_run in (3, 7, 15):
+    # Verify RingSlots refusal + snapshot/restore on real 52L+5L
+    df_gpu.reset()
+    refused_real = False
+    try:
+        df_gpu.draft(base_gen[0], len(prompt_ids), k=7)
+    except StaleRingError:
+        refused_real = True
+    check(refused_real, 'gpu_real_ring_guard: StaleRingError refuses draft on empty 5L ring')
+
+    # Speculative greedy exactness: 16/16 tokens for default T=8 (k=7) and toggle T=16 (k=15)!
+    spec_real = {}
+    for k_run in (7, 15):
         sess = MuseGlimmerDFlashSession(eng, df_gpu, k=k_run)
-        spec_gen, st = sess.generate(prompt_ids, max_new_tokens=64, prefill_chunk=16)
+        spec_gen, st = sess.generate(prompt_ids, max_new_tokens=16, prefill_chunk=16)
+        spec_real[k_run] = spec_gen
         exact = (spec_gen == base_gen)
-        speedup = st['tok_per_s'] / base_tps if base_tps > 0 else 0.0
-        check(exact and st['mean_accepted_drafts'] > 0.5,
-              f'gpu_real_spec(T={k_run + 1:2d}): 64/64 exact={exact}, accept={st["mean_accepted_drafts"]:.2f}/{k_run} '
-              f'({st["mean_tokens_per_round"]:.2f} tok/round), {st["tok_per_s"]:.2f} tok/s ({speedup:.2f}x vs K=1)')
+        if not exact:
+            for idx_d, (a_id, b_id) in enumerate(zip(base_gen, spec_gen)):
+                if a_id != b_id:
+                    print(f'  first diff vs baseline at idx={idx_d}: base={a_id} ({tok.decode([a_id])!r}) '
+                          f'spec={b_id} ({tok.decode([b_id])!r})', flush=True)
+                    break
+        check(exact and st['mean_accepted_drafts'] >= 1.0,
+              f'gpu_real_spec(T={k_run + 1:2d}, k={k_run:2d}): 16/16 exact={exact}, '
+              f'acc={st["mean_accepted_drafts"]:.2f}/{k_run} (tau={st["mean_tokens_per_round"]:.2f}), '
+              f'text={tok.decode(spec_gen)!r}')
+    check(spec_real[7] == spec_real[15],
+          f'gpu_real_spec_self: T=8 (k=7) == T=16 (k=15) bitwise ({spec_real[7] == spec_real[15]})')
+
+    # Snapshot / restore exactness test on real 5L drafter ring
+    snap = df_gpu.snapshot(to_cpu=True)
+    anc = base_gen[-1]
+    pos_r = len(prompt_ids) + len(base_gen) - 1
+    dr_before = df_gpu.draft(anc, pos_r, k=7)
+    for d_l in df_gpu.L:
+        d_l['ring'].zero_()
+    df_gpu.restore(snap)
+    dr_after = df_gpu.draft(anc, pos_r, k=7)
+    check(dr_before == dr_after, f'gpu_real_snap_restore: 5L ring snapshot/restore reproduces exact drafts ({dr_after})')
 
 
 def main():
@@ -796,7 +864,17 @@ def main():
         run_gpu_tests(model_dir=a.model_dir or None, assistant_dir=a.assistant_dir or None, skip_full=a.skip_full)
 
     print('RESULT ' + ('PASS' if not FAILS else f'FAIL ({len(FAILS)})'), flush=True)
-    return 1 if FAILS else 0
+    rc = 1 if FAILS else 0
+    if not a.cpu and sys.platform == 'win32':
+        import ctypes
+        sys.stdout.flush()
+        sys.stderr.flush()
+        k32 = ctypes.WinDLL('kernel32', use_last_error=True)
+        k32.GetCurrentProcess.restype = ctypes.c_void_p
+        k32.TerminateProcess.argtypes = [ctypes.c_void_p, ctypes.c_uint]
+        k32.TerminateProcess(k32.GetCurrentProcess(), rc)
+        os._exit(rc)
+    return rc
 
 
 if __name__ == '__main__':

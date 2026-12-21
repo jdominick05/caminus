@@ -92,16 +92,182 @@ __device__ __forceinline__ void op_mgdf_emb(const Seg & sg, int tt) {
 }
 
 // ---- OP_MG_FQ4_MV16 (88): W4A16 fractional_q4 g=256 GEMV/GEMM (FP16 or BF16 act, T = 1..16) ----
-// Seg.work: 0 = FP16 activations (zero-copy target tap_buf), 1 = BF16 activations (assistant internal & lm_head).
+// For T >= 2 uses RDNA3 WMMA (f16_w32 for FP16 target tap_buf, bf16_w32 for BF16 assistant internal & lm_head)
+// directly on repack_fq4_sudot4 weights with ZERO extra repack and ONE single weight read across all T <= 16 tokens.
+// F16 (scale, offset) are applied bit-exactly per 256-col group via inline sum_x accumulation.
+// Seg.work: 0 = FP16 activations, 1 = BF16 activations.
 // Seg.rs = output_multiplier (1.0f), Seg.pad2 = bitcast float softcap (0.0f for DFlash-2).
+typedef _Float16 mgdf_f16x2  __attribute__((ext_vector_type(2)));
+typedef _Float16 mgdf_f16x16 __attribute__((ext_vector_type(16)));
+typedef short    mgdf_bf16x16 __attribute__((ext_vector_type(16)));
+typedef float    mgdf_f32x8  __attribute__((ext_vector_type(8)));
+typedef __attribute__((address_space(1))) const uint2 MgDFGU2;
+typedef __attribute__((address_space(1))) const u32x4 MgDFGU32x4;
+
+__device__ __forceinline__ uint32_t mgdf_unpack4_bf16_lo(uint32_t w, uint32_t & p1) {
+    // Low nibbles of bytes 0..3 hold consecutive cols [q0, q1, q2, q3]; bias +128.0 (0x4300) is exact in BF16.
+    p1 = 0x43004300u | ((w >> 16) & 0x0000000Fu) | ((w >> 8) & 0x000F0000u);
+    return 0x43004300u | (w & 0x0000000Fu) | ((w << 8) & 0x000F0000u);
+}
+
+__device__ __forceinline__ uint32_t mgdf_unpack4_bf16_hi(uint32_t w, uint32_t & p1) {
+    // High nibbles of bytes 0..3 hold consecutive cols [q4, q5, q6, q7]; bias +128.0 (0x4300) is exact in BF16.
+    p1 = 0x43004300u | ((w >> 20) & 0x0000000Fu) | ((w >> 12) & 0x000F0000u);
+    return 0x43004300u | ((w >> 4) & 0x0000000Fu) | ((w << 4) & 0x000F0000u);
+}
+
+__device__ __forceinline__ mgdf_f16x2 mgdf_unpack2_f16_exact(uint32_t pair_bits) {
+    // Subtract packed 1024.0h (0x6400) directly in FP16 -> EXACT [0.0h .. 15.0h] with zero bias error!
+    const mgdf_f16x2 biased = __builtin_bit_cast(mgdf_f16x2, pair_bits);
+    const mgdf_f16x2 sub1024 = {(_Float16)1024.0f, (_Float16)1024.0f};
+    return biased - sub1024;
+}
+
+__device__ __forceinline__ void mgdf_unpack8_f16(uint32_t w, uint32_t * dst4) {
+    const uint32_t p0 = 0x64006400u | (w & 0x0000000Fu) | ((w << 8) & 0x000F0000u);
+    const uint32_t p1 = 0x64006400u | ((w >> 16) & 0x0000000Fu) | ((w >> 8) & 0x000F0000u);
+    const uint32_t p2 = 0x64006400u | ((w >> 4) & 0x0000000Fu) | ((w << 4) & 0x000F0000u);
+    const uint32_t p3 = 0x64006400u | ((w >> 20) & 0x0000000Fu) | ((w >> 12) & 0x000F0000u);
+    dst4[0] = __builtin_bit_cast(uint32_t, mgdf_unpack2_f16_exact(p0));
+    dst4[1] = __builtin_bit_cast(uint32_t, mgdf_unpack2_f16_exact(p1));
+    dst4[2] = __builtin_bit_cast(uint32_t, mgdf_unpack2_f16_exact(p2));
+    dst4[3] = __builtin_bit_cast(uint32_t, mgdf_unpack2_f16_exact(p3));
+}
+
+__device__ __forceinline__ void mgdf_unpack8_bf16(uint32_t w, uint32_t * dst4) {
+    uint32_t p1, p3;
+    dst4[0] = mgdf_unpack4_bf16_lo(w, p1);
+    dst4[1] = p1;
+    dst4[2] = mgdf_unpack4_bf16_hi(w, p3);
+    dst4[3] = p3;
+}
+
+template <bool IS_BF16>
+__device__ __forceinline__ void mgdf_fq4_mv_w4a16_wmma(const MgGU32 * W, const MgGU32 * SO,
+                                                       const MgGU32x4 * xvec, MgGFW * out,
+                                                       int N, int K, int r0, int r1,
+                                                       int T, float rs, float softcap) {
+    const int tid = (int)K3TID;
+    const int wave = K3WAVE;
+    const int lane = tid & 31;
+    const int l16 = lane & 15;
+    const int hi = lane >> 4;
+    int G = K >> 8;
+    int K16 = K >> 4;
+    asm volatile("" : "+s"(G), "+s"(K16));
+
+    const MgDFGU2 * W2 = (const MgDFGU2 *)(uintptr_t)W;
+    const MgDFGU32x4 * XV = (const MgDFGU32x4 *)(uintptr_t)xvec;
+    const bool tok_valid = (l16 < T);
+    const size_t t_base = (size_t)(tok_valid ? l16 : 0) * (size_t)(K16 << 1);
+    const float bias_f = IS_BF16 ? 128.0f : 0.0f;
+
+    for (int row_base = r0; row_base < r1; row_base += 16) {
+        const int a_row = min(row_base + l16, N - 1);
+        const MgDFGU2 * wr = W2 + (size_t)a_row * (size_t)K16;
+        float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+
+        for (int g = wave; g < G; g += 8) {
+            mgdf_f32x8 dot_g = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+            const int gbase = g << 4;
+            const MgDFGU2 * wg = wr + gbase;
+            const MgDFGU32x4 * xg = XV + t_base + (gbase << 1);
+            float sum_x = 0.0f;
+
+#pragma unroll 2
+            for (int s = 0; s < 16; s++) {
+                const uint2 ww = wg[s];
+                uint32_t ap[8];
+                if constexpr (IS_BF16) {
+                    mgdf_unpack8_bf16(ww.x, ap);
+                    mgdf_unpack8_bf16(ww.y, ap + 4);
+                } else {
+                    mgdf_unpack8_f16(ww.x, ap);
+                    mgdf_unpack8_f16(ww.y, ap + 4);
+                }
+
+                uint32_t bp[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+                if (tok_valid) {
+                    const u32x4 x0 = xg[s * 2 + 0];
+                    const u32x4 x1 = xg[s * 2 + 1];
+                    bp[0] = x0[0]; bp[1] = x0[1]; bp[2] = x0[2]; bp[3] = x0[3];
+                    bp[4] = x1[0]; bp[5] = x1[1]; bp[6] = x1[2]; bp[7] = x1[3];
+#pragma unroll
+                    for (int j = 0; j < 8; j++) {
+                        const uint16_t lo16 = (uint16_t)(bp[j] & 0xFFFFu);
+                        const uint16_t hi16 = (uint16_t)(bp[j] >> 16);
+                        if constexpr (IS_BF16) {
+                            sum_x += fq4_from_bf16(lo16) + fq4_from_bf16(hi16);
+                        } else {
+                            sum_x += (float)__builtin_bit_cast(_Float16, lo16)
+                                   + (float)__builtin_bit_cast(_Float16, hi16);
+                        }
+                    }
+                }
+
+                if constexpr (IS_BF16) {
+                    const mgdf_bf16x16 av = __builtin_bit_cast(mgdf_bf16x16, *(const u32x4 (*)[2])ap);
+                    const mgdf_bf16x16 bv = __builtin_bit_cast(mgdf_bf16x16, *(const u32x4 (*)[2])bp);
+                    dot_g = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(av, bv, dot_g);
+                } else {
+                    const mgdf_f16x16 av = __builtin_bit_cast(mgdf_f16x16, *(const u32x4 (*)[2])ap);
+                    const mgdf_f16x16 bv = __builtin_bit_cast(mgdf_f16x16, *(const u32x4 (*)[2])bp);
+                    dot_g = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(av, bv, dot_g);
+                }
+            }
+
+            // Apply exact F16 (scale, offset) per 256-col group.
+#pragma unroll
+            for (int i = 0; i < 8; i++) {
+                const int rr = min(row_base + 2 * i + hi, N - 1);
+                float sc, off;
+                fq4_unpack_so(SO[(size_t)rr * (size_t)G + g], sc, off);
+                acc[i] = __builtin_fmaf(sc, __builtin_fmaf(off - bias_f, sum_x, dot_g[i]), acc[i]);
+            }
+        }
+
+        // Single-pass 8-wave merge using all 2048 floats (8 KiB) of MGDF_LDS!
+        float * lds_f = (float *)MGDF_LDS;
+#pragma unroll
+        for (int i = 0; i < 8; i++) {
+            lds_f[i * 256 + wave * 32 + lane] = acc[i];
+        }
+        __syncthreads();
+        if (tok_valid) {
+#pragma unroll
+            for (int i = 0; i < 8; i++) {
+                const int row = row_base + 2 * i + hi;
+                if (row < r1) {
+                    float tot = 0.0f;
+#pragma unroll
+                    for (int w = 0; w < 8; w++) tot += lds_f[i * 256 + w * 32 + lane];
+                    out[(size_t)l16 * (size_t)N + row] = fq4_epilogue(tot, rs, softcap);
+                }
+            }
+        }
+        __syncthreads();
+    }
+}
+
 __device__ __forceinline__ void op_mgdf_fq4_mv16(const Seg & sg, int t) {
     t = (int)__builtin_amdgcn_readfirstlane(t);
     const int r0 = t * sg.rows_per_task;
     const int r1 = min(sg.N, r0 + sg.rows_per_task);
     const float softcap = __builtin_bit_cast(float, sg.pad2);
-    fq4_mv_w4a16((const MgGU32 *)(uintptr_t)sg.W, (const MgGU32 *)(uintptr_t)sg.gs,
-                 (const MgGU32x4 *)(uintptr_t)sg.a, (MgGFW *)(uintptr_t)sg.y,
-                 sg.N, sg.K, r0, r1, mgdf_T(sg), sg.work != 0, sg.rs, softcap);
+    const int T = mgdf_T(sg);
+    if (T <= 1) {
+        fq4_mv_w4a16((const MgGU32 *)(uintptr_t)sg.W, (const MgGU32 *)(uintptr_t)sg.gs,
+                     (const MgGU32x4 *)(uintptr_t)sg.a, (MgGFW *)(uintptr_t)sg.y,
+                     sg.N, sg.K, r0, r1, T, sg.work != 0, sg.rs, softcap);
+    } else if (sg.work != 0) {
+        mgdf_fq4_mv_w4a16_wmma<true>((const MgGU32 *)(uintptr_t)sg.W, (const MgGU32 *)(uintptr_t)sg.gs,
+                                     (const MgGU32x4 *)(uintptr_t)sg.a, (MgGFW *)(uintptr_t)sg.y,
+                                     sg.N, sg.K, r0, r1, T, sg.rs, softcap);
+    } else {
+        mgdf_fq4_mv_w4a16_wmma<false>((const MgGU32 *)(uintptr_t)sg.W, (const MgGU32 *)(uintptr_t)sg.gs,
+                                      (const MgGU32x4 *)(uintptr_t)sg.a, (MgGFW *)(uintptr_t)sg.y,
+                                      sg.N, sg.K, r0, r1, T, sg.rs, softcap);
+    }
 }
 
 // ---- OP_MGDF_RMS_NORM (90): Standard Qwen3 RMSNorm (* w, NOT 1+w, eps=1e-5) ----

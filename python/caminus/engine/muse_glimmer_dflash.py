@@ -30,7 +30,7 @@ from . import k3, upload
 
 MODULE = 'dec_mg_dflash'
 RING = ref_df.RING_SIZE   # 4096 rows per drafter layer (>= window 2048 + 2 * 16)
-DEFAULT_T = 16            # official block_size = 16 (1 anchor + up to 15 drafts); configurable 2..16
+DEFAULT_T = 8             # default block_size = 8 (1 anchor + 7 drafts); configurable 2..16 (toggle T=16)
 CHUNK = k3.MGDF_CHUNK     # 4096 ids per OP_MGDF_TOPK scan chunk
 MERGE_MAX = k3.MGDF_MERGE_MAX
 
