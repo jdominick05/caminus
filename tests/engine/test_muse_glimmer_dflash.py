@@ -403,12 +403,42 @@ def run_cpu_tests(assistant_dir=None, model_dir=None, real_e2e=False):
     check(got_hi == want_gen and st_hi['accepted'] >= 15 and st_hi['rounds'] <= 6,
           f'spec_high_accept: 24/24 exact with partial+full accepts (rounds={st_hi["rounds"]}, accepted={st_hi["accepted"]}/{st_hi["drafted"]})')
 
-    # Stop token truncation test
+    # Stop token truncation test (mid-block stop must truncate state/stats BEFORE committing!)
     stop_tok = want_gen[9]
     tgt_st = ref_mg.MuseGlimmerRef(tgt_cfg, tgt_w, ring_size=32, max_ctx=128)
     sess_st = MuseGlimmerDFlashSession(tgt_st, OracleDrafter(want_gen, k_max=7), k=7)
-    got_st, _ = sess_st.generate(prompt, max_new_tokens=24, stop_ids=(stop_tok,), prefill_chunk=6)
-    check(got_st == want_gen[:10], f'spec_stop_id: cleanly truncates at first stop token (len={len(got_st)})')
+    got_st, st_st = sess_st.generate(prompt, max_new_tokens=24, stop_ids=(stop_tok,), prefill_chunk=6)
+    check(got_st == want_gen[:10]
+          and st_st['emitted'] == len(got_st) - 1
+          and st_st['accepted'] + st_st['rounds'] == st_st['emitted']
+          and sess_st.pos == len(prompt) + len(got_st) - 1,
+          f'spec_stop_id: cleanly truncates at first stop token before commit (len={len(got_st)}, '
+          f'emitted={st_st["emitted"]}, pos={sess_st.pos})')
+
+    # Ambiguous [L, L, D] raw tensor refused unless layout is explicit; adapter works inside MuseGlimmerDFlashSession
+    tgt_ad = ref_mg.MuseGlimmerRef(tgt_cfg, tgt_w, ring_size=32, max_ctx=128)
+    df_ad_ref = ref_df.MuseGlimmerDFlashRef.from_target_ref(asst_cfg, asst_w, tgt_ad, ring_size=64)
+    df_ad_ref.path = 'stub-ref'
+    df_ad_ref.dx = 0
+    df_ad_ref.mib = 0.0
+    df_ad_ref.token = 0
+    df_ad_ref.ring = df_ad_ref.ring_size
+    df_ad_ref.window = df_ad_ref.W
+    df_ad_ref.T = df_ad_ref.block_size
+    df_ad_ref.row_bytes = 2 * df_ad_ref.nkv * df_ad_ref.hd * 2
+    df_ad_ref.ring_tags = RingSlots(df_ad_ref.ring, df_ad_ref.window, df_ad_ref.T)
+    df_ad_wrap = MuseGlimmerDFlashDrafter(df_ad_ref)
+    got_ad, _ = MuseGlimmerDFlashSession(tgt_ad, df_ad_wrap, k=7).generate(prompt, max_new_tokens=8, prefill_chunk=6)
+    check(got_ad == want_gen[:8], 'adapter_session: MuseGlimmerDFlashDrafter usable directly in MuseGlimmerDFlashSession')
+
+    nl_a = len(df_ad_wrap.layers_tgt)
+    ambig_t = torch.zeros((nl_a, nl_a, 8), dtype=torch.bfloat16)
+    ambig_refused = False
+    try:
+        df_ad_wrap.inject_chunk(ambig_t, 0, nl_a)
+    except ValueError:
+        ambig_refused = True
+    check(ambig_refused, f'adapter_layout_guard: refuses ambiguous [{nl_a}, {nl_a}, D] raw tensor without layout=')
 
     # 6. RingSlots negative controls (StaleRingError) & MuseGlimmerDFlashDrafter host adapter
     rs = RingSlots(ring=64, window=16, T=8)

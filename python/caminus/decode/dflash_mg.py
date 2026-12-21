@@ -50,9 +50,16 @@ class MuseGlimmerDFlashDrafter:
     row_bytes = property(lambda s: s.d.row_bytes)
     dx = property(lambda s: s.d.dx)
     T = property(lambda s: s.d.T)
+    k = property(lambda s: int(getattr(s.d, 'k', s.d.T - 1)))
+    layers_tgt = property(lambda s: tuple(getattr(s.d, 'layers_tgt', ())))
     mib = property(lambda s: s.d.mib)
     token = property(lambda s: int(s.d.token))
     ring_tags = property(lambda s: s.d.ring_tags)
+
+    def draft(self, last, n0, k=None):
+        """Delegate directly to the underlying drafter (keeps adapter usable in MuseGlimmerDFlashSession)."""
+        k_run = self.k if k is None else int(k)
+        return self.d.draft(int(last), int(n0), k=k_run)
 
     # -- Feeding target features -------------------------------------------------------------------
 
@@ -82,7 +89,36 @@ class MuseGlimmerDFlashDrafter:
         self.d.inject(i0, feats)
         self._record_interval(i0, n)
 
-    def take_pass(self, i0, n, toks, src):
+    def _inject_raw_tensor(self, pos0, n, t, layout):
+        nl = len(self.d.layers_tgt)
+        if t.ndim != 3:
+            raise ValueError(f'MuseGlimmerDFlashDrafter: expected 3D tensor, got shape {tuple(t.shape)}')
+        if layout == 'taps':
+            self.inject_taps(pos0, t[:n])
+            return
+        if layout == 'features':
+            self.inject(pos0, t[:, :n])
+            return
+        if layout is not None:
+            raise ValueError(f'MuseGlimmerDFlashDrafter: unknown layout {layout!r} (expected "taps", "features", or None)')
+        is_taps = (t.shape[1] == nl and t.shape[0] >= n)
+        is_feats = (t.shape[0] == nl and t.shape[1] >= n)
+        if is_taps and is_feats:
+            raise ValueError(
+                f'MuseGlimmerDFlashDrafter: ambiguous tensor shape {tuple(t.shape)} for n={n}, '
+                f'n_layers={nl}; pass layout="taps" or layout="features"'
+            )
+        if is_taps:
+            self.inject_taps(pos0, t[:n])
+        elif is_feats:
+            self.inject(pos0, t[:, :n])
+        else:
+            raise ValueError(
+                f'MuseGlimmerDFlashDrafter: tensor shape {tuple(t.shape)} does not match '
+                f'n={n}, n_layers={nl}'
+            )
+
+    def take_pass(self, i0, n, toks, src, layout=None):
         """Session/cache hook after a verify pass on target `src`."""
         n = int(n)
         if n <= 0:
@@ -93,24 +129,23 @@ class MuseGlimmerDFlashDrafter:
             return
         feats = getattr(src, 'features', None)
         if feats is not None:
-            if feats.ndim == 3 and feats.shape[1] == len(self.d.layers_tgt):
+            if layout == 'taps':
                 self.inject_taps(i0, feats[:n])
-            else:
+            elif layout == 'features':
                 self.inject(i0, feats[:, :n])
+            else:
+                self._inject_raw_tensor(i0, n, feats, None)
 
     def fill_chunk(self, h, toks, p0):
         """MTP hook (no-op for DFlash-2, which consumes layer taps via inject_chunk/inject_taps)."""
 
-    def inject_chunk(self, src, a, n):
+    def inject_chunk(self, src, a, n, layout=None):
         """Prefill per-chunk hook for positions a .. a + n - 1."""
         a, n = int(a), int(n)
         if n <= 0:
             return
         if isinstance(src, torch.Tensor):
-            if src.ndim == 3 and src.shape[1] == len(self.d.layers_tgt):
-                self.inject_taps(a, src[:n])
-            else:
-                self.inject(a, src[:, :n])
+            self._inject_raw_tensor(a, n, src, layout)
             return
         taps = getattr(src, 'tap_buf', None)
         if taps is not None:
@@ -118,10 +153,12 @@ class MuseGlimmerDFlashDrafter:
             return
         feats = getattr(src, 'features', None)
         if feats is not None:
-            if feats.ndim == 3 and feats.shape[1] == len(self.d.layers_tgt):
+            if layout == 'taps':
                 self.inject_taps(a, feats[:n])
-            else:
+            elif layout == 'features':
                 self.inject(a, feats[:, :n])
+            else:
+                self._inject_raw_tensor(a, n, feats, None)
 
     def prefill(self, toks, n_h):
         """All passes and prefill chunks already injected their features."""
@@ -393,9 +430,19 @@ class MuseGlimmerDFlashSession:
             j += 1
         bonus = int(preds[j])
         emitted = drafts[:j] + [bonus]
-        n_acc_pos = j + 1
+        accepted = j
+        stopped = False
+        if stop:
+            for idx, tok in enumerate(emitted):
+                if tok in stop:
+                    emitted = emitted[:idx + 1]
+                    accepted = idx
+                    bonus = int(tok)
+                    stopped = True
+                    break
+        n_acc_pos = accepted + 1
 
-        # Rewind target SWA + Global KV cleanly to n0 + j + 1 and inject ONLY accepted target taps!
+        # Rewind target SWA + Global KV cleanly and inject ONLY accepted target taps!
         self.target.set_pos(n0 + n_acc_pos)
         _drafter_inject_taps(self.drafter, n0, taps[:n_acc_pos])
 
@@ -403,18 +450,10 @@ class MuseGlimmerDFlashSession:
         self.anchor = bonus
         self.stats['rounds'] += 1
         self.stats['drafted'] += k_run
-        self.stats['accepted'] += j
+        self.stats['accepted'] += accepted
         self.stats['emitted'] += len(emitted)
 
-        stopped = False
-        if stop:
-            for idx, tok in enumerate(emitted):
-                if tok in stop:
-                    emitted = emitted[:idx + 1]
-                    stopped = True
-                    break
-
-        return dict(emitted=emitted, drafts=drafts, accepted=j, bonus=bonus, stopped=stopped)
+        return dict(emitted=emitted, drafts=drafts, accepted=accepted, bonus=bonus, stopped=stopped)
 
     def generate(self, prompt_ids, max_new_tokens, stop_ids=(), k=None, prefill_chunk=16):
         """Prefill + speculative greedy decode up to max_new_tokens. Returns (generated_ids, summary_stats)."""
