@@ -1532,11 +1532,12 @@ class MuseGlimmer(Arch):
         from .engine.muse_glimmer import MuseGlimmerEngine as E
         from .prefill.muse_glimmer import MuseGlimmerPrefill
         dpath = self._dflash(opt)
-        spec_T = int(T or opt.get('dflash_block_size') or self.DFLASH_T)
-        if not 2 <= spec_T <= self.PREFILL_CHUNK:
-            raise ValueError(f'MuseGlimmer: DFlash block size T={spec_T} outside 2..{self.PREFILL_CHUNK}')
         extra = 0.0
+        spec_T = None
         if dpath is not None:
+            spec_T = int(T or opt.get('dflash_block_size') or self.DFLASH_T)
+            if not 2 <= spec_T <= self.PREFILL_CHUNK:
+                raise ValueError(f'MuseGlimmer: DFlash block size T={spec_T} outside 2..{self.PREFILL_CHUNK}')
             from .engine.muse_glimmer_dflash import MuseGlimmerDFlash
             from .decode.dflash_mg import MuseGlimmerDFlashDrafter
             extra = MuseGlimmerDFlash.need_mib(dpath, T=spec_T)

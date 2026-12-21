@@ -467,22 +467,21 @@ def main(argv=None):
         return 2
     # the cards, chosen before the GPU runtime starts (D-292; caminus.device.host): by PCI address, the bigger card first for a
     # two-card model; HIP_VISIBLE_DEVICES, when given, limits the choice and is rewritten into the engine's order
-    if sys.platform != 'win32':
-        from ..device import host as _host
-        keep_default_draft(A, opt, lambda fits: _host.place(A.cards, fits=fits, split_of=A.split))
-        try:
-            pl = _host.place(A.cards, fits=lambda cs: A.fits(opt, cs), split_of=A.split, explain=lambda g: A.need_text(opt, g))
-            pl_extra = A.placement_extra(opt, pl['cards'])   # (decided once here; build reads it back: the drafter's card)
-        except (_host.PlacementError, ValueError) as e:     # (ValueError: a refusal raised while fitting, e.g. no MTP block)
-            print(f'caminus serve: {e}', file=sys.stderr)
-            return 2
-        os.environ['HIP_VISIBLE_DEVICES'] = pl['hip_visible']
-        opt['placement'] = dict(cards=[c['pci'] for c in pl['cards']], names=[c['label'] for c in pl['cards']], split=pl['split'],
-                                **pl_extra)
-        print(f"caminus serve: cards {pl['note']} (HIP_VISIBLE_DEVICES={pl['hip_visible']})"
-              + (f", drafter on card {opt['placement']['draft_card']}" if 'draft_card' in opt['placement'] else ''), flush=True)
-    else:
+    if sys.platform == 'win32':
         opt['hw_root'] = ''
+    from ..device import host as _host
+    keep_default_draft(A, opt, lambda fits: _host.place(A.cards, fits=fits, split_of=A.split))
+    try:
+        pl = _host.place(A.cards, fits=lambda cs: A.fits(opt, cs), split_of=A.split, explain=lambda g: A.need_text(opt, g))
+        pl_extra = A.placement_extra(opt, pl['cards'])   # (decided once here; build reads it back: the drafter's card)
+    except (_host.PlacementError, ValueError) as e:     # (ValueError: a refusal raised while fitting, e.g. no MTP block)
+        print(f'caminus serve: {e}', file=sys.stderr)
+        return 2
+    os.environ['HIP_VISIBLE_DEVICES'] = pl['hip_visible']
+    opt['placement'] = dict(cards=[c['pci'] for c in pl['cards']], names=[c['label'] for c in pl['cards']], split=pl['split'],
+                            **pl_extra)
+    print(f"caminus serve: cards {pl['note']} (HIP_VISIBLE_DEVICES={pl['hip_visible']})"
+          + (f", drafter on card {opt['placement']['draft_card']}" if 'draft_card' in opt['placement'] else ''), flush=True)
     from .server import K3Server, set_process_name
     if sys.platform != 'win32':
         set_process_name('caminus')                  # on the main thread, before any thread starts

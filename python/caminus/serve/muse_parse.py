@@ -331,8 +331,12 @@ class MuseGlimmerOutputParser:
             self.state = S_DONE
             return
         if low == 'self':
-            self._need_r_sep = bool(self.msg.reasoning_content)
-            self.state = S_REASONING
+            if self.thinking:
+                self._need_r_sep = bool(self.msg.reasoning_content)
+                self.state = S_REASONING
+            else:
+                self._need_c_sep = bool(self.msg.order and self.msg.order[-1][0] == 'text')
+                self.state = S_CONTENT
         elif low in ('commentary', 'user', ''):
             self._need_c_sep = bool(self.msg.order and self.msg.order[-1][0] == 'text')
             self.state = S_CONTENT

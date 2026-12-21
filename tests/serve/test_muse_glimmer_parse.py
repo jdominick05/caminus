@@ -946,6 +946,13 @@ class TestMuseGlimmerParser(unittest.TestCase):
         for ctrl in (START_TAG, MSG_TAG, EOM_TAG, EOT_TAG, END_TEXT_TAG, 'to=read_file'):
             self.assertNotIn(ctrl, p_none.msg.content)
 
+        # thinking=False routes to=self into content instead of reasoning_content
+        p_nothink = MuseGlimmerOutputParser(SAMPLE_TOOLS, thinking=False)
+        p_nothink.feed(' to=self<|message|>No think channel.<|eom|><|start|>assistant to=user<|message|>Answer.')
+        p_nothink.finish()
+        self.assertEqual(p_nothink.msg.reasoning_content, '')
+        self.assertEqual(p_nothink.msg.content, 'No think channel.\n\nAnswer.')
+
     def test_truncation_cut_calls_and_malformed_recovery(self):
         # 1. Cut mid-parameter at EOF -> cut=True, complete=False, partial value dropped, valid JSON
         cut_raw = (
