@@ -82,6 +82,8 @@ build_one() {   # build_one NAME SOURCE [-DMACRO[=VALUE] ...]: build/NAME.hsaco 
     dec_q35m|dec_q35m_kvq8*) extra=(-mllvm -amdgpu-sched-strategy=max-memory-clause); std=c++17 ;;
     # the own decode modules: the GGUF builds' scheduler, no ggml headers
     dec_q3m|dec_q3m_*|dec_q35_*) extra=(-mllvm -amdgpu-sched-strategy=max-ilp); std=c++17 ;;
+    # Muse-Glimmer own decode / verify modules: max-ilp scheduler, C++17, zero ggml headers
+    dec_muse_glimmer*) extra=(-mllvm -amdgpu-sched-strategy=max-ilp); std=c++17 ;;
     # pf_q3m_mm / pf_q35m_mm (the 30B's and the 35B's wide prefill GEMM tiles): max-ilp too (a 2048-token chunk's
     # 30B Q4_K GEMMs 216 -> 205 ms, the 35B's Q2_0 experts 92.3 -> 91.6 ms; the same bits); pf_q3m and pf_q35m
     # stay on the default scheduler (their narrow GEMMs and attention spill under max-ilp)

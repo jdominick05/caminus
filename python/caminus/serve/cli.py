@@ -213,8 +213,12 @@ class LoadingSession:
 
 
 def eos_ids_of(tok):
-    """the ids that end a generation, from the model's own vocabulary: its eos (<|im_end|>) and <|endoftext|> (the Coder and
-    Qwen3.6 / AREX-2: 248046, 248044; Qwen3-Coder-Next's 151,936-token vocabulary: 151645, 151643)"""
+    """the ids that end a generation, from the model's own vocabulary: prefers tok.eos_ids when the tokenizer declares
+    multiple stop ids (e.g. Muse-Glimmer's [200001, 200008] for <|end_of_text|> and <|eot|>), else falls back to
+    (tok.eos_id, tok.special['<|endoftext|>']) (the Coder and Qwen3.6 / AREX-2: 248046, 248044; Qwen3-Coder-Next: 151645, 151643)."""
+    multi = getattr(tok, 'eos_ids', None)
+    if multi:
+        return tuple(dict.fromkeys(int(i) for i in multi if i is not None and i >= 0))
     return tuple(dict.fromkeys(i for i in (tok.eos_id, tok.special.get('<|endoftext|>')) if i is not None and i >= 0))
 
 

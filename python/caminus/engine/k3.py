@@ -479,6 +479,25 @@ HGRN_BIT_OP_NAMES = {
 HGRN_BIT_OPS = {OP_NOP} | set(HGRN_BIT_OP_NAMES)
 HGRN_BIT_MODULES = ('dec_hgrn_bit',)
 MODULE_CAPS.update({m: frozenset({('HGRN_BIT', n) for n in HGRN_BIT_OP_NAMES.values()}) for m in HGRN_BIT_MODULES})
+
+# Muse-Glimmer-1.5-30B-INT4 persistent K3 ops (kernels/ops_muse_glimmer.h, kernels/dec_muse_glimmer.hip):
+# ops 80..88 (disjoint from dec_core 0..57 and HGRNBit 60..72). dec_muse_glimmer_ver compiles K3_MG_VER (T = 1..16).
+OP_MG_EMB, OP_MG_RMS_QUANT, OP_MG_FQ4_MV, OP_MG_QK_ROPE_KV = 80, 81, 82, 83
+OP_MG_ATTN_SWA, OP_MG_ATTN_GLOBAL_Q4, OP_MG_GATE_QUANT, OP_MG_SWIGLU_QUANT, OP_MG_FQ4_MV16 = 84, 85, 86, 87, 88
+MG_OP_NAMES = {
+    OP_MG_EMB: 'EMB', OP_MG_RMS_QUANT: 'RMS_QUANT', OP_MG_FQ4_MV: 'FQ4_MV', OP_MG_QK_ROPE_KV: 'QK_ROPE_KV',
+    OP_MG_ATTN_SWA: 'ATTN_SWA', OP_MG_ATTN_GLOBAL_Q4: 'ATTN_GLOBAL_Q4', OP_MG_GATE_QUANT: 'GATE_QUANT',
+    OP_MG_SWIGLU_QUANT: 'SWIGLU_QUANT', OP_MG_FQ4_MV16: 'FQ4_MV16',
+}
+MG_OPS = frozenset(MG_OP_NAMES) | {OP_NOP}
+MG_VER_MODULES = ('dec_muse_glimmer_ver',)
+MG_MODULES = ('dec_muse_glimmer', 'dec_muse_glimmer_ver', 'dec_muse_glimmer_trace')
+MG_ACT_META_BYTES = 336   # = sizeof(MgActMeta) in kernels/quant_fq4.h
+MG_KV_HEAD_BYTES = 80     # = sizeof(MgKvFq4Head) in kernels/quant_fq4.h
+MG_KV_ROW_BYTES = 320     # = sizeof(MgKvFq4Row) in kernels/quant_fq4.h
+MG_MAX_VER_T = 16         # = MG_MAX_VER_T in kernels/quant_fq4.h
+_CAPS_MG = frozenset({('MG', n) for n in MG_OP_NAMES.values()})
+MODULE_CAPS.update({m: _CAPS_MG for m in MG_MODULES})
 # whitelisted pairs whose device code is not built yet: tapes using them build, runs refuse (an unknown op is a nop on the
 # device). Empty since S2 (OP_BF16_MV)
 PENDING = {}
@@ -509,7 +528,31 @@ def seg_kind(sg):
     if sg.op in QSA_OPS: return ('QSA', QSA_OPS[sg.op])
     if sg.op in ATTN_SPLIT_OPS: return ('ATTN', ATTN_SPLIT_OPS[sg.op])
     if sg.op in HGRN_BIT_OP_NAMES: return ('HGRN_BIT', HGRN_BIT_OP_NAMES[sg.op])
+    if sg.op in MG_OP_NAMES: return ('MG', MG_OP_NAMES[sg.op])
     return None
+
+
+class MgRmsQuantDesc(ctypes.Structure):
+    """Host mirror of struct MgRmsQuantDesc in kernels/ops_muse_glimmer.h (88 bytes)."""
+    _fields_ = [
+        ('x_res', ctypes.c_void_p),
+        ('delta', ctypes.c_void_p),
+        ('post_w', ctypes.c_void_p),
+        ('norm_w', ctypes.c_void_p),
+        ('h_tmp', ctypes.c_void_p),
+        ('qa_out', ctypes.c_void_p),
+        ('meta_out', ctypes.c_void_p),
+        ('tap_out', ctypes.c_void_p),
+        ('post_eps', ctypes.c_float),
+        ('norm_eps', ctypes.c_float),
+        ('tap_stride', ctypes.c_int32),
+        ('tap_offset', ctypes.c_int32),
+        ('flags', ctypes.c_int32),
+        ('pad', ctypes.c_int32),
+    ]
+
+
+assert ctypes.sizeof(MgRmsQuantDesc) == 88, ctypes.sizeof(MgRmsQuantDesc)
 
 
 class Seg(ctypes.Structure):
@@ -626,6 +669,7 @@ def module_for(module, T):
     elif T > 1 and module == 'dec_q35m_hh' and os.environ.get('K3_MT', '1') != '0': m = 'dec_q35m_hh_ver'
     elif T > 1 and module == 'dec_q35m_gg' and os.environ.get('K3_MT', '1') != '0': m = 'dec_q35m_gg_ver'
     elif T > 1 and module == 'dec_q35_arex' and os.environ.get('K3_MT', '1') != '0': m = 'dec_q35_arex_ver'
+    elif T > 1 and module == 'dec_muse_glimmer': m = 'dec_muse_glimmer_ver'
     if os.environ.get('K3_QSA_ENTRY') == '1' and m in QSA_OF: m = QSA_OF[m]
     return m
 
@@ -2012,6 +2056,165 @@ class Engine:
                              out2.data_ptr(), 0.0, N, 1, 0, 0, -1, 0, 0))
         return len(self.segs) - 1
 
+    # ---- Muse-Glimmer-1.5-30B-INT4 ops (kernels/ops_muse_glimmer.h, dec_muse_glimmer{,_ver}) ----
+    def mg_emb(self, w_packed, w_so, tok_ids, x_out, vocab, D, eps=1e-5, apply_norm=True, dep=-1, team=-1):
+        """OP_MG_EMB: raw fractional_q4 g=256 embedding lookup + optional weightless RMSNorm (apply_norm=True for target,
+        False for raw un-normed DFlash-2 lookup)."""
+        if D % 256 != 0:
+            raise ValueError(f'mg_emb: D={D} must be a multiple of 256')
+        assert x_out.dtype == torch.float32 and x_out.numel() >= self.T * D
+        assert tok_ids.dtype == torch.int32 and tok_ids.numel() >= self.T
+        self.keep += [w_packed, w_so, tok_ids, x_out]
+        self.segs.append(Seg(OP_MG_EMB, self.T, dep, 1, w_packed.data_ptr(), w_so.data_ptr(), None,
+                             tok_ids.data_ptr(), x_out.data_ptr(), float(eps), int(vocab), int(D),
+                             1, int(bool(apply_norm)), team, 0, 0))
+        return len(self.segs) - 1
+
+    def mg_rms_quant(self, x_res, norm_w, h_tmp, qa_out, meta_out, D, norm_eps=1e-5, centered=True,
+                     delta=None, post_w=None, post_eps=1e-8, tap_out=None, tap_stride=0, tap_offset=0,
+                     dep=-1, team=-1):
+        """OP_MG_RMS_QUANT: optional residual add (CenteredRMSNorm(delta, post_w, post_eps)) + optional fp16 tap copy
+        + RMSNorm (centered=True -> *(1+w), False -> *w for final norm) -> dynamic RTNE int8 + sum_qa[D/256]."""
+        if D % 256 != 0 or D // 256 > 80:
+            raise ValueError(f'mg_rms_quant: D={D} must be a multiple of 256 and <= 20480')
+        if (delta is None) != (post_w is None):
+            raise ValueError('mg_rms_quant: delta and post_w must both be provided or both None')
+        assert x_res.dtype == torch.float32 and x_res.numel() >= self.T * D
+        assert qa_out.dtype == torch.int8 and qa_out.numel() >= self.T * D
+        assert meta_out.numel() * meta_out.element_size() >= self.T * MG_ACT_META_BYTES
+        desc = MgRmsQuantDesc(
+            x_res=x_res.data_ptr(),
+            delta=0 if delta is None else delta.data_ptr(),
+            post_w=0 if post_w is None else post_w.data_ptr(),
+            norm_w=norm_w.data_ptr(),
+            h_tmp=h_tmp.data_ptr(),
+            qa_out=qa_out.data_ptr(),
+            meta_out=meta_out.data_ptr(),
+            tap_out=0 if tap_out is None else tap_out.data_ptr(),
+            post_eps=float(post_eps),
+            norm_eps=float(norm_eps),
+            tap_stride=int(tap_stride),
+            tap_offset=int(tap_offset),
+            flags=1 if centered else 0,
+            pad=0,
+        )
+        desc_dev = torch.frombuffer(bytearray(bytes(desc)), dtype=torch.uint8).to(device=x_res.device)
+        self.keep += [x_res, norm_w, h_tmp, qa_out, meta_out, desc_dev]
+        if delta is not None:
+            self.keep += [delta, post_w]
+        if tap_out is not None:
+            self.keep.append(tap_out)
+        self.segs.append(Seg(OP_MG_RMS_QUANT, self.T, dep, 1, None, None, None, None, None,
+                             0.0, int(D), int(D), 1, 0, team, 0, 0, 0, desc_dev.data_ptr()))
+        return len(self.segs) - 1
+
+    def mg_fq4_mv(self, w_packed, w_so, qa, meta, out, N, K, rows_per_task=32, rs=1.0, softcap=0.0,
+                  dep=-1, team=-1):
+        """OP_MG_FQ4_MV: W4A8 fractional_q4 g=256 matvec (T=1) / multi-token verify (T=1..16) with optional
+        output_multiplier (rs) and final_logit_softcapping (softcap > 0 -> softcap * tanh(v / softcap))."""
+        if K % 256 != 0 or N < 1 or rows_per_task < 1:
+            raise ValueError(f'mg_fq4_mv: invalid shape N={N}, K={K}, rows_per_task={rows_per_task}')
+        assert qa.dtype == torch.int8 and qa.numel() >= self.T * K and qa.data_ptr() % 8 == 0
+        assert out.dtype == torch.float32 and out.numel() >= self.T * N
+        assert meta.numel() * meta.element_size() >= self.T * MG_ACT_META_BYTES
+        sc_bits = int(np.array([softcap], dtype=np.float32).view(np.int32)[0])
+        self.keep += [w_packed, w_so, qa, meta, out]
+        self.segs.append(Seg(OP_MG_FQ4_MV, (int(N) + int(rows_per_task) - 1) // int(rows_per_task), dep,
+                             int(rows_per_task), w_packed.data_ptr(), w_so.data_ptr(), qa.data_ptr(), None,
+                             out.data_ptr(), float(rs), int(N), int(K), 1, 0, team, 0, sc_bits, 0, meta.data_ptr()))
+        return len(self.segs) - 1
+
+    def mg_fq4_mv16(self, w_packed, w_so, x16, out, N, K, is_bf16=False, rows_per_task=32, rs=1.0, softcap=0.0,
+                    dep=-1, team=-1):
+        """OP_MG_FQ4_MV16: W4A16 weight-only fractional_q4 g=256 GEMV/GEMM (FP16 or BF16 act, for #515 DFlash-2)."""
+        if K % 256 != 0 or N < 1 or rows_per_task < 1:
+            raise ValueError(f'mg_fq4_mv16: invalid shape N={N}, K={K}, rows_per_task={rows_per_task}')
+        want_dt = torch.bfloat16 if is_bf16 else torch.float16
+        assert x16.dtype == want_dt and x16.numel() >= self.T * K and x16.data_ptr() % 16 == 0
+        assert out.dtype == torch.float32 and out.numel() >= self.T * N
+        sc_bits = int(np.array([softcap], dtype=np.float32).view(np.int32)[0])
+        self.keep += [w_packed, w_so, x16, out]
+        self.segs.append(Seg(OP_MG_FQ4_MV16, (int(N) + int(rows_per_task) - 1) // int(rows_per_task), dep,
+                             int(rows_per_task), w_packed.data_ptr(), w_so.data_ptr(), x16.data_ptr(), None,
+                             out.data_ptr(), float(rs), int(N), int(K), 1, int(bool(is_bf16)), team, 0, sc_bits))
+        return len(self.segs) - 1
+
+    def mg_qk_rope_kv(self, qkvg, kv_cache, pos, nh, nkv, hd, qkvg_stride, qk_scale=3.87, eps=1e-5,
+                      is_global=False, rope_inv_freq=None, ring_mask=4095, dep=-1, team=-1):
+        """OP_MG_QK_ROPE_KV: weightless QK-norm (Q*3.87, K*1.0) + SWA (rotate_half RoPE + BF16 ring) or
+        Global NoPE (no RoPE + fractional_q4 g=32 KV quant & append)."""
+        if hd != 128 or nh % nkv != 0:
+            raise ValueError(f'mg_qk_rope_kv: requires hd=128 and nh % nkv == 0 (got nh={nh}, nkv={nkv}, hd={hd})')
+        if not is_global:
+            if rope_inv_freq is None or rope_inv_freq.numel() < hd // 2:
+                raise ValueError('mg_qk_rope_kv: SWA layer requires rope_inv_freq[64]')
+            if (ring_mask + 1) & ring_mask != 0:
+                raise ValueError(f'mg_qk_rope_kv: ring_mask={ring_mask} must be power-of-two minus 1')
+        else:
+            row_bytes = 2 * int(nkv) * MG_KV_HEAD_BYTES
+            rows = (kv_cache.numel() * kv_cache.element_size()) // row_bytes
+            self._guard_pos(pos, rows)
+        eps_bits = int(np.array([eps], dtype=np.float32).view(np.int32)[0])
+        self.keep += [qkvg, kv_cache, pos] + ([] if rope_inv_freq is None else [rope_inv_freq])
+        self.segs.append(Seg(OP_MG_QK_ROPE_KV, self.T, dep, 1, None,
+                             None if rope_inv_freq is None else rope_inv_freq.data_ptr(),
+                             qkvg.data_ptr(), pos.data_ptr(), kv_cache.data_ptr(), float(qk_scale),
+                             int(nh), int(hd), eps_bits, int(bool(is_global)), team, int(nkv), int(qkvg_stride),
+                             0, 0 if is_global else int(ring_mask)))
+        return len(self.segs) - 1
+
+    def mg_attn_swa(self, qkvg, ring_cache, pos, attn_out, nh, nkv, hd, qkvg_stride,
+                    window=2048, ring_mask=4095, scale=None, dep=-1, team=-1):
+        """OP_MG_ATTN_SWA: causal sliding-window attention over BF16 ring [max(0, p - W + 1), p]."""
+        if hd != 128 or nh % nkv != 0:
+            raise ValueError(f'mg_attn_swa: requires hd=128 and nh % nkv == 0')
+        if scale is None:
+            scale = 1.0 / (float(hd) ** 0.5)
+        self.keep += [qkvg, ring_cache, pos, attn_out]
+        self.segs.append(Seg(OP_MG_ATTN_SWA, self.T * int(nh), dep, 1, ring_cache.data_ptr(), None,
+                             qkvg.data_ptr(), pos.data_ptr(), attn_out.data_ptr(), float(scale),
+                             int(nh), int(hd), int(qkvg_stride), 0, team, int(nkv), int(window),
+                             0, int(ring_mask)))
+        return len(self.segs) - 1
+
+    def mg_attn_global_q4(self, qkvg, kv_cache, pos, attn_out, nh, nkv, hd, qkvg_stride,
+                          scale=None, dep=-1, team=-1):
+        """OP_MG_ATTN_GLOBAL_Q4: causal full attention over Global NoPE fractional_q4 g=32 KV cache [0, p]."""
+        if hd != 128 or nh % nkv != 0:
+            raise ValueError(f'mg_attn_global_q4: requires hd=128 and nh % nkv == 0')
+        if scale is None:
+            scale = 1.0 / (float(hd) ** 0.5)
+        row_bytes = 2 * int(nkv) * MG_KV_HEAD_BYTES
+        rows = (kv_cache.numel() * kv_cache.element_size()) // row_bytes
+        self._guard_pos(pos, rows)
+        self.keep += [qkvg, kv_cache, pos, attn_out]
+        self.segs.append(Seg(OP_MG_ATTN_GLOBAL_Q4, self.T * int(nh), dep, 1, kv_cache.data_ptr(), None,
+                             qkvg.data_ptr(), pos.data_ptr(), attn_out.data_ptr(), float(scale),
+                             int(nh), int(hd), int(qkvg_stride), 0, team, int(nkv), 0))
+        return len(self.segs) - 1
+
+    def mg_gate_quant(self, attn_out, qkvg, h_tmp, qa_out, meta_out, M, qkvg_stride, gate_offset,
+                      dep=-1, team=-1):
+        """OP_MG_GATE_QUANT: attn_out * sigmoid(gate) -> dynamic RTNE int8 + sum_qa[M/256]."""
+        if M % 256 != 0 or M // 256 > 80:
+            raise ValueError(f'mg_gate_quant: M={M} must be a multiple of 256 and <= 20480')
+        self.keep += [attn_out, qkvg, h_tmp, qa_out, meta_out]
+        self.segs.append(Seg(OP_MG_GATE_QUANT, self.T, dep, 1, qkvg.data_ptr(), h_tmp.data_ptr(),
+                             attn_out.data_ptr(), None, qa_out.data_ptr(), 0.0,
+                             int(M), int(M), 1, 0, team, int(qkvg_stride), int(gate_offset),
+                             0, meta_out.data_ptr()))
+        return len(self.segs) - 1
+
+    def mg_swiglu_quant(self, gu_out, h_tmp, qa_out, meta_out, ffn, dep=-1, team=-1):
+        """OP_MG_SWIGLU_QUANT: silu(gate) * up -> dynamic RTNE int8 + sum_qa[ffn/256]."""
+        if ffn % 256 != 0 or ffn // 256 > 80:
+            raise ValueError(f'mg_swiglu_quant: ffn={ffn} must be a multiple of 256 and <= 20480')
+        self.keep += [gu_out, h_tmp, qa_out, meta_out]
+        self.segs.append(Seg(OP_MG_SWIGLU_QUANT, self.T, dep, 1, None, h_tmp.data_ptr(),
+                             gu_out.data_ptr(), None, qa_out.data_ptr(), 0.0,
+                             int(ffn), int(ffn), 1, 0, team, 0, 0, 0, meta_out.data_ptr()))
+        return len(self.segs) - 1
+
     def inventory(self):
         """{(op, format): segment count} of the formatted segments"""
         inv = {}
@@ -2071,6 +2274,12 @@ class Engine:
                 raise ValueError(f'k3: module {self.module}: a tape with grid formats starts with OP_OWN_EMB (its Seg.out_f32 '
                                  f'carries the grids to stage); this one starts with op {self.segs[0].op if self.segs else None}')
             if self.segs and self.segs[0].op == OP_OWN_EMB: self.segs[0].out_f32 = bits
+        if self.module in MG_MODULES:
+            if self.T > 1 and (self.module not in MG_VER_MODULES or self.T > MG_MAX_VER_T):
+                raise ValueError(f'k3: module {self.module} cannot run T={self.T} (use {MG_VER_MODULES}, T <= {MG_MAX_VER_T})')
+            for i, sg in enumerate(self.segs):
+                if sg.op not in MG_OPS:
+                    raise ValueError(f'k3: module {self.module} has no op {sg.op} (segment {i}): runs only {sorted(MG_OPS)}')
         if self.module in Q35_MODULES + Q35MOE_MODULES:   # (as the lean qwen3moe module: an op outside its dispatch would run as a no-op)
             for i, sg in enumerate(self.segs):
                 ops = Q35MOE_OPS if self.module in Q35MOE_MODULES else Q35TM_OPS if self.module in Q35TM_MODULES else Q35M_OPS if self.module in Q35M_MODULES else Q35DF_OPS if self.module in Q35DF_ALL else Q35S_OPS

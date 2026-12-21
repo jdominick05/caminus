@@ -1,4 +1,4 @@
-# Build gfx1100 code objects (smoke.hsaco, samp_topk.hsaco, dec_hgrn_bit.hsaco) on Windows using ROCm 7.2 clang++.
+# Build gfx1100 code objects (smoke, samp_topk, dec_hgrn_bit, dec_muse_glimmer{,_ver}) on Windows using ROCm 7.2 clang++.
 param(
     [string]$RocmPath = "C:\Program Files\AMD\ROCm\7.2",
     [string]$Arch = "gfx1100"
@@ -54,70 +54,76 @@ function Build-Hsaco {
 Build-Hsaco -Name "smoke" -Source "smoke.hip" -Std "c++20"
 Build-Hsaco -Name "samp_topk" -Source "samp_topk.hip" -Std "c++20"
 Build-Hsaco -Name "dec_hgrn_bit" -Source "dec_hgrn_bit.hip" -Std "c++17" -ExtraArgs @("-mllvm", "-amdgpu-sched-strategy=max-ilp")
+Build-Hsaco -Name "dec_muse_glimmer" -Source "dec_muse_glimmer.hip" -Std "c++17" -ExtraArgs @("-mllvm", "-amdgpu-sched-strategy=max-ilp")
+Build-Hsaco -Name "dec_muse_glimmer_ver" -Source "dec_muse_glimmer.hip" -Std "c++17" -ExtraArgs @("-DK3_MG_VER", "-mllvm", "-amdgpu-sched-strategy=max-ilp")
 
-# Inspect AMDGPU metadata notes for dec_hgrn_bit.hsaco and enforce register / scratch budgets on k3_run.
-$decPath = Join-Path $BuildDir "dec_hgrn_bit.hsaco"
-Write-Host "`nInspecting $decPath via llvm-readobj --notes..."
-$notes = & $ReadObj --notes $decPath
-if ($LASTEXITCODE -ne 0) {
-    throw "llvm-readobj --notes failed (exit code $LASTEXITCODE)"
-}
-
-$inK3Run = $false
-$vgpr = $null
-$sgpr = $null
-$vgprSpill = $null
-$sgprSpill = $null
-$lds = $null
-$scratch = $null
-
-$curName = $null
-$curFields = @{}
-
-function Commit-KernelBlock {
-    if ($script:curName -eq "k3_run") {
-        $script:vgpr      = $script:curFields[".vgpr_count"]
-        $script:sgpr      = $script:curFields[".sgpr_count"]
-        $script:vgprSpill = $script:curFields[".vgpr_spill_count"]
-        $script:sgprSpill = $script:curFields[".sgpr_spill_count"]
-        $script:lds       = $script:curFields[".group_segment_fixed_size"]
-        $script:scratch   = $script:curFields[".private_segment_fixed_size"]
+# Inspect AMDGPU metadata notes for persistent K3 decode modules and enforce register / scratch budgets on k3_run.
+foreach ($decName in @("dec_hgrn_bit", "dec_muse_glimmer", "dec_muse_glimmer_ver")) {
+    $decPath = Join-Path $BuildDir "$decName.hsaco"
+    Write-Host "`nInspecting $decPath via llvm-readobj --notes..."
+    $notes = & $ReadObj --notes $decPath
+    if ($LASTEXITCODE -ne 0) {
+        throw "llvm-readobj --notes failed for $decName (exit code $LASTEXITCODE)"
     }
-}
 
-foreach ($line in $notes) {
-    if ($line -match '^\s*-\s+\.agpr_count:' -or $line -match '^\s*-\s+\.args:' -or $line -match '^\s*-\s+\.group_segment_fixed_size:' -or $line -match '^\s*-\s+\.name:') {
-        Commit-KernelBlock
-        $curName = $null
-        $curFields = @{}
+    $vgpr = $null
+    $sgpr = $null
+    $vgprSpill = $null
+    $sgprSpill = $null
+    $lds = $null
+    $scratch = $null
+
+    $curName = $null
+    $curFields = @{}
+
+    function Commit-KernelBlock {
+        if ($script:curName -eq "k3_run") {
+            $script:vgpr      = $script:curFields[".vgpr_count"]
+            $script:sgpr      = $script:curFields[".sgpr_count"]
+            $script:vgprSpill = $script:curFields[".vgpr_spill_count"]
+            $script:sgprSpill = $script:curFields[".sgpr_spill_count"]
+            $script:lds       = $script:curFields[".group_segment_fixed_size"]
+            $script:scratch   = $script:curFields[".private_segment_fixed_size"]
+        }
     }
-    if ($line -match '\.name:\s+(\S+)') {
-        $curName = $Matches[1]
+
+    foreach ($line in $notes) {
+        if ($line -match '^\s*-\s+\.agpr_count:' -or $line -match '^\s*-\s+\.args:' -or $line -match '^\s*-\s+\.group_segment_fixed_size:' -or $line -match '^\s*-\s+\.name:') {
+            Commit-KernelBlock
+            $curName = $null
+            $curFields = @{}
+        }
+        if ($line -match '\.name:\s+(\S+)') {
+            $curName = $Matches[1]
+        }
+        if ($line -match '(\.(?:vgpr_count|sgpr_count|vgpr_spill_count|sgpr_spill_count|group_segment_fixed_size|private_segment_fixed_size)):\s+(\d+)') {
+            $curFields[$Matches[1]] = [int]$Matches[2]
+        }
     }
-    if ($line -match '(\.(?:vgpr_count|sgpr_count|vgpr_spill_count|sgpr_spill_count|group_segment_fixed_size|private_segment_fixed_size)):\s+(\d+)') {
-        $curFields[$Matches[1]] = [int]$Matches[2]
+    Commit-KernelBlock
+
+    if ($null -eq $vgpr -or $null -eq $scratch) {
+        Write-Host ($notes -join "`n")
+        throw "Failed to parse k3_run metadata for $decName from llvm-readobj --notes"
     }
-}
-Commit-KernelBlock
 
-if ($null -eq $vgpr -or $null -eq $scratch) {
-    Write-Host ($notes -join "`n")
-    throw "Failed to parse k3_run metadata from llvm-readobj --notes"
-}
+    Write-Host "$decName k3_run metadata:"
+    Write-Host "  VGPRs:        $vgpr (budget <= 144)"
+    Write-Host "  SGPRs:        $sgpr"
+    Write-Host "  VGPR spills:  $vgprSpill"
+    Write-Host "  SGPR spills:  $sgprSpill"
+    Write-Host "  LDS bytes:    $lds"
+    Write-Host "  ScratchSize:  $scratch (budget == 0)"
 
-Write-Host "k3_run metadata:"
-Write-Host "  VGPRs:        $vgpr (budget <= 144)"
-Write-Host "  SGPRs:        $sgpr"
-Write-Host "  VGPR spills:  $vgprSpill"
-Write-Host "  SGPR spills:  $sgprSpill"
-Write-Host "  LDS bytes:    $lds"
-Write-Host "  ScratchSize:  $scratch (budget == 0)"
-
-if ($vgpr -gt 144) {
-    throw "Budget violation: k3_run VGPRs = $vgpr > 144"
-}
-if ($scratch -gt 0) {
-    throw "Budget violation: k3_run ScratchSize = $scratch > 0"
+    if ($vgpr -gt 144) {
+        throw "Budget violation ($decName): k3_run VGPRs = $vgpr > 144"
+    }
+    if ($vgprSpill -gt 0) {
+        throw "Budget violation ($decName): k3_run VGPR spills = $vgprSpill > 0"
+    }
+    if ($scratch -gt 0) {
+        throw "Budget violation ($decName): k3_run ScratchSize = $scratch > 0"
+    }
 }
 
 Write-Host "`nBUILD PASS"

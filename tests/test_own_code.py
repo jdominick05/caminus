@@ -41,7 +41,8 @@ TOPS = ('dec_q3m', 'dec_q3m_trace', 'dec_q3m_kvq8', 'pf_q3m_kvq8', 'dec_q3m_tp',
             'pf_q35_swift', 'pf_gg_attn_q35', 'pf_gg_gdn_q35', 'pf_gg_glue_q35',
             'kv_codec',    # (staged own Q8 KV codec and cache-specialized dense modules)
             'dec_q35_gsq_kvq8', 'dec_q35_swift_kvq8', 'dec_q35_swift_ver_kvq8',
-            'dec_q35_tcap_kvq8', 'dec_q35_tcap_ver_kvq8')
+            'dec_q35_tcap_kvq8', 'dec_q35_tcap_ver_kvq8',
+            'dec_muse_glimmer', 'dec_muse_glimmer_ver')
 for top in TOPS:
     cl, missing, bad = audit(top)
     check(not bad and not missing, f'{top}: its source includes {sorted(cl)} (no ggml header; every one in kernels/)')

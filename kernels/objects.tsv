@@ -240,6 +240,13 @@ dec_q3m_ver_trace	dec_q3m_ver	K3_TRACE
 # value of the existing par block turns pos * theta_scale^j into YaRN's per-pair blend.
 dec_q3m_yarn	dec_q3m	K3_Q3M_YARN
 
+# Muse-Glimmer-1.5-30B-INT4 persistent K3 verify module (T = 1..16 parallel verify on the same weights/KV caches as
+# dec_muse_glimmer, bitwise identical to sequential T = 1 decode): kernels/dec_muse_glimmer.hip with K3_MG_VER.
+dec_muse_glimmer_ver	dec_muse_glimmer	K3_MG_VER
+
+# Muse-Glimmer-1.5-30B-INT4 decode module with K3_TRACE per-segment timestamps (measurement only).
+dec_muse_glimmer_trace	dec_muse_glimmer	K3_TRACE
+
 # Qwen3-Coder-Next's multi-token GGUF engine (T > 1; see kernels/dec_q4x_gg_ver.hip and kernels/dec_q3n.hip)
 dec_q3n_ver	dec_q3n	K3_MT
 
