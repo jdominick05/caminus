@@ -85,6 +85,7 @@ SUITES = [
     ('muse_glimmer', ['tests/engine/test_muse_glimmer.py', '--cpu'], {'torch'}),
     ('muse_glimmer_dflash', ['tests/engine/test_muse_glimmer_dflash.py', '--cpu'], {'torch'}),
     ('muse_glimmer_serve', ['tests/serve/test_muse_glimmer_parse.py'], {'torch'}),
+    ('responses', ['tests/serve/test_responses.py'], set()),
     ('prefill_driver', ['tests/prefill/test_prefill_driver.py'], {'torch', 'linux'}),
     ('prefill_feed', ['tests/prefill/test_prefill_feed.py', '{coder}', '--cpu'], {'torch', 'coder'}),
     ('prefill_safety', ['tests/prefill/test_prefill_safety.py', '{coder}', 'cpu'], {'torch', 'coder'}),

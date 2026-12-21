@@ -23,8 +23,8 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""Request normalization: OpenAI Chat Completions and Anthropic Messages requests -> the chat template's input
-(messages, tools, client template kwargs). spec-server.md section 3, step S1.
+"""Request normalization: OpenAI Chat Completions, OpenAI Responses, and Anthropic Messages requests -> the chat
+template's input (messages, tools, client template kwargs). spec-server.md section 3, step S1.
 
 Written for K3 from the formats themselves and from llama.cpp's server (tools/server/server-chat.cpp: the
 Anthropic -> OpenAI conversion and normalize_anthropic_billing_header). pin_billing_header (cch and the cc_version
@@ -149,7 +149,7 @@ def _late_system_to_user(messages):
     return messages
 
 
-def _openai_tools(tools):
+def _openai_tools(tools, skip_server_tools=False):
     if tools is None:
         return None
     if not isinstance(tools, list):
@@ -166,9 +166,28 @@ def _openai_tools(tools):
             members = t.get('tools')
             if members is not None and not isinstance(members, list):
                 raise RequestError(f'tools[{i}].tools must be a list')
+            if members is not None:
+                norm_members = []
+                for j, m in enumerate(members):
+                    if not isinstance(m, dict):
+                        raise RequestError(f'tools[{i}].tools[{j}] must be an object')
+                    mtype = m.get('type', 'function')
+                    if mtype != 'function':
+                        if skip_server_tools and isinstance(mtype, str) and mtype:
+                            continue
+                        raise RequestError(f'tools[{i}].tools[{j}]: unsupported tool type {mtype!r}')
+                    fn = m.get('function') if 'function' in m else m
+                    if not isinstance(fn, dict) or not isinstance(fn.get('name'), str) or not fn['name']:
+                        raise RequestError(f'tools[{i}].tools[{j}]: missing function name')
+                    norm_members.append(
+                        m if 'function' in m and m.get('type') == 'function' else {'type': 'function', 'function': fn}
+                    )
+                t = dict(t, tools=norm_members)
             out.append(t)
             continue
         if ttype != 'function':
+            if skip_server_tools and isinstance(ttype, str) and ttype:
+                continue
             raise RequestError(f'tools[{i}]: unsupported tool type {t.get("type")!r}')
         fn = t.get('function') if 'function' in t else t
         if not isinstance(fn, dict) or not isinstance(fn.get('name'), str) or not fn['name']:
@@ -244,6 +263,152 @@ def openai_chat_to_template(req):
             client[k] = v
     return {'model': req.get('model'), 'messages': _late_system_to_user(out),
             'tools': _openai_tools(req.get('tools')), 'client_kwargs': client}
+
+
+# ------------------------------------------------------------------------------------------------ OpenAI Responses
+_REASONING_TEXT_TYPES = ('reasoning_text', 'summary_text', 'text', 'input_text', 'output_text')
+_RESPONSES_EFFORT_MAP = {
+    'minimal': 'low',
+    'low': 'low',
+    'medium': 'medium',
+    'high': 'high',
+    'xhigh': 'xhigh',
+    'max': 'xhigh',
+    'ultra': 'xhigh',
+}
+
+
+def _reasoning_parts_text(parts, where):
+    if parts is None:
+        return ''
+    if isinstance(parts, str):
+        return parts
+    if isinstance(parts, list):
+        out = []
+        for p in parts:
+            if isinstance(p, str):
+                out.append(p)
+            elif isinstance(p, dict) and p.get('type', 'text') in _REASONING_TEXT_TYPES and isinstance(p.get('text'), str):
+                out.append(p['text'])
+            else:
+                kind = p.get('type') if isinstance(p, dict) else type(p).__name__
+                raise RequestError(f'{where}: unsupported reasoning part {kind!r} (text only)')
+        return ''.join(out)
+    raise RequestError(f'{where}: reasoning content must be a string or a list of parts')
+
+
+def _responses_reasoning_text(item, where):
+    """Extract plain reasoning text from a Responses reasoning item (encrypted_content ignored cleanly)."""
+    content = _reasoning_parts_text(item.get('content'), where + '.content')
+    if content:
+        return content
+    summary = _reasoning_parts_text(item.get('summary'), where + '.summary')
+    return summary or None
+
+
+def openai_responses_to_template(req):
+    """OpenAI /v1/responses body -> {'model', 'messages', 'tools', 'client_kwargs'}"""
+    if not isinstance(req, dict):
+        raise RequestError('body must be a JSON object')
+    if req.get('previous_response_id') is not None:
+        raise RequestError("'previous_response_id' is not supported (stateless server; resend full input)")
+    if req.get('conversation') is not None:
+        raise RequestError("'conversation' is not supported (stateless server; resend full input)")
+    out = []
+    instructions = req.get('instructions')
+    if instructions is not None:
+        if not isinstance(instructions, str):
+            raise RequestError("'instructions' must be a string")
+        if instructions:
+            out.append({'role': 'system', 'content': instructions})
+
+    inp = req.get('input')
+    if isinstance(inp, str):
+        out.append({'role': 'user', 'content': inp})
+    elif isinstance(inp, list) and inp:
+        pending_texts, pending_reasoning, pending_calls = [], None, []
+
+        def flush_assistant():
+            nonlocal pending_texts, pending_reasoning, pending_calls
+            if pending_texts or pending_calls or pending_reasoning is not None:
+                out.append(_assistant(''.join(pending_texts), pending_reasoning, pending_calls))
+                pending_texts, pending_reasoning, pending_calls = [], None, []
+
+        for i, item in enumerate(inp):
+            if not isinstance(item, dict):
+                raise RequestError(f'input[{i}] must be an object')
+            itype = item.get('type')
+            if itype is None and 'role' in item:
+                itype = 'message'
+            where = f'input[{i}]'
+            if itype == 'message':
+                role = item.get('role')
+                cwhere = where + '.content'
+                if role in ('system', 'developer', 'user'):
+                    flush_assistant()
+                    out.append({'role': role, 'content': text_of(item.get('content'), cwhere)})
+                elif role == 'assistant':
+                    pending_texts.append(text_of(item.get('content'), cwhere))
+                    rc = item.get('reasoning_content')
+                    if rc is None and isinstance(item.get('reasoning'), str):
+                        rc = item['reasoning']
+                    if isinstance(rc, str) and rc:
+                        pending_reasoning = rc if pending_reasoning is None else pending_reasoning + rc
+                else:
+                    raise RequestError(f'{where}: unsupported role {role!r}')
+            elif itype == 'reasoning':
+                rtxt = _responses_reasoning_text(item, where)
+                if rtxt:
+                    pending_reasoning = rtxt if pending_reasoning is None else pending_reasoning + rtxt
+            elif itype == 'function_call':
+                name = item.get('name')
+                if not isinstance(name, str) or not name:
+                    raise RequestError(f'{where}: missing function name')
+                call_id = item.get('call_id') or item.get('id') or ''
+                if not isinstance(call_id, str):
+                    raise RequestError(f'{where}: call_id must be a string')
+                pending_calls.append({
+                    'id': call_id,
+                    'type': 'function',
+                    'function': {'name': name, 'arguments': parse_tool_arguments(item.get('arguments'), name)},
+                })
+            elif itype == 'function_call_output':
+                flush_assistant()
+                tm = {'role': 'tool', 'content': text_of(item.get('output'), where + '.output')}
+                call_id = item.get('call_id')
+                if isinstance(call_id, str) and call_id:
+                    tm['tool_call_id'] = call_id
+                name = item.get('name')
+                if isinstance(name, str) and name:
+                    tm['name'] = name
+                out.append(tm)
+            else:
+                raise RequestError(f'{where}: unsupported input item type {itype!r}')
+        flush_assistant()
+    else:
+        raise RequestError("'input' must be a string or a non-empty list of items")
+
+    if not out:
+        raise RequestError("'input' produced no messages")
+
+    client = {}
+    reasoning = req.get('reasoning')
+    if reasoning is not None:
+        if not isinstance(reasoning, dict):
+            raise RequestError("'reasoning' must be an object")
+        eff = reasoning.get('effort')
+        if eff is not None:
+            if not isinstance(eff, str):
+                raise RequestError("'reasoning.effort' must be a string")
+            if eff == 'none':
+                client['enable_thinking'] = False
+            elif eff in _RESPONSES_EFFORT_MAP:
+                client['reasoning_effort'] = _RESPONSES_EFFORT_MAP[eff]
+            else:
+                raise RequestError(f"unsupported reasoning.effort {eff!r}")
+
+    return {'model': req.get('model'), 'messages': _late_system_to_user(out),
+            'tools': _openai_tools(req.get('tools'), skip_server_tools=True), 'client_kwargs': client}
 
 
 # ------------------------------------------------------------------------------------------------ Anthropic
