@@ -193,10 +193,10 @@ def run_cpu_tests():
         from caminus.engine.muse_glimmer import MuseGlimmerEngine
         _nctx, _devs, _slot, need = A.auto_need({'model': td, 'draft': 'off'}, slots=4)
         base = MuseGlimmerEngine.projection_mib(td, 4096, spec_T=A.VERIFY_T)
-        pf_need = pf_mg.buffer_need_mib(td, chunk=A.PREFILL_CHUNK, n_taps=0)
+        pf_need = pf_mg.buffer_need_mib(td, chunk=A.PREFILL_CHUNK, n_taps=5)
         got = need(4096)[0]
         check(got >= base + pf_need,
-              f'cpu_auto_need: {got:.1f} MiB >= engine({base:.1f}) + pf({pf_need:.1f})')
+              f'cpu_auto_need: {got:.1f} MiB >= engine({base:.1f}) + pf_5taps({pf_need:.1f})')
 
     # 6. Own-code include closure check (zero ggml headers, zero missing headers)
     from own_closure import audit
@@ -204,7 +204,23 @@ def run_cpu_tests():
     check(not missing and not bad and 'quant_fq4.h' in cl,
           f'cpu_own_closure: pf_muse_glimmer includes {sorted(cl)} (0 ggml, 0 missing)')
 
-    # 7. Mock MuseGlimmerPrefill cancel safety & skip_inject
+    # 7. Mock MuseGlimmerPrefill cancel safety, skip_inject, and MAX_SCRATCH_MIB enforcement
+    class _FakeBigEng:
+        vocab = 202048
+        D = 6656
+        ffn = 19968
+        nh = 32
+        nkv = 2
+        hd = 128
+        tap_layers = ref_mg.DEFAULT_TAP_LAYERS
+
+    try:
+        pf_mg.MuseGlimmerPrefill(_FakeBigEng(), chunk=1024, use_wmma=True)
+        capped = False
+    except ValueError:
+        capped = True
+    check(capped, f'cpu_max_scratch_cap: chunk=1024 on 52L shapes refused (> {pf_mg.MAX_SCRATCH_MIB:.0f} MiB)')
+
     class _FakeEng:
         dev = 0
         vocab = 256

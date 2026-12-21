@@ -1526,7 +1526,8 @@ class MuseGlimmer(Arch):
             from .engine.muse_glimmer_dflash import MuseGlimmerDFlash
             extra = MuseGlimmerDFlash.need_mib(dpath, vocab=hp.get('vocab_size'), T=spec_T)
             slot += self._dfl_win_mib(dpath)
-        pf_mib = pf_mg.buffer_need_mib(path, chunk=self.PREFILL_CHUNK, n_taps=5 if dpath is not None else 0)
+        from . import ref_muse_glimmer as ref_mg
+        pf_mib = pf_mg.buffer_need_mib(path, chunk=self.PREFILL_CHUNK, n_taps=len(ref_mg.DEFAULT_TAP_LAYERS))
         need = lambda c: [E.projection_mib(path, c, spec_T=self.VERIFY_T) + extra + pf_mib + (slots + 2) * slot]
         return n_ctx, [0], slot, need
 
@@ -1544,7 +1545,8 @@ class MuseGlimmer(Arch):
             from .engine.muse_glimmer_dflash import MuseGlimmerDFlash
             from .decode.dflash_mg import MuseGlimmerDFlashDrafter
             extra = MuseGlimmerDFlash.need_mib(dpath, T=spec_T)
-        pf_mib = buffer_need_mib(opt['model'], chunk=self.PREFILL_CHUNK, n_taps=5 if dpath is not None else 0)
+        from . import ref_muse_glimmer as ref_mg
+        pf_mib = buffer_need_mib(opt['model'], chunk=self.PREFILL_CHUNK, n_taps=len(ref_mg.DEFAULT_TAP_LAYERS))
         m = E(opt['model'], device=0, max_ctx=int(opt['max_ctx']), spec_T=self.VERIFY_T, vram_extra_mib=extra + pf_mib)
         df = dr = None
         if dpath is not None:

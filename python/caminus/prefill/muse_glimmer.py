@@ -121,7 +121,8 @@ def _drafter_window(draft):
 class MuseGlimmerPrefill(PrefillDriver):
     """Batched RDNA3 WMMA prefill driver for MuseGlimmerEngine (with verify_t fallback)."""
 
-    def __init__(self, m, chunk=DEFAULT_CHUNK, crossover=DEFAULT_CROSSOVER, use_wmma=None):
+    def __init__(self, m, chunk=DEFAULT_CHUNK, crossover=DEFAULT_CROSSOVER, use_wmma=None,
+                 vram_check=True, max_scratch_mib=MAX_SCRATCH_MIB):
         chunk = int(chunk)
         if not 1 <= chunk <= 1024:
             raise ValueError(f'MuseGlimmerPrefill: chunk={chunk} must be in 1..1024')
@@ -129,6 +130,8 @@ class MuseGlimmerPrefill(PrefillDriver):
         self.chunk = chunk
         self.crossover = int(crossover)
         self.n_vocab = int(m.vocab)
+        self._vram_check = bool(vram_check)
+        self._max_scratch_mib = None if max_scratch_mib is None else float(max_scratch_mib)
         self._draft = None
         self._mod = None
         self._buf = None
@@ -145,13 +148,14 @@ class MuseGlimmerPrefill(PrefillDriver):
         self.use_wmma = want_wmma
 
         if self.use_wmma:
+            self._check_scratch_cap()
             import torch
             if not torch.cuda.is_available():
                 raise RuntimeError('MuseGlimmerPrefill(use_wmma=True) requires a GPU')
             from ..device import hip
             with torch.cuda.device(self.m.dev):
-                self._mod = hip.Module(MODULE)
                 self._alloc_scratch()
+                self._mod = hip.Module(MODULE)
 
     @staticmethod
     def _hsaco_present():
@@ -162,8 +166,23 @@ class MuseGlimmerPrefill(PrefillDriver):
     def scratch_mib(self):
         return self._scratch_bytes / float(1 << 20)
 
+    def _check_scratch_cap(self):
+        m = self.m
+        if not all(hasattr(m, k) for k in ('D', 'ffn', 'nh', 'nkv', 'hd')):
+            return 0
+        n_taps = len(getattr(m, 'tap_layers', ()))
+        need_b = scratch_bytes(m.D, m.ffn, m.nh, m.nkv, m.hd, chunk=self.chunk, n_taps=n_taps)
+        need_mib = need_b / float(1 << 20)
+        if self._max_scratch_mib is not None and need_mib > self._max_scratch_mib:
+            raise ValueError(
+                f'MuseGlimmerPrefill: chunk={self.chunk} needs {need_mib:.2f} MiB scratch '
+                f'> max_scratch_mib={self._max_scratch_mib:.1f} MiB (lower chunk or pass max_scratch_mib)'
+            )
+        return need_b
+
     def _alloc_scratch(self):
         import torch
+        from ..device import capacity
         m = self.m
         C = self.chunk
         D, ffn, nh, nkv, hd = m.D, m.ffn, m.nh, m.nkv, m.hd
@@ -172,6 +191,13 @@ class MuseGlimmerPrefill(PrefillDriver):
         qkvg_stride = 2 * q_dim + 2 * kv_dim
         n_taps = len(getattr(m, 'tap_layers', ()))
         dev = m.device_obj
+
+        need_b = self._check_scratch_cap()
+        if self._vram_check:
+            capacity.check(
+                [m.dev], [need_b / float(1 << 20)],
+                f'MuseGlimmerPrefill (chunk {C}: {need_b / float(1 << 20):.1f} MiB)',
+            )
 
         self._buf = dict(
             x_res=torch.empty((C, D), dtype=torch.float32, device=dev),
@@ -183,7 +209,7 @@ class MuseGlimmerPrefill(PrefillDriver):
             toks_d=torch.empty((C,), dtype=torch.int32, device=dev),
             tap_buf=(torch.empty((C, n_taps, D), dtype=torch.float16, device=dev) if n_taps > 0 else None),
         )
-        self._scratch_bytes = scratch_bytes(D, ffn, nh, nkv, hd, chunk=C, n_taps=n_taps)
+        self._scratch_bytes = need_b
 
     def check_drafter(self, draft):
         self._draft = draft
