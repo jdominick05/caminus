@@ -295,7 +295,7 @@ def recipe(opt, log=print):
     opt['arch'] = A.name
     draft = 'off' if opt.get('no_drafter') else opt.get('draft')
     defaulted = draft is None
-    if draft is None and opt.get('drafter') and opt['drafter'] != DEFAULT_DRAFTER and 'dflash' in getattr(A, 'drafters', ()):
+    if draft is None and A.name == 'muse_glimmer' and opt.get('drafter') and opt['drafter'] != DEFAULT_DRAFTER:
         draft, defaulted = 'dflash', False
     if draft is None:
         draft = A.default_draft(opt)
